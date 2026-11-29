@@ -1,0 +1,25 @@
+# Local reference recordings
+*.mp4
+
+# Rust
+core/**/target/
+**/*.rs.bk
+
+# Android / Gradle
+.gradle/
+**/.gradle/
+**/build/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+android/app/src/main/jniLibs/
+dist/
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

@@ -1,0 +1,4 @@
+-keep class com.sun.jna.** { *; }
+-keepclassmembers class * extends com.sun.jna.** { *; }
+-keep class uniffi.zbrowser_core.** { *; }
+-keepclassmembers class uniffi.zbrowser_core.** { *; }
