@@ -45,7 +45,13 @@ jobs:
           workspaces: core/zbrowser-core
           key: android-ndk
 
-      - uses: taiki-e/install-action@cargo-ndk
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install cargo-ndk
+        run: cargo binstall -y cargo-ndk
 
       - name: Sync shared JS scripts to Android assets
         run: |
@@ -54,7 +60,7 @@ jobs:
 
       - name: Build Rust Core native libraries for Android
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.2.12479018"
           (cd core/zbrowser-core && cargo ndk -t arm64-v8a -t armeabi-v7a -o ../../android/app/src/main/jniLibs build --release --lib)
 
       - name: Generate UniFFI Kotlin bindings
