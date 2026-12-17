@@ -974,7 +974,7 @@ impl DownloadEngine {
             }
 
             let elapsed = now_ms - task.last_relay_at_ms;
-            if task.last_relay_at_ms > 0 && elapsed >= 0 && elapsed < RELAY_COOLDOWN_MS {
+            if task.last_relay_at_ms > 0 && (0..RELAY_COOLDOWN_MS).contains(&elapsed) {
                 (RELAY_COOLDOWN_MS - elapsed) as u64
             } else {
                 0

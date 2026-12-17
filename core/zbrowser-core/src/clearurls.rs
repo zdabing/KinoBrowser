@@ -252,10 +252,10 @@ fn should_strip_param(host_lower: &str, path_lower: &str, key_lower: &str) -> bo
         }
     }
 
-    if host_matches(host_lower, "youtube.com") || host_matches(host_lower, "youtu.be") {
-        if YOUTUBE_KEYS.contains(&key_lower) {
-            return true;
-        }
+    if (host_matches(host_lower, "youtube.com") || host_matches(host_lower, "youtu.be"))
+        && YOUTUBE_KEYS.contains(&key_lower)
+    {
+        return true;
     }
 
     if host_lower == "open.spotify.com" && SPOTIFY_KEYS.contains(&key_lower) {
