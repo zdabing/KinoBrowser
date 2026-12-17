@@ -1,8 +1,12 @@
 package com.zweb.browser
 
+import android.Manifest
 import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -12,16 +16,21 @@ import android.util.Rational
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -29,34 +38,48 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import com.zweb.browser.model.AppRoute
 import com.zweb.browser.model.DetectedMedia
-import com.zweb.browser.ui.BookmarksScreen
+import com.zweb.browser.ui.BookmarksHistoryScreen
 import com.zweb.browser.ui.BrowserScreen
 import com.zweb.browser.ui.BrowserViewModel
 import com.zweb.browser.ui.CinemaPlayerScreen
 import com.zweb.browser.ui.DownloaderBottomSheet
 import com.zweb.browser.ui.DownloadsScreen
-import com.zweb.browser.ui.ExtensionsScreen
-import com.zweb.browser.ui.HistoryScreen
-import com.zweb.browser.ui.PrivacyCenterScreen
+import com.zweb.browser.ui.OnboardingScreen
+import com.zweb.browser.ui.PrivacyShieldScreen
 import com.zweb.browser.ui.SettingsScreen
-import com.zweb.browser.ui.TabsSheet
-import com.zweb.browser.ui.theme.ZBrowserMiuixTheme
-import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.extra.SuperDialog
+import com.zweb.browser.ui.TabsOverlayScreen
+import com.zweb.browser.ui.theme.AppAppearanceConfig
+import com.zweb.browser.ui.theme.AppThemeMode
+import com.zweb.browser.ui.theme.KinoAppTheme
+import com.zweb.browser.ui.theme.KinoMotion
+import com.zweb.browser.ui.theme.KinoTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val viewModel: BrowserViewModel by viewModels()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var unlockOrientationRunnable: Runnable? = null
+    private var restoreWindowBgRunnable: Runnable? = null
+    private var systemBarsRunnable: Runnable? = null
+    private var hasForcedOrientation: Boolean = false
+    private var everEnteredImmersive: Boolean = false
+
+    private data class WindowFullscreenSpec(
+        val immersiveBars: Boolean,
+        val systemLandscape: Boolean,
+        val systemPortrait: Boolean,
+        val normalBgColor: Int,
+    )
 
     @Volatile
     private var immersiveFullscreenActive: Boolean = false
@@ -70,65 +93,185 @@ class MainActivity : ComponentActivity() {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
-        if (intent?.action == Intent.ACTION_VIEW) {
-            viewModel.handleExternalIntentUrl(intent.dataString)
+        handleIncomingIntent(intent)
+
+        lifecycleScope.launch(Dispatchers.Main.immediate) {
+            combine(
+                listOf(
+                    viewModel.isInPipMode,
+                    viewModel.isWebFullscreen,
+                    viewModel.isSeamlessFullscreen,
+                    viewModel.route,
+                    viewModel.playerLandscape,
+                    viewModel.playerController.isPortraitVideo,
+                    viewModel.webVideoPortrait,
+                    viewModel.appearance,
+                ),
+            ) { values ->
+                val inPip = values[0] as Boolean
+                val webFs = values[1] as Boolean
+                val seamlessFs = values[2] as Boolean
+                val curRoute = values[3] as AppRoute
+                val playerLand = values[4] as Boolean
+                val playerPort = values[5] as Boolean
+                val webPort = values[6] as Boolean
+                val appCfg = values[7] as AppAppearanceConfig
+                val immersiveBars = !inPip && (webFs || seamlessFs || (curRoute == AppRoute.PLAYER && playerLand))
+                val systemLandscape = !inPip && (
+                    ((webFs || seamlessFs) && !webPort) ||
+                        (curRoute == AppRoute.PLAYER && playerLand && !playerPort)
+                    )
+                val systemPortrait = !inPip && (
+                    ((webFs || seamlessFs) && webPort) ||
+                        (curRoute == AppRoute.PLAYER && playerLand && playerPort)
+                    )
+                val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+                val isDark = when (appCfg.themeMode) {
+                    AppThemeMode.SYSTEM -> systemDark
+                    AppThemeMode.LIGHT -> false
+                    AppThemeMode.DARK -> true
+                }
+                val normalBgColor = if (isDark) 0xFF0E1116.toInt() else 0xFFF8F9FB.toInt()
+                WindowFullscreenSpec(
+                    immersiveBars = immersiveBars,
+                    systemLandscape = systemLandscape,
+                    systemPortrait = systemPortrait,
+                    normalBgColor = normalBgColor,
+                )
+            }.distinctUntilChanged().collect { spec ->
+                applyImmersiveFullscreen(spec)
+            }
         }
 
         setContent {
+            val prefsLoaded by viewModel.prefsLoaded.collectAsState()
             val appearance by viewModel.appearance.collectAsState()
+            val onboardingCompleted by viewModel.onboardingCompleted.collectAsState()
             val route by viewModel.route.collectAsState()
             val tabs by viewModel.tabs.collectAsState()
             val activeIndex by viewModel.activeTabIndex.collectAsState()
             val downloaderMedia by viewModel.downloaderMedia.collectAsState()
             val playlistGroups by viewModel.playlistGroups.collectAsState()
-            val popupVisible by viewModel.extensionPopupVisible.collectAsState()
-            val popupTitle by viewModel.extensionPopupTitle.collectAsState()
+            val fileChooserPrompt by viewModel.fileChooserPrompt.collectAsState()
+            val closedTabUndo by viewModel.closedTabUndo.collectAsState()
             val isWebFullscreen by viewModel.isWebFullscreen.collectAsState()
             val isSeamlessFullscreen by viewModel.isSeamlessFullscreen.collectAsState()
-            val isImmersiveFullscreen = isWebFullscreen || isSeamlessFullscreen || route == AppRoute.PLAYER
+            val playerLandscape by viewModel.playerLandscape.collectAsState()
+            val isInPipMode by viewModel.isInPipMode.collectAsState()
+            val playerVideoPortrait by viewModel.playerController.isPortraitVideo.collectAsState()
+            val webVideoPortrait by viewModel.webVideoPortrait.collectAsState()
+            val currentSourceUrl by viewModel.currentSourceUrl.collectAsState()
+
+            // Dual-orientation cinema player: only force sensor-landscape when in landscape fullscreen & not in PiP
+            val isImmersiveLandscape = !isInPipMode && (isWebFullscreen || isSeamlessFullscreen || (route == AppRoute.PLAYER && playerLandscape))
+            // Portrait videos (short-video sites etc.) stay portrait when going fullscreen.
+            val fullscreenPortrait = when {
+                !isImmersiveLandscape -> false
+                route == AppRoute.PLAYER && playerLandscape -> playerVideoPortrait
+                else -> webVideoPortrait
+            }
             val activeTab = tabs.getOrElse(activeIndex) { tabs.first() }
 
-            val showTabsSheet = remember { mutableStateOf(false) }
-            val showDownloaderSheet = remember { mutableStateOf(false) }
+            var showTabsOverlay by remember { mutableStateOf(false) }
             var latestDownloaderMedia by remember { mutableStateOf<DetectedMedia?>(null) }
-            val showExtensionPopup = remember { mutableStateOf(false) }
+            var showDownloaderSheet by remember { mutableStateOf(false) }
+            var askedNotificationPerm by remember { mutableStateOf(false) }
+            val notifPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission(),
+            ) { /* User choice honored; downloads proceed either way */ }
+
+            val singleFileChooserLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument(),
+            ) { uri ->
+                viewModel.deliverFileChooserResult(uri?.let { arrayOf(it) })
+            }
+            val multiFileChooserLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenMultipleDocuments(),
+            ) { uris ->
+                viewModel.deliverFileChooserResult(if (uris.isEmpty()) null else uris.toTypedArray())
+            }
+            LaunchedEffect(fileChooserPrompt) {
+                val prompt = fileChooserPrompt ?: return@LaunchedEffect
+                val mimes = prompt.acceptTypes
+                    .map { t ->
+                        when {
+                            t.contains('/') -> t
+                            t.equals(".jpg", true) || t.equals(".jpeg", true) -> "image/jpeg"
+                            t.equals(".png", true) -> "image/png"
+                            t.equals(".webp", true) -> "image/webp"
+                            t.equals(".pdf", true) -> "application/pdf"
+                            t.equals(".mp4", true) -> "video/mp4"
+                            else -> "*/*"
+                        }
+                    }
+                    .distinct()
+                    .ifEmpty { listOf("*/*") }
+                    .toTypedArray()
+                runCatching {
+                    if (prompt.allowMultiple) {
+                        multiFileChooserLauncher.launch(mimes)
+                    } else {
+                        singleFileChooserLauncher.launch(mimes)
+                    }
+                }.onFailure {
+                    viewModel.deliverFileChooserResult(null)
+                }
+            }
 
             LaunchedEffect(downloaderMedia) {
                 if (downloaderMedia != null) {
                     latestDownloaderMedia = downloaderMedia
-                    showDownloaderSheet.value = true
+                    showDownloaderSheet = true
+                    if (!askedNotificationPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        askedNotificationPerm = true
+                        val granted = ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.POST_NOTIFICATIONS,
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!granted) {
+                            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
                 } else {
-                    showDownloaderSheet.value = false
+                    showDownloaderSheet = false
                 }
             }
 
-            LaunchedEffect(popupVisible) {
-                showExtensionPopup.value = popupVisible
-            }
-
-            LaunchedEffect(isImmersiveFullscreen) {
-                applyImmersiveFullscreen(isImmersiveFullscreen)
-            }
-
-            ZBrowserMiuixTheme(appearance = appearance) {
-                Scaffold(
-                    modifier = Modifier.fillMaxSize(),
-                    contentWindowInsets = WindowInsets(0),
-                ) { _ ->
-                    val canHandleBack = route != AppRoute.BROWSER ||
+            KinoAppTheme(
+                appearance = appearance,
+                forceDarkSystemBars = route == AppRoute.PLAYER || isImmersiveLandscape,
+            ) {
+                val webDarkMode by viewModel.webDarkMode.collectAsState()
+                val isDarkTheme = KinoTheme.colors.isDark
+                LaunchedEffect(isDarkTheme, webDarkMode) {
+                    viewModel.syncResolvedDarkTheme(isDarkTheme)
+                }
+                if (!prefsLoaded) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(KinoTheme.colors.background),
+                    )
+                } else if (!onboardingCompleted) {
+                    OnboardingScreen(
+                        onComplete = { enableShield -> viewModel.completeOnboarding(enableShield) },
+                        onImportBookmarksHtml = { html -> viewModel.importBookmarksHtml(html) },
+                    )
+                } else {
+                    val canHandleBack = showTabsOverlay ||
+                        route != AppRoute.BROWSER ||
                         isSeamlessFullscreen ||
                         isWebFullscreen ||
                         activeTab.canGoBack ||
                         activeTab.url != "about:blank"
 
                     BackHandler(
-                        enabled = canHandleBack &&
-                            !showTabsSheet.value &&
-                            !showDownloaderSheet.value &&
-                            !showExtensionPopup.value,
+                        enabled = canHandleBack && !showDownloaderSheet,
                     ) {
                         when {
-                            route == AppRoute.PLAYER -> viewModel.exitCinemaPlayer(keepBackgroundAudio = false)
+                            showTabsOverlay -> showTabsOverlay = false
+                            route == AppRoute.PLAYER -> viewModel.handlePlayerBack()
+                            route == AppRoute.PRIVACY -> viewModel.navigateBackFromPrivacy()
                             route != AppRoute.BROWSER -> viewModel.navigateRoute(AppRoute.BROWSER)
                             isSeamlessFullscreen -> viewModel.exitSeamlessFullscreen()
                             isWebFullscreen -> viewModel.exitWebFullScreen()
@@ -138,114 +281,155 @@ class MainActivity : ComponentActivity() {
                     }
 
                     Box(modifier = Modifier.fillMaxSize()) {
-                        when (route) {
-                            AppRoute.BROWSER -> BrowserScreen(
-                                viewModel = viewModel,
-                                onRequestPip = { enterPipIfSupported() },
-                                onOpenTabsSheet = { showTabsSheet.value = true },
-                            )
-
-                            AppRoute.PLAYER -> CinemaPlayerScreen(
+                        if (route == AppRoute.PLAYER) {
+                            CinemaPlayerScreen(
                                 controller = viewModel.playerController,
-                                onBack = { viewModel.exitCinemaPlayer(keepBackgroundAudio = false) },
+                                isLandscape = playerLandscape,
+                                isInPipMode = isInPipMode,
+                                detectedSources = activeTab.detectedMedia,
+                                onToggleLandscape = { viewModel.togglePlayerLandscapeFromUi() },
+                                onPlayDetectedSource = { media -> viewModel.playDetectedMedia(media) },
+                                onOpenDownloader = { viewModel.openDownloaderSheet() },
+                                onPlayLocal = { path, title -> viewModel.playLocalFile(path, title) },
+                                onBack = { viewModel.handlePlayerBack() },
                                 onBackgroundAudio = { viewModel.exitCinemaPlayer(keepBackgroundAudio = true) },
                                 onRequestPip = { enterPipIfSupported() },
-                            )
-
-                            AppRoute.DOWNLOADS -> DownloadsScreen(
-                                playlistGroups = playlistGroups,
-                                onBack = { viewModel.navigateRoute(AppRoute.BROWSER) },
-                                onPlayLocal = { path, title -> viewModel.playLocalFile(path, title) },
-                                onAddManualDownloads = { rawUrls, ref, grp ->
-                                    viewModel.enqueueManualDownloads(rawUrls, ref, grp)
+                                currentSourceUrl = currentSourceUrl,
+                                isAdSource = { viewModel.isLikelyAdSource(it) },
+                                onNextSource = if (activeTab.detectedMedia.size > 1) {
+                                    { viewModel.playNextDetectedSource() }
+                                } else null,
+                                onAttachLocalSubtitle = { uri, label ->
+                                    viewModel.attachLocalSubtitleToPlayer(uri, label)
                                 },
                             )
+                        } else {
+                            Crossfade(
+                                targetState = route,
+                                animationSpec = tween(KinoMotion.Standard, easing = KinoMotion.Easing),
+                                label = "routeCrossfade",
+                            ) { currentRoute ->
+                                when (currentRoute) {
+                                    AppRoute.BROWSER -> BrowserScreen(
+                                        viewModel = viewModel,
+                                        onRequestPip = { enterPipIfSupported() },
+                                        onOpenTabsSheet = { showTabsOverlay = true },
+                                    )
 
-                            AppRoute.BOOKMARKS -> BookmarksScreen(
-                                viewModel = viewModel,
-                                onBack = { viewModel.navigateRoute(AppRoute.BROWSER) },
-                            )
+                                    AppRoute.DOWNLOADS -> DownloadsScreen(
+                                        tabCount = tabs.size,
+                                        playlistGroups = playlistGroups,
+                                        onPlayLocal = { path, title -> viewModel.playLocalFile(path, title) },
+                                        onPlayLocalUri = { videoUri, title, subPair ->
+                                            viewModel.playLocalOrExternalVideoUri(
+                                                uri = videoUri,
+                                                title = title,
+                                                subtitleUris = listOfNotNull(subPair),
+                                            )
+                                        },
+                                        onAddManualDownloads = { rawUrls, ref, grp ->
+                                            viewModel.enqueueManualDownloads(rawUrls, ref, grp)
+                                        },
+                                        onNavigateRoute = { viewModel.navigateRoute(it) },
+                                        onOpenTabs = {
+                                            viewModel.captureActiveTabThumbnail()
+                                            showTabsOverlay = true
+                                        },
+                                    )
 
-                            AppRoute.HISTORY -> HistoryScreen(
-                                viewModel = viewModel,
-                                onBack = { viewModel.navigateRoute(AppRoute.BROWSER) },
-                            )
+                                    AppRoute.BOOKMARKS, AppRoute.HISTORY -> BookmarksHistoryScreen(
+                                        viewModel = viewModel,
+                                        initialTab = if (currentRoute == AppRoute.HISTORY) 1 else 0,
+                                        onBack = { viewModel.navigateRoute(AppRoute.BROWSER) },
+                                    )
 
-                            AppRoute.PRIVACY -> PrivacyCenterScreen(
-                                viewModel = viewModel,
-                                onBack = { viewModel.navigateRoute(AppRoute.BROWSER) },
-                            )
+                                    AppRoute.PRIVACY -> PrivacyShieldScreen(
+                                        viewModel = viewModel,
+                                        onBack = { viewModel.navigateBackFromPrivacy() },
+                                    )
 
-                            AppRoute.EXTENSIONS -> ExtensionsScreen(
-                                viewModel = viewModel,
-                                onBack = { viewModel.navigateRoute(AppRoute.BROWSER) },
-                            )
+                                    AppRoute.SETTINGS -> SettingsScreen(
+                                        viewModel = viewModel,
+                                        tabCount = tabs.size,
+                                        onNavigateRoute = { viewModel.navigateRoute(it) },
+                                        onOpenTabs = {
+                                            viewModel.captureActiveTabThumbnail()
+                                            showTabsOverlay = true
+                                        },
+                                    )
 
-                            AppRoute.SETTINGS -> SettingsScreen(
-                                viewModel = viewModel,
-                                onBack = { viewModel.navigateRoute(AppRoute.BROWSER) },
-                            )
-                        }
-
-                        latestDownloaderMedia?.let { media ->
-                            DownloaderBottomSheet(
-                                show = showDownloaderSheet,
-                                media = media,
-                                playlistGroups = playlistGroups,
-                                onDismiss = {
-                                    showDownloaderSheet.value = false
-                                    viewModel.closeDownloaderSheet()
-                                },
-                                onStartDownload = { quality, editedTitle, group, keepRawTs ->
-                                    showDownloaderSheet.value = false
-                                    viewModel.startDownload(media, quality, editedTitle, group, keepRawTs)
-                                },
-                            )
-                        }
-
-                        TabsSheet(
-                            show = showTabsSheet,
-                            tabs = tabs,
-                            activeIndex = activeIndex,
-                            onDismiss = { showTabsSheet.value = false },
-                            onSelectTab = { viewModel.switchTab(it) },
-                            onCloseTab = { viewModel.closeTab(it) },
-                            onNewTab = { incognito -> viewModel.addTab(incognito) },
-                        )
-
-                        SuperDialog(
-                            show = showExtensionPopup,
-                            title = popupTitle.ifBlank { "扩展弹窗" },
-                            onDismissRequest = {
-                                showExtensionPopup.value = false
-                                viewModel.dismissExtensionPopup()
-                            },
-                        ) {
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                if (popupVisible) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(380.dp),
-                                    ) {
-                                        AndroidView(
-                                            modifier = Modifier.fillMaxSize(),
-                                            factory = { ctx ->
-                                                viewModel.createExtensionPopupView(ctx)
-                                                    ?: android.view.View(ctx)
-                                            },
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(12.dp))
+                                    AppRoute.PLAYER -> Unit
                                 }
-                                TextButton(
-                                    text = "关闭",
-                                    onClick = {
-                                        showExtensionPopup.value = false
-                                        viewModel.dismissExtensionPopup()
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = showTabsOverlay,
+                            enter = fadeIn(tween(KinoMotion.Standard, easing = KinoMotion.Easing)) +
+                                scaleIn(initialScale = 0.96f, animationSpec = tween(KinoMotion.Standard, easing = KinoMotion.Easing)),
+                            exit = fadeOut(tween(KinoMotion.Fast, easing = KinoMotion.Easing)),
+                        ) {
+                            val bookmarks by viewModel.bookmarks.collectAsState()
+                            TabsOverlayScreen(
+                                tabs = tabs,
+                                activeIndex = activeIndex,
+                                bookmarks = bookmarks,
+                                closedTabUndo = closedTabUndo,
+                                onUndoCloseTab = { viewModel.undoCloseTab() },
+                                onDismiss = { showTabsOverlay = false },
+                                onSelectTab = { viewModel.switchTab(it) },
+                                onCloseTab = { viewModel.closeTab(it) },
+                                onCloseAll = { incognito -> viewModel.closeAllTabs(incognito) },
+                                onNewTab = { incognito -> viewModel.addTab(incognito) },
+                                onNavigateQuery = { q ->
+                                    viewModel.navigateRoute(AppRoute.BROWSER)
+                                    viewModel.navigateTo(q)
+                                },
+                            )
+                        }
+
+                        if (showDownloaderSheet) {
+                            val remoteConfig by viewModel.remoteDownloaderConfig.collectAsState()
+                            val remotePushBusy by viewModel.remotePushBusy.collectAsState()
+                            val probingResources by viewModel.probingResources.collectAsState()
+                            latestDownloaderMedia?.let { media ->
+                                DownloaderBottomSheet(
+                                    primaryMedia = media,
+                                    allSources = activeTab.detectedMedia,
+                                    allSubtitles = activeTab.detectedSubtitles,
+                                    playlistGroups = playlistGroups,
+                                    remoteConfig = remoteConfig,
+                                    remotePushBusy = remotePushBusy,
+                                    probingResources = probingResources,
+                                    onDismiss = {
+                                        showDownloaderSheet = false
+                                        viewModel.closeDownloaderSheet()
                                     },
-                                    colors = ButtonDefaults.textButtonColorsPrimary(),
-                                    modifier = Modifier.fillMaxWidth(),
+                                    onRefreshProbe = { viewModel.refreshDetectedResources(userTriggered = true) },
+                                    onAddPlaylistGroup = { viewModel.addPlaylistGroup(it) },
+                                    onPreviewVideo = { previewMedia ->
+                                        showDownloaderSheet = false
+                                        viewModel.closeDownloaderSheet()
+                                        viewModel.playDetectedMedia(previewMedia, startLandscape = true)
+                                    },
+                                    onStartBatchDownload = { videos, subtitles, editedTitle, group, keepRawTs ->
+                                        showDownloaderSheet = false
+                                        viewModel.startBatchDownload(videos, subtitles, editedTitle, group, keepRawTs)
+                                    },
+                                    onStartMseRecord = { editedTitle, group, fastMode ->
+                                        showDownloaderSheet = false
+                                        viewModel.startMseRecording(editedTitle, group, fastMode)
+                                    },
+                                    onSendBatchToRemote = { videos, subtitles, editedTitle, overrideCfg ->
+                                        viewModel.pushBatchToRemote(
+                                            videos = videos,
+                                            subtitles = subtitles,
+                                            editedTitle = editedTitle,
+                                            overrideConfig = overrideCfg,
+                                        ) { res ->
+                                            if (res.ok) showDownloaderSheet = false
+                                        }
+                                    },
                                 )
                             }
                         }
@@ -262,21 +446,53 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun applyImmersiveFullscreen(fullscreen: Boolean) {
-        immersiveFullscreenActive = fullscreen
+    private fun applyImmersiveFullscreen(spec: WindowFullscreenSpec) {
+        immersiveFullscreenActive = spec.immersiveBars
         unlockOrientationRunnable?.let { mainHandler.removeCallbacks(it) }
         unlockOrientationRunnable = null
+        restoreWindowBgRunnable?.let { mainHandler.removeCallbacks(it) }
+        restoreWindowBgRunnable = null
+        systemBarsRunnable?.let { mainHandler.removeCallbacks(it) }
+        systemBarsRunnable = null
 
-        if (fullscreen) {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        if (spec.immersiveBars) {
+            everEnteredImmersive = true
+            window.setBackgroundDrawable(ColorDrawable(android.graphics.Color.BLACK))
+            window.decorView.setBackgroundColor(android.graphics.Color.BLACK)
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            when {
+                spec.systemLandscape -> {
+                    hasForcedOrientation = true
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    val hideBars = Runnable {
+                        if (immersiveFullscreenActive) {
+                            applySystemBarsVisibility(hidden = true)
+                        }
+                    }
+                    systemBarsRunnable = hideBars
+                    mainHandler.postDelayed(hideBars, 160L)
+                }
+                spec.systemPortrait -> {
+                    hasForcedOrientation = true
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    applySystemBarsVisibility(hidden = true)
+                }
+                else -> {
+                    // Seamless web GPU fullscreen: keep Activity in portrait (zero rotation freeze).
+                    applySystemBarsVisibility(hidden = true)
+                }
+            }
         } else {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            val autoRotateOn = runCatching {
-                Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 1
-            }.getOrDefault(false)
-            if (autoRotateOn) {
+            if (!everEnteredImmersive) {
+                window.setBackgroundDrawable(ColorDrawable(spec.normalBgColor))
+                window.decorView.setBackgroundColor(spec.normalBgColor)
+                applySystemBarsVisibility(hidden = false)
+                return
+            }
+            if (hasForcedOrientation) {
+                hasForcedOrientation = false
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 val runnable = Runnable {
                     if (!immersiveFullscreenActive) {
                         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -284,9 +500,33 @@ class MainActivity : ComponentActivity() {
                 }
                 unlockOrientationRunnable = runnable
                 mainHandler.postDelayed(runnable, 450L)
+                val showBars = Runnable {
+                    if (!immersiveFullscreenActive) {
+                        applySystemBarsVisibility(hidden = false)
+                    }
+                }
+                systemBarsRunnable = showBars
+                mainHandler.postDelayed(showBars, 180L)
+                val bgRunnable = Runnable {
+                    if (!immersiveFullscreenActive) {
+                        window.setBackgroundDrawable(ColorDrawable(spec.normalBgColor))
+                        window.decorView.setBackgroundColor(spec.normalBgColor)
+                    }
+                }
+                restoreWindowBgRunnable = bgRunnable
+                mainHandler.postDelayed(bgRunnable, 220L)
+            } else {
+                applySystemBarsVisibility(hidden = false)
+                val bgRunnable = Runnable {
+                    if (!immersiveFullscreenActive) {
+                        window.setBackgroundDrawable(ColorDrawable(spec.normalBgColor))
+                        window.decorView.setBackgroundColor(spec.normalBgColor)
+                    }
+                }
+                restoreWindowBgRunnable = bgRunnable
+                mainHandler.postDelayed(bgRunnable, 260L)
             }
         }
-        applySystemBarsVisibility(hidden = fullscreen)
     }
 
     private fun applySystemBarsVisibility(hidden: Boolean) {
@@ -296,7 +536,6 @@ class MainActivity : ComponentActivity() {
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
-            controller.hide(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars())
         } else {
             controller.show(WindowInsetsCompat.Type.systemBars())
         }
@@ -304,8 +543,80 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action == Intent.ACTION_VIEW) {
-            viewModel.handleExternalIntentUrl(intent.dataString)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(incoming: Intent?) {
+        if (incoming == null) return
+        when (incoming.action) {
+            Intent.ACTION_SEND -> {
+                val sharedText = incoming.getStringExtra(Intent.EXTRA_TEXT)
+                viewModel.extractFirstHttpUrl(sharedText)?.let { url ->
+                    viewModel.handleExternalIntentUrl(url)
+                }
+            }
+            Intent.ACTION_VIEW -> {
+                val uri = incoming.data ?: return
+                val mime = incoming.type.orEmpty().trim().lowercase()
+                val scheme = uri.scheme.orEmpty().lowercase()
+                val lowerPath = uri.path.orEmpty().substringBefore('?').lowercase()
+                val hasVideoExt = listOf(
+                    ".mp4", ".mkv", ".webm", ".mov", ".m4v",
+                    ".ts", ".avi", ".flv", ".m3u8", ".mpd",
+                ).any { lowerPath.endsWith(it) }
+                val isVideoIntent = mime.startsWith("video/") ||
+                    mime == "application/vnd.apple.mpegurl" ||
+                    mime == "application/x-mpegurl" ||
+                    mime == "application/dash+xml" ||
+                    scheme == "content" ||
+                    scheme == "file" ||
+                    hasVideoExt
+                if (isVideoIntent) {
+                    if (scheme == "content") {
+                        runCatching {
+                            contentResolver.takePersistableUriPermission(
+                                uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                            )
+                        }
+                    }
+                    viewModel.playLocalOrExternalVideoUri(
+                        uri = uri,
+                        mimeType = mime.ifBlank { null },
+                    )
+                } else {
+                    viewModel.handleExternalIntentUrl(uri.toString())
+                }
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
+        if (!isChangingConfigurations && !inPip) {
+            viewModel.flushRepositoryNow()
+            viewModel.onAppBackgrounded()
+        }
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (isInPictureInPictureMode) {
+            viewModel.setPipMode(true)
+        } else if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            viewModel.onPipDismissed()
+        } else {
+            viewModel.setPipMode(false)
         }
     }
 
@@ -314,7 +625,15 @@ class MainActivity : ComponentActivity() {
             val params = PictureInPictureParams.Builder()
                 .setAspectRatio(Rational(16, 9))
                 .build()
-            enterPictureInPictureMode(params)
+            val entered = runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
+            if (entered) {
+                viewModel.setPipMode(true)
+            } else {
+                viewModel.setPipMode(false)
+                viewModel.showUiToast("无法开启画中画，请检查系统画中画权限")
+            }
+        } else {
+            viewModel.showUiToast("当前系统版本不支持画中画")
         }
     }
 }

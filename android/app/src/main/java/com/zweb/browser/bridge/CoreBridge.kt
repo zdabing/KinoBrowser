@@ -1,7 +1,8 @@
 package com.zweb.browser.bridge
 
+import uniffi.zbrowser_core.AdBlockDecision
 import uniffi.zbrowser_core.BookmarkRecord
-import uniffi.zbrowser_core.ConvertedExtensionInfo
+import uniffi.zbrowser_core.CosmeticPageResources
 import uniffi.zbrowser_core.DownloadEngine
 import uniffi.zbrowser_core.DownloadTaskSnapshot
 import uniffi.zbrowser_core.EnqueueMediaRequest
@@ -10,15 +11,14 @@ import uniffi.zbrowser_core.ParsedDashManifest
 import uniffi.zbrowser_core.ParsedPlaylist
 import uniffi.zbrowser_core.addAdFilterRules
 import uniffi.zbrowser_core.addAdblockSubscription
-import uniffi.zbrowser_core.convertExtensionPackage
+import uniffi.zbrowser_core.checkAdRequest
+import uniffi.zbrowser_core.cleanTrackingUrl
 import uniffi.zbrowser_core.coreVersion
 import uniffi.zbrowser_core.decryptAes128Segment
-import uniffi.zbrowser_core.decryptBackupPayload
-import uniffi.zbrowser_core.encryptBackupPayload
-import uniffi.zbrowser_core.exportAdblockBundleJson
 import uniffi.zbrowser_core.exportBookmarksHtml
 import uniffi.zbrowser_core.getAdblockBundleVersion
-import uniffi.zbrowser_core.getCosmeticSelectorsForHost
+import uniffi.zbrowser_core.getCosmeticResourcesForUrl
+import uniffi.zbrowser_core.getHiddenClassIdSelectors
 import uniffi.zbrowser_core.initAdblockStorage
 import uniffi.zbrowser_core.listAdblockSubscriptions
 import uniffi.zbrowser_core.parseBookmarksHtml
@@ -27,9 +27,7 @@ import uniffi.zbrowser_core.parseMpd
 import uniffi.zbrowser_core.patchTokenUrl
 import uniffi.zbrowser_core.refreshAdblockSubscriptions
 import uniffi.zbrowser_core.removeAdblockSubscription
-import uniffi.zbrowser_core.resolveChromeCrxDownloadUrl
 import uniffi.zbrowser_core.setAdblockSubscriptionEnabled
-import uniffi.zbrowser_core.shouldBlockAd
 
 /**
  * Kotlin facade over UniFFI bindings for `core/zbrowser-core`.
@@ -55,27 +53,9 @@ object CoreBridge {
         mediaSequence: Long,
     ): ByteArray = decryptAes128Segment(ciphertext, key, ivHex, mediaSequence)
 
-    fun isAdBlocked(url: String, pageHost: String): Boolean =
-        shouldBlockAd(url, pageHost)
-
     fun installAdRules(rules: List<String>) {
         addAdFilterRules(rules)
     }
-
-    fun convertExtensionArchive(
-        archiveBytes: ByteArray,
-        destRootDir: String,
-        hintId: String? = null,
-    ): ConvertedExtensionInfo = convertExtensionPackage(archiveBytes, destRootDir, hintId)
-
-    fun resolveChromeCrxUrl(storeUrlOrId: String): String =
-        resolveChromeCrxDownloadUrl(storeUrlOrId)
-
-    fun encryptBackup(plaintextJson: String, passphrase: String): ByteArray =
-        encryptBackupPayload(plaintextJson, passphrase)
-
-    fun decryptBackup(encryptedBytes: ByteArray, passphrase: String): String =
-        decryptBackupPayload(encryptedBytes, passphrase)
 
     fun parseBookmarksHtml(html: String): List<BookmarkRecord> =
         uniffi.zbrowser_core.parseBookmarksHtml(html)
@@ -147,9 +127,18 @@ object CoreBridge {
     fun getAdblockBundleVersion(): Long =
         uniffi.zbrowser_core.getAdblockBundleVersion().toLong()
 
-    fun exportAdblockBundleJson(): String =
-        uniffi.zbrowser_core.exportAdblockBundleJson()
+    fun checkAdRequest(url: String, pageUrl: String, requestType: String): AdBlockDecision =
+        uniffi.zbrowser_core.checkAdRequest(url, pageUrl, requestType)
 
-    fun getCosmeticSelectorsForHost(host: String): List<String> =
-        uniffi.zbrowser_core.getCosmeticSelectorsForHost(host)
+    fun getCosmeticResourcesForUrl(pageUrl: String): CosmeticPageResources =
+        uniffi.zbrowser_core.getCosmeticResourcesForUrl(pageUrl)
+
+    fun getHiddenClassIdSelectors(
+        pageUrl: String,
+        classes: List<String>,
+        ids: List<String>,
+    ): List<String> = uniffi.zbrowser_core.getHiddenClassIdSelectors(pageUrl, classes, ids)
+
+    fun cleanTrackingUrl(url: String): String =
+        uniffi.zbrowser_core.cleanTrackingUrl(url)
 }

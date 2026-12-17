@@ -1,34 +1,49 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Subtle dark shadow for depth inside adaptive safe zone -->
+
+    <!-- Cobalt browser ring -->
     <path
-        android:fillAlpha="0.28"
-        android:fillColor="#FF040914"
-        android:pathData="M33,34.5 L77,34.5 L77,43.5 L48,69 L77,69 L77,78 L33,78 L33,69 L62,43.5 L33,43.5 Z" />
-    <!-- Primary crisp white geometric Z monogram -->
+        android:pathData="M54,34.5 A18.5,18.5 0 1,1 54,71.5 A18.5,18.5 0 1,1 54,34.5 Z"
+        android:strokeColor="#FF2563EB"
+        android:strokeWidth="5.4" />
+
+    <!-- Tilted cyan orbital arc with clean white halo separation -->
+    <group
+        android:pivotX="54"
+        android:pivotY="53"
+        android:rotation="-26">
+        <path
+            android:pathData="M78.25,49.04 A25.5,12.8 0 1,1 29.75,49.04"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineCap="round"
+            android:strokeWidth="8.6" />
+        <path
+            android:pathData="M78.25,49.04 A25.5,12.8 0 1,1 29.75,49.04"
+            android:strokeColor="#FF38BDF8"
+            android:strokeLineCap="round"
+            android:strokeWidth="4.2" />
+    </group>
+
+    <!-- Centered rounded download arrow -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M32,32 L76,32 L76,41 L47,66.5 L76,66.5 L76,75.5 L32,75.5 L32,66.5 L61,41 L32,41 Z" />
-    <!-- Luminous cyan accent play spark -->
-    <path android:pathData="M65.5,48 L76.5,54 L65.5,60 Z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endX="76.5"
-                android:endY="54"
-                android:startX="65.5"
-                android:startY="48"
-                android:type="linear">
-                <item
-                    android:color="#FF7DD3FC"
-                    android:offset="0.0" />
-                <item
-                    android:color="#FF0EA5E9"
-                    android:offset="1.0" />
-            </gradient>
-        </aapt:attr>
-    </path>
+        android:pathData="M54,44.0 V55.6"
+        android:strokeColor="#FF2563EB"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.8" />
+    <path
+        android:pathData="M48.8,51.0 L54,56.2 L59.2,51.0"
+        android:strokeColor="#FF2563EB"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.8" />
+    <path
+        android:pathData="M46.8,60.8 H61.2"
+        android:strokeColor="#FF2563EB"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.8" />
 </vector>

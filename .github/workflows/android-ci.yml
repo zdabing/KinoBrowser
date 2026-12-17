@@ -35,11 +35,11 @@ jobs:
 
       - uses: android-actions/setup-android@v3
         with:
-          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+          packages: "platforms;android-37 platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: core/zbrowser-core
@@ -61,7 +61,7 @@ jobs:
       - name: Build Rust Core native libraries for Android
         run: |
           export ANDROID_NDK_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.2.12479018"
-          (cd core/zbrowser-core && cargo ndk -t arm64-v8a -t armeabi-v7a -o ../../android/app/src/main/jniLibs build --release --lib)
+          (cd core/zbrowser-core && cargo ndk -t arm64-v8a -o ../../android/app/src/main/jniLibs build --release --lib)
 
       - name: Generate UniFFI Kotlin bindings
         run: |
@@ -71,17 +71,52 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.10.2"
+          gradle-version: "9.3.1"
 
-      - name: Assemble Gecko & Lite Debug APKs
-        run: gradle -p android :app:assembleGeckoDebug :app:assembleLiteDebug --no-daemon
+      - name: Compute release version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            BASE_VER="${GITHUB_REF_NAME#v}"
+          else
+            V_MAJ=$(grep -E '^VERSION_MAJOR=' android/version.properties | cut -d= -f2 | tr -d '[:space:]')
+            V_MIN=$(grep -E '^VERSION_MINOR=' android/version.properties | cut -d= -f2 | tr -d '[:space:]')
+            V_PAT=$(grep -E '^VERSION_PATCH=' android/version.properties | cut -d= -f2 | tr -d '[:space:]')
+            BASE_VER="${V_MAJ:-0}.${V_MIN:-2}.${V_PAT:-0}"
+          fi
+          APP_VERSION_NAME="${BASE_VER}.${GITHUB_RUN_NUMBER:-1}"
+          APP_VERSION_CODE=$(( $(date +%s) / 10 ))
+          echo "version_name=${APP_VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${APP_VERSION_CODE}" >> "$GITHUB_OUTPUT"
+
+      - name: Run Android JVM unit tests
+        run: gradle -p android :app:testDebugUnitTest --no-daemon
+
+      - name: Assemble Release APK
+        env:
+          KINO_RELEASE_KEYSTORE_BASE64: ${{ secrets.KINO_RELEASE_KEYSTORE_BASE64 }}
+          KINO_RELEASE_STORE_PASSWORD: ${{ secrets.KINO_RELEASE_STORE_PASSWORD }}
+          KINO_RELEASE_KEY_ALIAS: ${{ secrets.KINO_RELEASE_KEY_ALIAS }}
+          KINO_RELEASE_KEY_PASSWORD: ${{ secrets.KINO_RELEASE_KEY_PASSWORD }}
+        run: |
+          SIGNING_ARGS=""
+          if [[ -n "${KINO_RELEASE_KEYSTORE_BASE64:-}" ]]; then
+            echo "$KINO_RELEASE_KEYSTORE_BASE64" | base64 -d > /tmp/kino-release.jks
+            export KINO_RELEASE_STORE_FILE=/tmp/kino-release.jks
+          elif [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" ]]; then
+            echo "::warning::KINO_RELEASE_KEYSTORE_BASE64 not configured; falling back to debug release signing for PR verification only."
+            SIGNING_ARGS="-PallowDebugReleaseSigning=true"
+          else
+            echo "::error::KINO_RELEASE_KEYSTORE_BASE64 is required for non-PR release builds."
+            exit 1
+          fi
+          gradle -p android :app:assembleRelease --no-daemon $SIGNING_ARGS \
+            -PappVersionName="${{ steps.ver.outputs.version_name }}" \
+            -PappVersionCode="${{ steps.ver.outputs.version_code }}"
+          BUILT_APK=$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)
+          cp "$BUILT_APK" "android/app/build/outputs/apk/release/KinoBrowser-v${{ steps.ver.outputs.version_name }}-arm64-v8a.apk"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: kinobrowser-gecko-debug-apk
-          path: android/app/build/outputs/apk/gecko/debug/app-gecko-debug.apk
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: kinobrowser-lite-debug-apk
-          path: android/app/build/outputs/apk/lite/debug/app-lite-debug.apk
+          name: KinoBrowser-v${{ steps.ver.outputs.version_name }}-arm64-v8a
+          path: android/app/build/outputs/apk/release/KinoBrowser-v${{ steps.ver.outputs.version_name }}-arm64-v8a.apk

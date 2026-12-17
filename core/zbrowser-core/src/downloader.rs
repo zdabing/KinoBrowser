@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use url::Url;
@@ -127,6 +127,8 @@ struct PersistedTask {
     total_bytes_estimate: i64,
     container_type: String,
     created_at_ms: i64,
+    #[serde(default)]
+    relay_attempts: i32,
     error_message: Option<String>,
     segment_paths: Vec<String>,
 }
@@ -180,6 +182,9 @@ struct TaskInternal {
     lease: TokenLeaseState,
     error_message: Option<String>,
     cancel_flag: Arc<AtomicBool>,
+    is_running: bool,
+    active_generation: u64,
+    next_relay_after_ms: i64,
     segment_paths: Vec<String>,
 }
 
@@ -237,6 +242,7 @@ impl TaskInternal {
             total_bytes_estimate: self.total_bytes_estimate,
             container_type: self.container_type.clone(),
             created_at_ms: self.created_at_ms,
+            relay_attempts: self.relay_attempts,
             error_message: self.error_message.clone(),
             segment_paths: self.segment_paths.clone(),
         }
@@ -269,7 +275,7 @@ impl TaskInternal {
             eta_seconds: 0,
             container_type: p.container_type,
             created_at_ms: p.created_at_ms,
-            relay_attempts: 0,
+            relay_attempts: p.relay_attempts.max(0),
             last_relay_at_ms: 0,
             lease: TokenLeaseState {
                 stream_url: p.stream_url,
@@ -277,6 +283,9 @@ impl TaskInternal {
             },
             error_message: p.error_message,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            is_running: false,
+            active_generation: 0,
+            next_relay_after_ms: 0,
             segment_paths: p.segment_paths,
         }
     }
@@ -369,16 +378,25 @@ pub fn detect_container_by_url(url: &str) -> &'static str {
     }
 }
 
+const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+    "co.uk", "org.uk", "ac.uk",
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+    "co.jp", "ne.jp", "or.jp",
+    "com.hk", "com.tw", "com.au", "co.kr", "com.sg", "com.my", "com.vn", "com.br",
+    "github.io", "pages.dev", "vercel.app", "netlify.app", "appspot.com",
+];
+
 fn registrable_suffix(host: &str) -> String {
-    let parts: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let parts: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
     if parts.len() <= 2 {
-        host.to_ascii_lowercase()
+        return clean;
+    }
+    let last_two = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+    if parts.len() >= 3 && MULTI_LABEL_PUBLIC_SUFFIXES.contains(&last_two.as_str()) {
+        format!("{}.{}", parts[parts.len() - 3], last_two)
     } else {
-        format!(
-            "{}.{}",
-            parts[parts.len() - 2].to_ascii_lowercase(),
-            parts[parts.len() - 1].to_ascii_lowercase()
-        )
+        last_two
     }
 }
 
@@ -507,22 +525,41 @@ impl SpeedWindow {
     }
 }
 
-fn write_json_atomic_sync<T: Serialize>(path: &Path, value: &T) {
+static PERSIST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_json_atomic_locked<T: Serialize>(path: &Path, value: &T) {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let tmp = PathBuf::from(format!("{}.part", path.display()));
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = PathBuf::from(format!("{}.{}.{}.tmp", path.display(), std::process::id(), seq));
     if let Ok(bytes) = serde_json::to_vec(value) {
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        let write_ok = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(&bytes)?;
+            f.sync_all()
+        });
+        if write_ok.is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
+}
+
+fn write_json_atomic_sync<T: Serialize>(path: &Path, value: &T) {
+    let _guard = PERSIST_LOCK.get_or_init(|| Mutex::new(())).lock();
+    write_json_atomic_locked(path, value);
 }
 
 fn persist_tasks_atomic(
     storage_path: &Arc<RwLock<Option<PathBuf>>>,
     tasks: &Arc<RwLock<HashMap<String, TaskInternal>>>,
 ) {
+    let _guard = PERSIST_LOCK.get_or_init(|| Mutex::new(())).lock();
     let path_opt = storage_path.read().ok().and_then(|g| g.clone());
     let Some(path) = path_opt else {
         return;
@@ -531,7 +568,7 @@ fn persist_tasks_atomic(
         Ok(guard) => guard.values().map(TaskInternal::to_persisted).collect(),
         Err(_) => return,
     };
-    write_json_atomic_sync(&path, &persisted);
+    write_json_atomic_locked(&path, &persisted);
 }
 
 #[derive(uniffi::Object)]
@@ -578,16 +615,26 @@ impl DownloadEngine {
         }
 
         if file_path.exists() {
-            if let Ok(raw) = std::fs::read_to_string(&file_path) {
-                if let Ok(records) = serde_json::from_str::<Vec<PersistedTask>>(&raw) {
-                    let mut guard = self.tasks.write().map_err(|_| CoreError::IoError {
-                        detail: "Task store lock poisoned".to_string(),
-                    })?;
-                    for rec in records {
-                        guard.entry(rec.task_id.clone()).or_insert_with(|| {
-                            TaskInternal::from_persisted(rec)
-                        });
+            match std::fs::read_to_string(&file_path) {
+                Ok(raw) => match serde_json::from_str::<Vec<PersistedTask>>(&raw) {
+                    Ok(records) => {
+                        let mut guard = self.tasks.write().map_err(|_| CoreError::IoError {
+                            detail: "Task store lock poisoned".to_string(),
+                        })?;
+                        for rec in records {
+                            guard.entry(rec.task_id.clone()).or_insert_with(|| {
+                                TaskInternal::from_persisted(rec)
+                            });
+                        }
                     }
+                    Err(_) => {
+                        let backup = dir.join(format!("tasks.json.corrupt.{}", now_epoch_ms()));
+                        let _ = std::fs::rename(&file_path, &backup);
+                    }
+                },
+                Err(_) => {
+                    let backup = dir.join(format!("tasks.json.corrupt.{}", now_epoch_ms()));
+                    let _ = std::fs::rename(&file_path, &backup);
                 }
             }
         }
@@ -660,6 +707,9 @@ impl DownloadEngine {
             },
             error_message: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            is_running: false,
+            active_generation: 0,
+            next_relay_after_ms: 0,
             segment_paths: Vec::new(),
         };
         let snap = task.snapshot();
@@ -675,6 +725,7 @@ impl DownloadEngine {
 
     pub fn start_or_resume_task(&self, task_id: String) -> Result<DownloadTaskSnapshot, CoreError> {
         let (
+            generation,
             page_url,
             stream_url,
             audio_url,
@@ -696,12 +747,18 @@ impl DownloadEngine {
                 .ok_or_else(|| CoreError::TaskNotFound {
                     detail: format!("Unknown task: {task_id}"),
                 })?;
+            if task.is_running && !task.cancel_flag.load(Ordering::SeqCst) {
+                return Ok(task.snapshot());
+            }
             let new_flag = Arc::new(AtomicBool::new(false));
             task.cancel_flag = Arc::clone(&new_flag);
+            task.is_running = true;
+            task.active_generation = task.active_generation.saturating_add(1);
             task.state = DownloadTaskState::Downloading;
             task.failed_segments = 0;
             task.error_message = None;
             (
+                task.active_generation,
                 task.page_url.clone(),
                 task.stream_url.clone(),
                 task.audio_url.clone(),
@@ -727,6 +784,7 @@ impl DownloadEngine {
                 tasks,
                 storage_path,
                 task_id,
+                generation,
                 page_url,
                 stream_url,
                 audio_url,
@@ -772,6 +830,7 @@ impl DownloadEngine {
                     detail: format!("Unknown task: {task_id}"),
                 })?;
             task.cancel_flag.store(true, Ordering::SeqCst);
+            task.is_running = false;
             if task.state != DownloadTaskState::Completed {
                 task.state = DownloadTaskState::Paused;
                 task.speed_bytes_per_sec = 0;
@@ -833,6 +892,7 @@ impl DownloadEngine {
         task_id: String,
         reason: String,
     ) -> Result<DownloadTaskSnapshot, CoreError> {
+        let now_ms = now_epoch_ms();
         let res = {
             let mut guard = self.tasks.write().map_err(|_| CoreError::IoError {
                 detail: "Task store lock poisoned".to_string(),
@@ -843,7 +903,29 @@ impl DownloadEngine {
                     detail: format!("Unknown task: {task_id}"),
                 })?;
             task.cancel_flag.store(true, Ordering::SeqCst);
-            if task.relay_attempts >= MAX_RELAY_ATTEMPTS {
+            task.is_running = false;
+            if task.state == DownloadTaskState::Relaying {
+                task.relay_attempts += 1;
+                task.last_relay_at_ms = now_ms;
+                if task.relay_attempts >= MAX_RELAY_ATTEMPTS {
+                    task.state = DownloadTaskState::Failed;
+                    task.error_message =
+                        Some(format!("Relay limit exceeded ({MAX_RELAY_ATTEMPTS}): {reason}"));
+                    task.eta_seconds = 0;
+                    Err(CoreError::RelayLimitExceeded {
+                        detail: task.error_message.clone().unwrap_or_default(),
+                    })
+                } else {
+                    let shift = (task.relay_attempts - 1).clamp(0, 4) as u32;
+                    let backoff_ms = (1_500i64 << shift).min(15_000);
+                    task.next_relay_after_ms = now_ms + backoff_ms;
+                    task.state = DownloadTaskState::Relaying;
+                    task.speed_bytes_per_sec = 0;
+                    task.eta_seconds = 0;
+                    task.error_message = Some(reason);
+                    Ok(task.snapshot())
+                }
+            } else if task.relay_attempts >= MAX_RELAY_ATTEMPTS {
                 task.state = DownloadTaskState::Failed;
                 task.error_message =
                     Some(format!("Relay limit exceeded ({MAX_RELAY_ATTEMPTS}): {reason}"));
@@ -852,6 +934,7 @@ impl DownloadEngine {
                     detail: task.error_message.clone().unwrap_or_default(),
                 })
             } else {
+                task.next_relay_after_ms = 0;
                 task.state = DownloadTaskState::Relaying;
                 task.speed_bytes_per_sec = 0;
                 task.eta_seconds = 0;
@@ -868,7 +951,40 @@ impl DownloadEngine {
         task_id: String,
         fresh_url: String,
     ) -> Result<DownloadTaskSnapshot, CoreError> {
-        let now_ms = now_epoch_ms();
+        let wait_ms = {
+            let now_ms = now_epoch_ms();
+            let mut guard = self.tasks.write().map_err(|_| CoreError::IoError {
+                detail: "Task store lock poisoned".to_string(),
+            })?;
+            let task = guard
+                .get_mut(&task_id)
+                .ok_or_else(|| CoreError::TaskNotFound {
+                    detail: format!("Unknown task: {task_id}"),
+                })?;
+
+            if task.relay_attempts >= MAX_RELAY_ATTEMPTS {
+                task.state = DownloadTaskState::Failed;
+                task.error_message = Some("Relay retry limit exceeded".to_string());
+                task.eta_seconds = 0;
+                drop(guard);
+                persist_tasks_atomic(&self.storage_path, &self.tasks);
+                return Err(CoreError::RelayLimitExceeded {
+                    detail: "Relay retry limit exceeded".to_string(),
+                });
+            }
+
+            let elapsed = now_ms - task.last_relay_at_ms;
+            if task.last_relay_at_ms > 0 && elapsed >= 0 && elapsed < RELAY_COOLDOWN_MS {
+                (RELAY_COOLDOWN_MS - elapsed) as u64
+            } else {
+                0
+            }
+        };
+
+        if wait_ms > 0 {
+            std::thread::sleep(Duration::from_millis(wait_ms.min(RELAY_COOLDOWN_MS as u64)));
+        }
+
         {
             let mut guard = self.tasks.write().map_err(|_| CoreError::IoError {
                 detail: "Task store lock poisoned".to_string(),
@@ -883,18 +999,16 @@ impl DownloadEngine {
                 task.state = DownloadTaskState::Failed;
                 task.error_message = Some("Relay retry limit exceeded".to_string());
                 task.eta_seconds = 0;
+                drop(guard);
+                persist_tasks_atomic(&self.storage_path, &self.tasks);
                 return Err(CoreError::RelayLimitExceeded {
                     detail: "Relay retry limit exceeded".to_string(),
                 });
             }
 
-            let elapsed = now_ms - task.last_relay_at_ms;
-            if task.last_relay_at_ms > 0 && elapsed < RELAY_COOLDOWN_MS {
-                std::thread::sleep(Duration::from_millis((RELAY_COOLDOWN_MS - elapsed) as u64));
-            }
-
             task.relay_attempts += 1;
             task.last_relay_at_ms = now_epoch_ms();
+            task.next_relay_after_ms = 0;
             task.stream_url = patch_token_url_internal(&fresh_url, &task.stream_url);
             task.lease.stream_url = task.stream_url.clone();
             task.error_message = None;
@@ -992,10 +1106,11 @@ impl DownloadEngine {
     }
 
     pub fn tasks_needing_relay(&self) -> Vec<DownloadTaskSnapshot> {
+        let now_ms = now_epoch_ms();
         match self.tasks.read() {
             Ok(guard) => guard
                 .values()
-                .filter(|t| t.state == DownloadTaskState::Relaying)
+                .filter(|t| t.state == DownloadTaskState::Relaying && now_ms >= t.next_relay_after_ms)
                 .map(TaskInternal::snapshot)
                 .collect(),
             Err(_) => Vec::new(),
@@ -1055,12 +1170,31 @@ async fn download_optional_subtitle(
     }
 }
 
+struct RunningGuard {
+    tasks: Arc<RwLock<HashMap<String, TaskInternal>>>,
+    task_id: String,
+    generation: u64,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tasks.write() {
+            if let Some(t) = guard.get_mut(&self.task_id) {
+                if t.active_generation == self.generation {
+                    t.is_running = false;
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_download_job(
     client: reqwest::Client,
     tasks: Arc<RwLock<HashMap<String, TaskInternal>>>,
     storage_path: Arc<RwLock<Option<PathBuf>>>,
     task_id: String,
+    generation: u64,
     page_url: String,
     stream_url: String,
     audio_url: Option<String>,
@@ -1073,6 +1207,11 @@ async fn run_download_job(
     concurrency: i32,
     cancel_flag: Arc<AtomicBool>,
 ) {
+    let _running_guard = RunningGuard {
+        tasks: Arc::clone(&tasks),
+        task_id: task_id.clone(),
+        generation,
+    };
     let cred_source = if !page_url.trim().is_empty() {
         page_url.as_str()
     } else {
@@ -1816,20 +1955,25 @@ async fn download_direct_or_dash(
         return None;
     }
 
+    let mut completed_directly = false;
     if let Ok(mut guard) = tasks.write() {
         if let Some(t) = guard.get_mut(task_id) {
             t.completed_segments = 100;
             t.downloaded_bytes = video_bytes_written;
             t.speed_bytes_per_sec = 0;
             t.eta_seconds = 0;
-            t.state = if t.subtitle_path.is_some() {
-                DownloadTaskState::Muxing
+            if t.subtitle_path.is_some() {
+                t.state = DownloadTaskState::Muxing;
             } else {
-                DownloadTaskState::Completed
-            };
+                t.state = DownloadTaskState::Completed;
+                completed_directly = true;
+            }
         }
     }
     persist_tasks_atomic(storage_path, tasks);
+    if completed_directly {
+        let _ = tokio::fs::remove_dir_all(cache_dir).await;
+    }
     None
 }
 
@@ -1868,7 +2012,9 @@ async fn stream_url_to_file(
         0
     };
 
-    for attempt in 0..4usize {
+    let mut error_retries = 0usize;
+    let mut range_hops = 0usize;
+    loop {
         if cancel_flag.load(Ordering::SeqCst) {
             return Err(DirectFetchError::Other("Cancelled".to_string()));
         }
@@ -1891,15 +2037,24 @@ async fn stream_url_to_file(
 
         match attempt_res {
             Ok(written) => return Ok(written),
+            Err(DirectAttemptError::Continue(next_offset)) => {
+                offset = next_offset;
+                range_hops += 1;
+                if range_hops >= 2048 {
+                    return Err(DirectFetchError::Other("分片范围请求次数过多".to_string()));
+                }
+                continue;
+            }
             Err(DirectAttemptError::Fatal(err)) => return Err(err),
             Err(DirectAttemptError::Restart(msg)) => {
                 offset = 0;
                 saved_state = None;
                 let _ = tokio::fs::remove_file(state_path).await;
                 let _ = tokio::fs::write(part_path, b"").await;
-                if attempt >= 3 {
+                if error_retries >= 3 {
                     return Err(DirectFetchError::Other(msg));
                 }
+                error_retries += 1;
             }
             Err(DirectAttemptError::Retryable(msg)) => {
                 let can_resume = saved_state
@@ -1910,21 +2065,21 @@ async fn stream_url_to_file(
                 } else {
                     0
                 };
-                if attempt >= 3 {
+                if error_retries >= 3 {
                     return Err(DirectFetchError::Other(msg));
                 }
+                error_retries += 1;
             }
         }
 
-        let backoff_ms = (500u64 << attempt).min(3000);
+        let backoff_ms = (500u64 << (error_retries.saturating_sub(1))).min(3000);
         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
     }
-
-    Err(DirectFetchError::Other("直链下载重试次数已耗尽".to_string()))
 }
 
 enum DirectAttemptError {
     Fatal(DirectFetchError),
+    Continue(u64),
     Restart(String),
     Retryable(String),
 }
@@ -2004,6 +2159,19 @@ async fn run_direct_attempt(
         return Err(DirectAttemptError::Fatal(DirectFetchError::PlaylistFallback(txt)));
     }
 
+    if content_type.contains("dash+xml")
+        || url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(url)
+            .to_ascii_lowercase()
+            .ends_with(".mpd")
+    {
+        return Err(DirectAttemptError::Fatal(DirectFetchError::Other(
+            "不支持将未解析的 DASH 清单 (.mpd) 直接保存为视频".to_string(),
+        )));
+    }
+
     if content_type.contains("text/html") || content_type.contains("application/json") {
         return Err(DirectAttemptError::Fatal(DirectFetchError::Other(
             "服务器返回了网页或错误响应，请检查链接或重试".to_string(),
@@ -2044,13 +2212,19 @@ async fn run_direct_attempt(
         else {
             return Err(DirectAttemptError::Restart("Content-Range 无效".to_string()));
         };
+        let Some(next_end) = end.checked_add(1) else {
+            return Err(DirectAttemptError::Restart("Content-Range 溢出".to_string()));
+        };
+        let Some(range_span) = end.checked_sub(offset).and_then(|d| d.checked_add(1)) else {
+            return Err(DirectAttemptError::Restart("Content-Range 范围无效".to_string()));
+        };
         let prev_total = saved_state.as_ref().and_then(|s| s.total);
         let prev_etag = saved_state.as_ref().and_then(|s| s.etag.as_deref());
         let prev_mod = saved_state.as_ref().and_then(|s| s.last_modified.as_deref());
         let range_ok = start == offset
             && end >= offset
-            && end + 1 == total
-            && content_len.is_none_or(|len| len == end - offset + 1)
+            && next_end <= total
+            && content_len.is_none_or(|len| len == range_span)
             && (offset == 0 || prev_total.is_none_or(|pt| pt == total))
             && (offset == 0
                 || prev_etag.is_none()
@@ -2190,7 +2364,10 @@ async fn run_direct_attempt(
         return Err(DirectAttemptError::Retryable("服务器返回了空文件".to_string()));
     }
     if let Some(tot) = total_expected {
-        if written_total != tot {
+        if written_total < tot {
+            if status == 206 && written_total > offset {
+                return Err(DirectAttemptError::Continue(written_total));
+            }
             return Err(DirectAttemptError::Retryable(
                 "文件尚未下载完整，正在断点续传".to_string(),
             ));
@@ -2313,7 +2490,8 @@ async fn fetch_text_checked(
     headers: &HeaderMap,
     cancel_flag: &AtomicBool,
 ) -> Result<(String, String), FetchOutcome> {
-    let (resp, final_url) =
+    const MAX_PLAYLIST_TEXT_BYTES: usize = 4 * 1024 * 1024;
+    let (mut resp, final_url) =
         send_with_safe_redirects(client, url, headers, cancel_flag, false).await?;
     let code = resp.status().as_u16();
     if code == 401 || code == 403 {
@@ -2322,10 +2500,22 @@ async fn fetch_text_checked(
     if !resp.status().is_success() {
         return Err(FetchOutcome::Other(format!("HTTP {code}")));
     }
-    let text = resp
-        .text()
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| FetchOutcome::Other(e.to_string()))?;
+        .map_err(|e| FetchOutcome::Other(e.to_string()))?
+    {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err(FetchOutcome::Other("Cancelled".to_string()));
+        }
+        if buf.len() + chunk.len() > MAX_PLAYLIST_TEXT_BYTES {
+            return Err(FetchOutcome::Other("播放列表超过 4 MB 大小限制".to_string()));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8(buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     Ok((text, final_url))
 }
 
@@ -2473,6 +2663,7 @@ fn trigger_relay_state(
                 t.eta_seconds = 0;
             } else {
                 t.state = DownloadTaskState::Relaying;
+                t.next_relay_after_ms = 0;
                 t.error_message = Some(reason);
                 t.speed_bytes_per_sec = 0;
                 t.eta_seconds = 0;
@@ -2499,4 +2690,212 @@ fn set_failed(
         }
     }
     persist_tasks_atomic(storage_path, tasks);
+}
+
+#[cfg(test)]
+mod downloader_security_tests {
+    use super::*;
+
+    #[test]
+    fn relay_failure_increments_attempts_backs_off_and_stops_at_limit() {
+        let engine = DownloadEngine::new().unwrap();
+        let tmp = std::env::temp_dir().join("zbrowser_test_relay_backoff");
+        let _ = std::fs::remove_dir_all(&tmp);
+        engine
+            .enqueue_media_task(EnqueueMediaRequest {
+                task_id: "r1".to_string(),
+                title: "Relay Backoff Test".to_string(),
+                page_url: "https://example.com/v".to_string(),
+                stream_url: "https://cdn.example.com/a.m3u8?tok=1".to_string(),
+                audio_url: None,
+                subtitle_url: None,
+                playlist_group: "Test".to_string(),
+                cache_dir: tmp.to_string_lossy().to_string(),
+                output_path: tmp.join("out.mp4").to_string_lossy().to_string(),
+                referer: "https://example.com/".to_string(),
+                user_agent: "KinoTest/1.0".to_string(),
+                cookie: String::new(),
+                concurrency: 2,
+                total_bytes_estimate: 512,
+            })
+            .unwrap();
+
+        let first = engine
+            .mark_relay_needed("r1".to_string(), "HTTP 403".to_string())
+            .unwrap();
+        assert_eq!(first.state, DownloadTaskState::Relaying);
+        assert_eq!(first.relay_attempts, 0);
+        assert_eq!(engine.tasks_needing_relay().len(), 1);
+
+        let second = engine
+            .mark_relay_needed("r1".to_string(), "Relay empty".to_string())
+            .unwrap();
+        assert_eq!(second.relay_attempts, 1);
+        assert!(engine.tasks_needing_relay().is_empty());
+
+        for _ in 1..(MAX_RELAY_ATTEMPTS - 1) {
+            engine
+                .mark_relay_needed("r1".to_string(), "Relay still failing".to_string())
+                .unwrap();
+        }
+        let err = engine
+            .mark_relay_needed("r1".to_string(), "Final failure".to_string())
+            .unwrap_err();
+        assert!(matches!(err, CoreError::RelayLimitExceeded { .. }));
+        let listed = engine.list_tasks();
+        let final_snap = listed.into_iter().find(|t| t.task_id == "r1").unwrap();
+        assert_eq!(final_snap.state, DownloadTaskState::Failed);
+        assert_eq!(final_snap.relay_attempts, MAX_RELAY_ATTEMPTS);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn init_storage_backs_up_corrupt_tasks_json() {
+        let engine = DownloadEngine::new().unwrap();
+        let tmp = std::env::temp_dir().join("zbrowser_test_corrupt_json");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("tasks.json"), "{not-valid-json").unwrap();
+
+        let loaded = engine
+            .init_storage(tmp.to_string_lossy().to_string())
+            .unwrap();
+        assert!(loaded.is_empty());
+        let has_backup = std::fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("tasks.json.corrupt.")
+            });
+        assert!(has_backup);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn start_or_resume_deduplicates_already_running_task() {
+        let engine = DownloadEngine::new().unwrap();
+        let tmp = std::env::temp_dir().join("zbrowser_test_dedup_run");
+        let _ = std::fs::remove_dir_all(&tmp);
+        engine
+            .enqueue_media_task(EnqueueMediaRequest {
+                task_id: "d1".to_string(),
+                title: "Dedup Run".to_string(),
+                page_url: "https://example.com/v".to_string(),
+                stream_url: "https://cdn.example.com/v.mp4".to_string(),
+                audio_url: None,
+                subtitle_url: None,
+                playlist_group: "Test".to_string(),
+                cache_dir: tmp.to_string_lossy().to_string(),
+                output_path: tmp.join("v.mp4").to_string_lossy().to_string(),
+                referer: String::new(),
+                user_agent: String::new(),
+                cookie: String::new(),
+                concurrency: 2,
+                total_bytes_estimate: 100,
+            })
+            .unwrap();
+
+        {
+            let mut guard = engine.tasks.write().unwrap();
+            let t = guard.get_mut("d1").unwrap();
+            t.is_running = true;
+            t.active_generation = 7;
+            t.cancel_flag.store(false, Ordering::SeqCst);
+        }
+
+        let snap = engine.start_or_resume_task("d1".to_string()).unwrap();
+        assert_eq!(snap.task_id, "d1");
+        let gen = engine.tasks.read().unwrap().get("d1").unwrap().active_generation;
+        assert_eq!(gen, 7);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cookie_scope_respects_multi_label_public_suffixes() {
+        assert!(!shares_cookie_scope("https://a.co.uk/v", "https://b.co.uk/v"));
+        assert!(!shares_cookie_scope("https://app1.github.io/v", "https://app2.github.io/v"));
+        assert!(shares_cookie_scope(
+            "https://cdn.example.co.uk/v",
+            "https://www.example.co.uk/p"
+        ));
+    }
+
+    #[test]
+    fn parse_content_range_handles_valid_and_malformed() {
+        assert_eq!(
+            parse_content_range("bytes 0-99/1000"),
+            Some((0, 99, 1000))
+        );
+        assert_eq!(parse_content_range("bytes */1000"), None);
+        assert_eq!(parse_content_range("invalid"), None);
+    }
+
+    #[test]
+    fn relay_attempts_persist_across_restart_and_invalid_utf8_backed_up() {
+        let tmp = std::env::temp_dir().join("zbrowser_test_relay_persist");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dir_str = tmp.to_string_lossy().to_string();
+
+        let engine1 = DownloadEngine::new().unwrap();
+        engine1.init_storage(dir_str.clone()).unwrap();
+        engine1
+            .enqueue_media_task(EnqueueMediaRequest {
+                task_id: "rp1".to_string(),
+                title: "Relay Persist".to_string(),
+                page_url: "https://example.com/v".to_string(),
+                stream_url: "https://cdn.example.com/v.m3u8".to_string(),
+                audio_url: None,
+                subtitle_url: None,
+                playlist_group: "Test".to_string(),
+                cache_dir: tmp.to_string_lossy().to_string(),
+                output_path: tmp.join("v.mp4").to_string_lossy().to_string(),
+                referer: String::new(),
+                user_agent: String::new(),
+                cookie: String::new(),
+                concurrency: 2,
+                total_bytes_estimate: 100,
+            })
+            .unwrap();
+        engine1
+            .mark_relay_needed("rp1".to_string(), "HTTP 403".to_string())
+            .unwrap();
+        let after_fail = engine1
+            .mark_relay_needed("rp1".to_string(), "Relay empty".to_string())
+            .unwrap();
+        assert_eq!(after_fail.relay_attempts, 1);
+
+        let engine2 = DownloadEngine::new().unwrap();
+        let restored = engine2.init_storage(dir_str).unwrap();
+        let rp1 = restored.into_iter().find(|t| t.task_id == "rp1").unwrap();
+        assert_eq!(rp1.relay_attempts, 1);
+
+        // Verify invalid UTF-8 tasks.json triggers backup instead of silent overwrite.
+        let utf8_dir = std::env::temp_dir().join("zbrowser_test_invalid_utf8_json");
+        let _ = std::fs::remove_dir_all(&utf8_dir);
+        std::fs::create_dir_all(&utf8_dir).unwrap();
+        std::fs::write(utf8_dir.join("tasks.json"), [0xffu8, 0xfeu8, 0x00u8]).unwrap();
+        let engine3 = DownloadEngine::new().unwrap();
+        let empty = engine3
+            .init_storage(utf8_dir.to_string_lossy().to_string())
+            .unwrap();
+        assert!(empty.is_empty());
+        let backed_up = std::fs::read_dir(&utf8_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("tasks.json.corrupt.")
+            });
+        assert!(backed_up);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&utf8_dir);
+    }
 }

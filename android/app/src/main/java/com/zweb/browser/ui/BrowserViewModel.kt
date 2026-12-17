@@ -10,34 +10,59 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MimeTypes
 import com.zweb.browser.bridge.CoreBridge
 import com.zweb.browser.browser.AdBlockFilter
+import com.zweb.browser.browser.MediaProbePipeline
+import com.zweb.browser.browser.MediaSniffRules
 import com.zweb.browser.browser.SnifferCallbacks
 import com.zweb.browser.data.BrowserRepository
 import com.zweb.browser.engine.BrowserEngineAdapter
 import com.zweb.browser.engine.BrowserEngineFactory
-import com.zweb.browser.engine.InstalledExtensionItem
 import com.zweb.browser.model.ActivePageVideoState
+import com.zweb.browser.model.AddressBarPosition
 import com.zweb.browser.model.AppRoute
 import com.zweb.browser.model.AspectRatioMode
 import com.zweb.browser.model.BookmarkItem
 import com.zweb.browser.model.BrowserTab
+import com.zweb.browser.model.ClosedTabUndo
 import com.zweb.browser.model.DetectedMedia
+import com.zweb.browser.model.ExternalSchemePrompt
+import com.zweb.browser.model.FileChooserPrompt
+import com.zweb.browser.model.FindInPageState
+import com.zweb.browser.model.GenericDownloadPrompt
 import com.zweb.browser.model.HistoryEntry
+import com.zweb.browser.model.HttpAuthPrompt
+import com.zweb.browser.model.JsDialogPrompt
 import com.zweb.browser.model.MediaKind
 import com.zweb.browser.model.MediaPanelPosition
 import com.zweb.browser.model.OmniboxSuggestion
 import com.zweb.browser.model.PendingRedirectPrompt
 import com.zweb.browser.model.PrivacyShieldConfig
 import com.zweb.browser.model.QualityOption
+import com.zweb.browser.model.RemoteDownloaderConfig
+import com.zweb.browser.model.RemoteDownloaderType
 import com.zweb.browser.model.SubtitleOption
+import com.zweb.browser.model.SubtitleStyleConfig
+import com.zweb.browser.model.WebContextMenuTarget
+import com.zweb.browser.model.WebPageError
+import com.zweb.browser.model.WebPermissionPrompt
+import com.zweb.browser.network.CronetHttpClient
 import com.zweb.browser.player.CinemaPlayerController
+import com.zweb.browser.player.DlnaDevice
 import com.zweb.browser.proxy.LocalMediaProxy
+import com.zweb.browser.proxy.MseRecordingState
+import com.zweb.browser.proxy.MseStreamRecorder
 import com.zweb.browser.service.MediaDownloadService
+import com.zweb.browser.service.MediaExportHelper
+import com.zweb.browser.service.MediaPlaybackService
+import com.zweb.browser.service.RemoteDownloaderClient
+import com.zweb.browser.service.RemotePushResult
+import com.zweb.browser.service.SelectedVideoDownload
 import com.zweb.browser.ui.theme.AppAppearanceConfig
 import com.zweb.browser.ui.theme.AppColorPalette
 import com.zweb.browser.ui.theme.AppThemeMode
@@ -45,6 +70,8 @@ import uniffi.zbrowser_core.FilterListSubscription
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -54,6 +81,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 
 private val Context.settingsDataStore by preferencesDataStore(name = "zbrowser_settings")
 
@@ -63,6 +92,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private val _appearance = MutableStateFlow(AppAppearanceConfig())
     val appearance: StateFlow<AppAppearanceConfig> = _appearance.asStateFlow()
+
+    private val _prefsLoaded = MutableStateFlow(false)
+    val prefsLoaded: StateFlow<Boolean> = _prefsLoaded.asStateFlow()
+
+    private val _onboardingCompleted = MutableStateFlow(true)
+    val onboardingCompleted: StateFlow<Boolean> = _onboardingCompleted.asStateFlow()
+
+    private val pendingTabBlockedCounts = ConcurrentHashMap<String, AtomicInteger>()
+    @Volatile
+    private var tabBlockedFlushJob: Job? = null
+
+    private val _playerLandscape = MutableStateFlow(false)
+    val playerLandscape: StateFlow<Boolean> = _playerLandscape.asStateFlow()
 
     private val _route = MutableStateFlow(AppRoute.BROWSER)
     val route: StateFlow<AppRoute> = _route.asStateFlow()
@@ -79,8 +121,32 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _desktopMode = MutableStateFlow(false)
     val desktopMode: StateFlow<Boolean> = _desktopMode.asStateFlow()
 
+    private val _desktopModeHosts = MutableStateFlow<Set<String>>(emptySet())
+    val desktopModeHosts: StateFlow<Set<String>> = _desktopModeHosts.asStateFlow()
+
+    private val _webDarkMode = MutableStateFlow(true)
+    val webDarkMode: StateFlow<Boolean> = _webDarkMode.asStateFlow()
+
+    @Volatile
+    private var resolvedAppDarkTheme: Boolean = false
+
+    private val _webTextZoom = MutableStateFlow(100)
+    val webTextZoom: StateFlow<Int> = _webTextZoom.asStateFlow()
+
+    private val _findInPageState = MutableStateFlow(FindInPageState())
+    val findInPageState: StateFlow<FindInPageState> = _findInPageState.asStateFlow()
+
     private val _downloadConcurrency = MutableStateFlow(8)
     val downloadConcurrency: StateFlow<Int> = _downloadConcurrency.asStateFlow()
+
+    private val _remoteDownloaderConfig = MutableStateFlow(RemoteDownloaderConfig())
+    val remoteDownloaderConfig: StateFlow<RemoteDownloaderConfig> = _remoteDownloaderConfig.asStateFlow()
+
+    private val _remotePushBusy = MutableStateFlow(false)
+    val remotePushBusy: StateFlow<Boolean> = _remotePushBusy.asStateFlow()
+
+    private val _probingResources = MutableStateFlow(false)
+    val probingResources: StateFlow<Boolean> = _probingResources.asStateFlow()
 
     private val _swipeGesturesEnabled = MutableStateFlow(true)
     val swipeGesturesEnabled: StateFlow<Boolean> = _swipeGesturesEnabled.asStateFlow()
@@ -100,18 +166,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _customSearchEngines = MutableStateFlow<List<Pair<String, String>>>(emptyList())
     val customSearchEngines: StateFlow<List<Pair<String, String>>> = _customSearchEngines.asStateFlow()
 
-    private val _extensions = MutableStateFlow<List<InstalledExtensionItem>>(emptyList())
-    val extensions: StateFlow<List<InstalledExtensionItem>> = _extensions.asStateFlow()
-
-    private val _extensionStatusMessage = MutableStateFlow<String?>(null)
-    val extensionStatusMessage: StateFlow<String?> = _extensionStatusMessage.asStateFlow()
-
-    private val _extensionPopupVisible = MutableStateFlow(false)
-    val extensionPopupVisible: StateFlow<Boolean> = _extensionPopupVisible.asStateFlow()
-
-    private val _extensionPopupTitle = MutableStateFlow("")
-    val extensionPopupTitle: StateFlow<String> = _extensionPopupTitle.asStateFlow()
-
     private val _uiToast = MutableStateFlow<String?>(null)
     val uiToast: StateFlow<String?> = _uiToast.asStateFlow()
 
@@ -121,14 +175,32 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _isSeamlessFullscreen = MutableStateFlow(false)
     val isSeamlessFullscreen: StateFlow<Boolean> = _isSeamlessFullscreen.asStateFlow()
 
+    private val _isInPipMode = MutableStateFlow(false)
+    val isInPipMode: StateFlow<Boolean> = _isInPipMode.asStateFlow()
+
+    private var playerReturnRoute: AppRoute = AppRoute.BROWSER
+    private var privacyReturnRoute: AppRoute = AppRoute.BROWSER
+    private val _enteredPlayerInLandscape = MutableStateFlow(false)
+
+    private val _webSleepTimerMinutes = MutableStateFlow(0)
+    val webSleepTimerMinutes: StateFlow<Int> = _webSleepTimerMinutes.asStateFlow()
+    private var webSleepJob: Job? = null
+
     private val _liveVideoState = MutableStateFlow(ActivePageVideoState())
     val liveVideoState: StateFlow<ActivePageVideoState> = _liveVideoState.asStateFlow()
+
+    // Sticky orientation of the active web video (ignores transient 0x0 resets during fullscreen).
+    private val _webVideoPortrait = MutableStateFlow(false)
+    val webVideoPortrait: StateFlow<Boolean> = _webVideoPortrait.asStateFlow()
 
     private val _enableMediaPanel = MutableStateFlow(true)
     val enableMediaPanel: StateFlow<Boolean> = _enableMediaPanel.asStateFlow()
 
     private val _mediaPanelPosition = MutableStateFlow(MediaPanelPosition.VIDEO_BOTTOM_RIGHT)
     val mediaPanelPosition: StateFlow<MediaPanelPosition> = _mediaPanelPosition.asStateFlow()
+
+    private val _addressBarPosition = MutableStateFlow(AddressBarPosition.TOP)
+    val addressBarPosition: StateFlow<AddressBarPosition> = _addressBarPosition.asStateFlow()
 
     private val _backgroundPlaybackEnabled = MutableStateFlow(true)
     val backgroundPlaybackEnabled: StateFlow<Boolean> = _backgroundPlaybackEnabled.asStateFlow()
@@ -140,24 +212,65 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _pendingRedirect = MutableStateFlow<PendingRedirectPrompt?>(null)
     val pendingRedirect: StateFlow<PendingRedirectPrompt?> = _pendingRedirect.asStateFlow()
 
+    private val _contextMenuTarget = MutableStateFlow<WebContextMenuTarget?>(null)
+    val contextMenuTarget: StateFlow<WebContextMenuTarget?> = _contextMenuTarget.asStateFlow()
+
+    private val _genericDownloadPrompt = MutableStateFlow<GenericDownloadPrompt?>(null)
+    val genericDownloadPrompt: StateFlow<GenericDownloadPrompt?> = _genericDownloadPrompt.asStateFlow()
+
+    private val _externalSchemePrompt = MutableStateFlow<ExternalSchemePrompt?>(null)
+    val externalSchemePrompt: StateFlow<ExternalSchemePrompt?> = _externalSchemePrompt.asStateFlow()
+
+    private val _httpAuthPrompt = MutableStateFlow<HttpAuthPrompt?>(null)
+    val httpAuthPrompt: StateFlow<HttpAuthPrompt?> = _httpAuthPrompt.asStateFlow()
+
+    private val _webPermissionPrompt = MutableStateFlow<WebPermissionPrompt?>(null)
+    val webPermissionPrompt: StateFlow<WebPermissionPrompt?> = _webPermissionPrompt.asStateFlow()
+
+    private val _jsDialogPrompt = MutableStateFlow<JsDialogPrompt?>(null)
+    val jsDialogPrompt: StateFlow<JsDialogPrompt?> = _jsDialogPrompt.asStateFlow()
+
+    private val _fileChooserPrompt = MutableStateFlow<FileChooserPrompt?>(null)
+    val fileChooserPrompt: StateFlow<FileChooserPrompt?> = _fileChooserPrompt.asStateFlow()
+
+    private val _siteInfoOpen = MutableStateFlow(false)
+    val siteInfoOpen: StateFlow<Boolean> = _siteInfoOpen.asStateFlow()
+
+    private val _closedTabUndo = MutableStateFlow<ClosedTabUndo?>(null)
+    val closedTabUndo: StateFlow<ClosedTabUndo?> = _closedTabUndo.asStateFlow()
+    private var undoCloseJob: Job? = null
+
+    @Volatile
+    private var externalIntentReceived: Boolean = false
+
     private val _adblockSubscriptions = MutableStateFlow<List<FilterListSubscription>>(emptyList())
     val adblockSubscriptions: StateFlow<List<FilterListSubscription>> = _adblockSubscriptions.asStateFlow()
 
     private val _adblockUpdating = MutableStateFlow(false)
     val adblockUpdating: StateFlow<Boolean> = _adblockUpdating.asStateFlow()
 
+    private val pendingTabTokenRelays = ConcurrentHashMap<String, Pair<String, CompletableDeferred<String?>>>()
+
     val bookmarks: StateFlow<List<BookmarkItem>> = repository.bookmarks
     val history: StateFlow<List<HistoryEntry>> = repository.history
     val privacyConfig: StateFlow<PrivacyShieldConfig> = repository.privacyConfig
+    val mseRecording: StateFlow<MseRecordingState> = MseStreamRecorder.state
 
     val playerController = CinemaPlayerController(appContext, viewModelScope)
 
     private var currentProxySessionId: String? = null
-    private var currentRawMediaUrl: String? = null
+    private var currentProxySessionTabId: String? = null
+    private val _currentSourceUrl = MutableStateFlow<String?>(null)
+    /** Raw (un-proxied) URL of the source currently loaded in the native player. */
+    val currentSourceUrl: StateFlow<String?> = _currentSourceUrl.asStateFlow()
+    private var currentRawMediaUrl: String?
+        get() = _currentSourceUrl.value
+        set(value) { _currentSourceUrl.value = value }
     private val lastPlaybackPosByUrl = ConcurrentHashMap<String, Long>()
 
     val snifferCallbacks = object : SnifferCallbacks {
         override fun onPageStateChanged(
+            tabId: String,
             url: String,
             title: String,
             progress: Int,
@@ -165,14 +278,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             canBack: Boolean,
             canForward: Boolean,
         ) {
-            val active = currentTab()
-            val resolvedUrl = url.ifBlank { active.url }
-            val resolvedTitle = title.ifBlank { active.title }
-            val hostChanged = AdBlockFilter.extractHost(resolvedUrl) != AdBlockFilter.extractHost(active.url)
-            if (resolvedUrl == "about:blank") {
+            val targetTab = getTabById(tabId) ?: return
+            val resolvedUrl = url.ifBlank { targetTab.url }
+            val resolvedTitle = title.ifBlank { targetTab.title }
+            val hostChanged = AdBlockFilter.extractHost(resolvedUrl) != AdBlockFilter.extractHost(targetTab.url)
+            if (currentTab().id == tabId && (resolvedUrl == "about:blank" || hostChanged)) {
                 _liveVideoState.value = ActivePageVideoState()
+                if (!_isWebFullscreen.value && !_isSeamlessFullscreen.value) _webVideoPortrait.value = false
+                _downloaderMedia.value = null
+                playerController.clearWebSubtitle()
             }
-            updateCurrentTab { tab ->
+            updateTabById(tabId) { tab ->
                 tab.copy(
                     url = resolvedUrl,
                     title = resolvedTitle,
@@ -181,48 +297,170 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     canGoBack = canBack,
                     canGoForward = canForward,
                     pageBlockedAdsCount = if (hostChanged) 0 else tab.pageBlockedAdsCount,
+                    detectedMedia = if (hostChanged || resolvedUrl == "about:blank") emptyList() else tab.detectedMedia,
+                    detectedSubtitles = if (hostChanged || resolvedUrl == "about:blank") emptyList() else tab.detectedSubtitles,
+                    activeVideoState = if (hostChanged || resolvedUrl == "about:blank") ActivePageVideoState() else tab.activeVideoState,
                 )
             }
-            if (!isLoading && resolvedUrl != "about:blank") {
-                repository.recordHistory(resolvedTitle, resolvedUrl, active.isIncognito)
+            if (currentTab().id == tabId) {
+                refreshActiveTabDesktopMode()
+            }
+            if (!isLoading) {
+                repository.saveTabSession(_tabs.value, _activeTabIndex.value)
+            }
+            if (!isLoading &&
+                resolvedUrl != "about:blank" &&
+                !resolvedUrl.startsWith("chrome-error://") &&
+                !resolvedUrl.startsWith("data:") &&
+                !resolvedTitle.contains("网页无法打开") &&
+                !resolvedTitle.contains("Webpage not available", ignoreCase = true)
+            ) {
+                repository.recordHistory(resolvedTitle, resolvedUrl, targetTab.isIncognito)
             }
         }
 
-        override fun onMediaDetected(media: DetectedMedia) {
-            updateCurrentTab { tab ->
-                val deduped = (tab.detectedMedia.filterNot { it.url == media.url } + media).takeLast(12)
-                tab.copy(detectedMedia = deduped)
-            }
-        }
-
-        override fun onSubtitlesDetected(subtitles: List<SubtitleOption>) {
-            updateCurrentTab { tab ->
-                val latest = tab.detectedMedia.lastOrNull() ?: return@updateCurrentTab tab
-                val updated = latest.copy(
-                    subtitles = (latest.subtitles + subtitles).distinctBy { it.url }
+        override fun onMediaDetected(tabId: String, media: DetectedMedia) {
+            val targetTab = getTabById(tabId) ?: return
+            if (targetTab.url == "about:blank") return
+            completePendingTabRelay(targetTab.url, media.url)
+            val isActive = currentTab().id == tabId
+            val live = if (isActive && _liveVideoState.value.hasVideo) _liveVideoState.value else targetTab.activeVideoState
+            updateTabById(tabId) { tab ->
+                val isLocalLoopback = MediaSniffRules.isLoopbackOrLocalProxyUrl(media.url)
+                val hasRealRemoteStream = tab.detectedMedia.any {
+                    MediaSniffRules.isRemotePushableHttpUrl(it.url) && !isLikelyAdVideoSource(it)
+                }
+                if (isLocalLoopback && hasRealRemoteStream) {
+                    return@updateTabById tab
+                }
+                val mergedSubs = (media.subtitles + tab.detectedSubtitles).distinctBy { it.url }
+                val activeW = if (live.videoWidth > 0) live.videoWidth else tab.activeVideoState.videoWidth
+                val activeH = if (live.videoHeight > 0) live.videoHeight else tab.activeVideoState.videoHeight
+                val activeDur = maxOf(live.durationSec, tab.activeVideoState.durationSec)
+                val shouldBackfillActive = !isLikelyAdVideoSource(media) &&
+                    (media.url == live.currentSrc || tab.detectedMedia.isEmpty())
+                val enrichedW = if (media.videoWidth > 0) media.videoWidth else if (shouldBackfillActive) activeW else 0
+                val enrichedH = if (media.videoHeight > 0) media.videoHeight else if (shouldBackfillActive) activeH else 0
+                val enrichedDur = if (media.durationSec > 1.0) media.durationSec else if (shouldBackfillActive) activeDur else 0.0
+                val enriched = media.copy(
+                    subtitles = mergedSubs,
+                    videoWidth = enrichedW,
+                    videoHeight = enrichedH,
+                    durationSec = enrichedDur,
                 )
-                tab.copy(detectedMedia = tab.detectedMedia.dropLast(1) + updated)
+                val dropObsoleteLoopback = MediaSniffRules.isRemotePushableHttpUrl(enriched.url) &&
+                    !isLikelyAdVideoSource(enriched)
+                val cleanedExisting = tab.detectedMedia.filterNot { existing ->
+                    existing.url == enriched.url ||
+                        (dropObsoleteLoopback && MediaSniffRules.isLoopbackOrLocalProxyUrl(existing.url))
+                }
+                val deduped = (cleanedExisting + enriched).takeLast(12)
+                tab.copy(detectedMedia = deduped, detectedSubtitles = mergedSubs)
             }
         }
 
-        override fun onActiveVideoStateChanged(state: ActivePageVideoState) {
-            _liveVideoState.value = state
-            val cur = currentTab().activeVideoState
-            val geometryChanged = state.hasVideo != cur.hasVideo ||
-                kotlin.math.abs(state.rectBottom - cur.rectBottom) > 8 ||
-                kotlin.math.abs(state.rectRight - cur.rectRight) > 8 ||
+        override fun onSubtitlesDetected(tabId: String, subtitles: List<SubtitleOption>) {
+            val targetTab = getTabById(tabId) ?: return
+            if (targetTab.url == "about:blank" || subtitles.isEmpty()) return
+            updateTabById(tabId) { tab ->
+                val mergedTabSubs = (tab.detectedSubtitles + subtitles).distinctBy { it.url }
+                val updatedMedia = tab.detectedMedia.map { item ->
+                    item.copy(subtitles = (item.subtitles + subtitles).distinctBy { it.url })
+                }
+                tab.copy(detectedMedia = updatedMedia, detectedSubtitles = mergedTabSubs)
+            }
+            // Lightly probe subtitle byte sizes in background so the sheet immediately shows KB sizes
+            val tabUrl = targetTab.url
+            viewModelScope.launch(Dispatchers.IO) {
+                val sized = subtitles.map { sub ->
+                    MediaProbePipeline.probeSubtitleSize(sub, referer = tabUrl)
+                }
+                if (sized.any { it.sizeBytes > 0L }) {
+                    val sizeMap = sized.associateBy { it.url }
+                    updateTabById(tabId) { tab ->
+                        val nextSubs = tab.detectedSubtitles.map { s ->
+                            val found = sizeMap[s.url]
+                            if (found != null && found.sizeBytes > 0L) s.copy(sizeBytes = found.sizeBytes) else s
+                        }
+                        val nextMedia = tab.detectedMedia.map { m ->
+                            m.copy(
+                                subtitles = m.subtitles.map { s ->
+                                    val found = sizeMap[s.url]
+                                    if (found != null && found.sizeBytes > 0L) s.copy(sizeBytes = found.sizeBytes) else s
+                                }
+                            )
+                        }
+                        tab.copy(detectedMedia = nextMedia, detectedSubtitles = nextSubs)
+                    }
+                }
+            }
+        }
+
+        override fun onActiveVideoStateChanged(tabId: String, state: ActivePageVideoState) {
+            val targetTab = getTabById(tabId) ?: return
+            if (targetTab.url == "about:blank") return
+            if (currentTab().id == tabId) {
+                _liveVideoState.value = state
+                if (state.videoWidth > 0 && state.videoHeight > 0) {
+                    _webVideoPortrait.value = state.videoHeight > state.videoWidth
+                }
+                MseStreamRecorder.updatePlaybackProgress(state.bufferedSec, state.durationSec)
+            }
+            val cur = targetTab.activeVideoState
+            val metadataChanged = state.hasVideo != cur.hasVideo ||
                 state.videoWidth != cur.videoWidth ||
                 state.videoHeight != cur.videoHeight ||
-                (state.currentSrc != cur.currentSrc && state.currentSrc.isNotBlank())
-            if (geometryChanged) {
-                updateCurrentTab { it.copy(activeVideoState = state) }
+                kotlin.math.abs(state.durationSec - cur.durationSec) > 2.0 ||
+                (state.currentSrc != cur.currentSrc && state.currentSrc.isNotBlank()) ||
+                (state.poster != cur.poster && state.poster.isNotBlank()) ||
+                (state.title != cur.title && state.title.isNotBlank())
+            if (metadataChanged) {
+                updateTabById(tabId) { tab ->
+                    val nonAdCount = tab.detectedMedia.count { !isLikelyAdVideoSource(it) }
+                    val backfilledMedia = if (state.videoHeight > 0 || state.durationSec > 1.0) {
+                        tab.detectedMedia.map { item ->
+                            val matches = (state.currentSrc.isNotBlank() && item.url == state.currentSrc) ||
+                                (nonAdCount == 1 && !isLikelyAdVideoSource(item))
+                            if (!matches) item
+                            else {
+                                val nextW = if (item.videoWidth > 0) item.videoWidth else state.videoWidth
+                                val nextH = if (item.videoHeight > 0) item.videoHeight else state.videoHeight
+                                val nextDur = if (item.durationSec > 1.0) item.durationSec else state.durationSec
+                                val nextVariants = if (item.variants.size == 1 && item.variants[0].height <= 0 && nextH > 0) {
+                                    listOf(
+                                        item.variants[0].copy(
+                                            width = nextW,
+                                            height = nextH,
+                                            label = MediaProbePipeline.formatResolutionLabel(nextW, nextH),
+                                        )
+                                    )
+                                } else item.variants
+                                item.copy(
+                                    videoWidth = nextW,
+                                    videoHeight = nextH,
+                                    durationSec = nextDur,
+                                    variants = nextVariants,
+                                )
+                            }
+                        }
+                    } else tab.detectedMedia
+                    tab.copy(activeVideoState = state, detectedMedia = backfilledMedia)
+                }
             }
         }
 
-        override fun onTokenUpdated(pageUrl: String, freshStreamUrl: String, expiresAtMs: Long) {
-            currentProxySessionId?.let { sid ->
-                LocalMediaProxy.updateSessionToken(sid, freshStreamUrl)
+        override fun onTokenUpdated(tabId: String, pageUrl: String, freshStreamUrl: String, expiresAtMs: Long) {
+            if (tabId == currentProxySessionTabId) {
+                currentProxySessionId?.let { sid ->
+                    val curHost = AdBlockFilter.extractHost(currentRawMediaUrl ?: "")
+                    val nextHost = AdBlockFilter.extractHost(freshStreamUrl)
+                    if (curHost.isBlank() || AdBlockFilter.isSameRegistrableSite(curHost, nextHost)) {
+                        LocalMediaProxy.updateSessionToken(sid, freshStreamUrl)
+                    }
+                }
             }
+            if (pageUrl.isBlank()) return
+            completePendingTabRelay(pageUrl, freshStreamUrl)
             viewModelScope.launch(Dispatchers.IO) {
                 MediaDownloadService.tasks.value
                     .filter { it.pageUrl == pageUrl }
@@ -234,113 +472,466 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
-        override fun onWebFullScreenChanged(isFullscreen: Boolean) {
-            _isWebFullscreen.value = isFullscreen
-        }
-
-        override fun onAdBlocked(url: String) {
-            repository.incrementBlockedAd()
-            updateCurrentTab { it.copy(pageBlockedAdsCount = it.pageBlockedAdsCount + 1) }
-        }
-
-        override fun onPopupBlocked(blockedUrl: String) {
-            repository.incrementBlockedPopup()
-            updateCurrentTab { it.copy(pageBlockedAdsCount = it.pageBlockedAdsCount + 1) }
-            _lastBlockedPopupUrl.value = blockedUrl
-            popupBannerJob?.cancel()
-            popupBannerJob = viewModelScope.launch {
-                delay(3500L)
-                _lastBlockedPopupUrl.value = null
+        override fun onRendererCrashed(tabId: String) {
+            val crashedTab = getTabById(tabId) ?: return
+            engineAdapter.destroyTab(tabId)
+            if (crashedTab.url.startsWith("http", ignoreCase = true)) {
+                engineAdapter.loadUrl(tabId, crashedTab.url)
+            }
+            updateTabById(tabId) {
+                it.copy(
+                    isLoading = false,
+                    progress = 0,
+                    surfaceGeneration = it.surfaceGeneration + 1,
+                )
+            }
+            if (currentTab().id == tabId) {
+                _uiToast.value = "网页进程异常已自动恢复"
             }
         }
 
-        override fun onPageNavigationStarted(url: String) {
-            _liveVideoState.value = ActivePageVideoState()
-            updateCurrentTab { tab ->
+        override fun onWebFullScreenChanged(tabId: String, isFullscreen: Boolean) {
+            if (currentTab().id == tabId || !isFullscreen) {
+                _isWebFullscreen.value = isFullscreen
+            }
+        }
+
+        override fun onAdBlocked(tabId: String, url: String) {
+            repository.incrementBlockedAd()
+            pendingTabBlockedCounts.getOrPut(tabId) { AtomicInteger(0) }.incrementAndGet()
+            scheduleTabBlockedFlush()
+        }
+
+        override fun onTrackerCleaned(tabId: String, originalUrl: String) {
+            repository.incrementBlockedTracker()
+        }
+
+        override fun onPopupBlocked(tabId: String, blockedUrl: String) {
+            repository.incrementBlockedPopup()
+            pendingTabBlockedCounts.getOrPut(tabId) { AtomicInteger(0) }.incrementAndGet()
+            scheduleTabBlockedFlush()
+            if (currentTab().id == tabId) {
+                _lastBlockedPopupUrl.value = blockedUrl
+                popupBannerJob?.cancel()
+                popupBannerJob = viewModelScope.launch {
+                    delay(3500L)
+                    _lastBlockedPopupUrl.value = null
+                }
+            }
+        }
+
+        override fun onPageNavigationStarted(tabId: String, url: String) {
+            if (currentTab().id == tabId) {
+                _liveVideoState.value = ActivePageVideoState()
+                if (!_isWebFullscreen.value && !_isSeamlessFullscreen.value) _webVideoPortrait.value = false
+                _downloaderMedia.value = null
+                _findInPageState.value = FindInPageState()
+                playerController.clearWebSubtitle()
+            }
+            if (_jsDialogPrompt.value?.tabId == tabId) {
+                _jsDialogPrompt.value = null
+            }
+            updateTabById(tabId) { tab ->
                 tab.copy(
                     detectedMedia = emptyList(),
+                    detectedSubtitles = emptyList(),
                     activeVideoState = ActivePageVideoState(),
                     pageBlockedAdsCount = 0,
+                    tokenSessionJson = "",
+                )
+            }
+            if (currentTab().id == tabId) {
+                refreshActiveTabDesktopMode()
+            }
+        }
+
+        override fun onTokenSessionCaptured(tabId: String, sessionJson: String) {
+            val targetTab = getTabById(tabId) ?: return
+            if (targetTab.url == "about:blank") return
+            updateTabById(tabId) { it.copy(tokenSessionJson = sessionJson) }
+        }
+
+        override fun onSignedTokenRefreshed(
+            tabId: String,
+            token: String,
+            expires: String,
+            tokenPath: String,
+            vid: String,
+        ) {
+            val targetTab = getTabById(tabId) ?: return
+            if (targetTab.url == "about:blank") return
+            var latestRefreshedUrl = ""
+            val expNum = expires.toLongOrNull() ?: 0L
+            val expiresAtMs = if (expNum in 1..999_999_999_999L) expNum * 1000L else expNum
+
+            fun patchMediaItem(item: DetectedMedia): DetectedMedia {
+                if (item.kind != MediaKind.HLS && !item.url.contains(".m3u8", ignoreCase = true)) {
+                    return item
+                }
+                val nextUrl = MediaSniffRules.applyFreshTokenToUrl(item.url, token, expires, tokenPath, vid)
+                val nextVariants = item.variants.map { v ->
+                    val patchedVarUrl = MediaSniffRules.applyFreshTokenToUrl(v.url, token, expires, tokenPath, vid)
+                    if (patchedVarUrl != v.url) v.copy(url = patchedVarUrl) else v
+                }
+                if (nextUrl != item.url && latestRefreshedUrl.isEmpty()) {
+                    latestRefreshedUrl = nextUrl
+                }
+                return if (nextUrl != item.url || nextVariants != item.variants) {
+                    item.copy(
+                        url = nextUrl,
+                        variants = nextVariants,
+                        tokenExpiresAtMs = if (expiresAtMs > 0L) expiresAtMs else item.tokenExpiresAtMs,
+                    )
+                } else item
+            }
+
+            updateTabById(tabId) { tab ->
+                val patchedList = tab.detectedMedia.map(::patchMediaItem)
+                if (patchedList == tab.detectedMedia) tab else tab.copy(detectedMedia = patchedList)
+            }
+            if (currentTab().id == tabId) {
+                _downloaderMedia.update { cur -> cur?.let(::patchMediaItem) }
+            }
+
+            val pageUrl = targetTab.url
+            val streamForLease = latestRefreshedUrl
+            if (streamForLease.isNotEmpty()) {
+                completePendingTabRelay(pageUrl, streamForLease)
+                if (currentProxySessionTabId == tabId) {
+                    currentProxySessionId?.let { sid ->
+                        LocalMediaProxy.updateSessionToken(sid, streamForLease)
+                    }
+                }
+                viewModelScope.launch(Dispatchers.IO) {
+                    MediaDownloadService.tasks.value
+                        .filter { it.pageUrl == pageUrl }
+                        .forEach { task ->
+                            runCatching {
+                                CoreBridge.engine.updateTaskToken(task.taskId, streamForLease, expiresAtMs)
+                            }
+                        }
+                }
+            }
+        }
+
+        override fun onExternalRedirectRequested(tabId: String, sourceHost: String, targetUrl: String, isKnownAd: Boolean) {
+            repository.incrementBlockedPopup()
+            updateTabById(tabId) { it.copy(pageBlockedAdsCount = it.pageBlockedAdsCount + 1) }
+            if (currentTab().id == tabId) {
+                _pendingRedirect.value = PendingRedirectPrompt(
+                    sourceHost = sourceHost,
+                    targetUrl = targetUrl,
+                    targetHost = AdBlockFilter.extractHost(targetUrl).ifBlank { targetUrl },
+                    isKnownAd = isKnownAd,
                 )
             }
         }
 
-        override fun onExternalRedirectRequested(sourceHost: String, targetUrl: String, isKnownAd: Boolean) {
-            repository.incrementBlockedPopup()
-            updateCurrentTab { it.copy(pageBlockedAdsCount = it.pageBlockedAdsCount + 1) }
-            _pendingRedirect.value = PendingRedirectPrompt(
-                sourceHost = sourceHost,
-                targetUrl = targetUrl,
-                targetHost = AdBlockFilter.extractHost(targetUrl).ifBlank { targetUrl },
-                isKnownAd = isKnownAd,
-            )
+        override fun onOpenNewTabRequested(url: String, isIncognito: Boolean) {
+            openUrlInNewTab(url, isIncognito)
+        }
+
+        override fun onContextMenuRequested(tabId: String, target: WebContextMenuTarget) {
+            if (currentTab().id == tabId) {
+                _contextMenuTarget.value = target
+            }
+        }
+
+        override fun onFileChooserRequested(tabId: String, prompt: FileChooserPrompt) {
+            _fileChooserPrompt.value = prompt
+        }
+
+        override fun onGenericDownloadRequested(tabId: String, prompt: GenericDownloadPrompt) {
+            if (currentTab().id == tabId) {
+                _genericDownloadPrompt.value = prompt
+            }
+        }
+
+        override fun onExternalAppSchemeRequested(tabId: String, prompt: ExternalSchemePrompt) {
+            if (currentTab().id == tabId) {
+                _externalSchemePrompt.value = prompt
+            }
+        }
+
+        override fun onHttpAuthRequested(tabId: String, prompt: HttpAuthPrompt) {
+            _httpAuthPrompt.value = prompt
+        }
+
+        override fun onWebPermissionRequested(tabId: String, prompt: WebPermissionPrompt) {
+            _webPermissionPrompt.value = prompt
+        }
+
+        override fun onJsDialogRequested(tabId: String, prompt: JsDialogPrompt) {
+            _jsDialogPrompt.value = prompt
+        }
+
+        override fun onFindInPageUpdated(
+            tabId: String,
+            activeMatchOrdinal: Int,
+            numberOfMatches: Int,
+            isDoneCounting: Boolean,
+        ) {
+            if (currentTab().id == tabId) {
+                _findInPageState.value = FindInPageState(
+                    activeMatchOrdinal = activeMatchOrdinal,
+                    numberOfMatches = numberOfMatches,
+                    isDoneCounting = isDoneCounting,
+                )
+            }
+        }
+
+        override fun onPageError(tabId: String, error: WebPageError?) {
+            updateTabById(tabId) { it.copy(pageError = error) }
         }
     }
 
     private val engineAdapter: BrowserEngineAdapter = BrowserEngineFactory.create(
         context = appContext,
         callbacks = snifferCallbacks,
-        onPopupStateChanged = { visible, title ->
-            _extensionPopupVisible.value = visible
-            _extensionPopupTitle.value = title
-        },
     )
 
     val engineName: String get() = engineAdapter.engineName
-    val supportsNativeExtensions: Boolean get() = engineAdapter.supportsNativeExtensions
 
     init {
+        MediaDownloadService.activeTabRelayProvider = { pageUrl, currentStreamUrl, _ ->
+            val key = normalizeRelayPageUrl(pageUrl)
+            val openTab = _tabs.value.firstOrNull {
+                it.url == pageUrl || normalizeRelayPageUrl(it.url) == key
+            }
+            if (openTab == null || openTab.url == "about:blank") {
+                null
+            } else {
+                val deferred = CompletableDeferred<String?>()
+                pendingTabTokenRelays[key] = currentStreamUrl to deferred
+                try {
+                    engineAdapter.triggerTokenRefresh(openTab.id)
+                    withTimeoutOrNull(5_000L) { deferred.await() }
+                } finally {
+                    pendingTabTokenRelays.remove(key)
+                }
+            }
+        }
+        playerController.onSubtitleStyleChanged = { style ->
+            viewModelScope.launch {
+                appContext.settingsDataStore.edit {
+                    it[KEY_SUB_FONT_SIZE] = style.fontSizeSp
+                    it[KEY_SUB_BG_ALPHA] = style.bgAlpha
+                    it[KEY_SUB_BOTTOM_FRACTION] = style.bottomPaddingFraction
+                }
+            }
+        }
         loadPreferences()
-        engineAdapter.applyPrivacyConfig(repository.privacyConfig.value)
         viewModelScope.launch(Dispatchers.IO) {
+            CronetHttpClient.init(appContext)
             runCatching {
                 val dbDir = File(appContext.filesDir, "downloads_db").apply { mkdirs() }
                 CoreBridge.initStorage(dbDir.absolutePath)
-                MediaDownloadService.refreshNow()
+                MediaDownloadService.refreshNow(appContext)
+                MediaDownloadService.resumePendingMuxesIfNeeded(appContext)
+                MseStreamRecorder.cleanupStaleRecordings(appContext)
             }
             runCatching {
+                repository.awaitInitialLoad()
                 val adDir = File(appContext.filesDir, "adblock_lists").apply { mkdirs() }
                 _adblockSubscriptions.value = CoreBridge.initAdblockStorage(adDir.absolutePath)
+                AdBlockFilter.clearDecisionCache()
                 val updated = CoreBridge.refreshAdblockSubscriptions(force = false)
                 _adblockSubscriptions.value = updated
+                AdBlockFilter.clearDecisionCache()
                 engineAdapter.applyPrivacyConfig(repository.privacyConfig.value)
             }
         }
     }
 
+    private fun scheduleTabBlockedFlush() {
+        if (tabBlockedFlushJob?.isActive == true) return
+        tabBlockedFlushJob = viewModelScope.launch {
+            delay(350L)
+            if (pendingTabBlockedCounts.isEmpty()) return@launch
+            val snapshot = mutableMapOf<String, Int>()
+            pendingTabBlockedCounts.forEach { (id, counter) ->
+                val delta = counter.getAndSet(0)
+                if (delta > 0) snapshot[id] = delta
+            }
+            if (snapshot.isNotEmpty()) {
+                _tabs.update { current ->
+                    current.map { tab ->
+                        val delta = snapshot[tab.id] ?: 0
+                        if (delta > 0) tab.copy(pageBlockedAdsCount = tab.pageBlockedAdsCount + delta) else tab
+                    }
+                }
+            }
+        }
+    }
+
+    fun flushRepositoryNow() {
+        repository.flushNow()
+    }
+
     private fun loadPreferences() {
         viewModelScope.launch {
-            val prefs = appContext.settingsDataStore.data.first()
-            val mode = prefs[KEY_THEME]?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() } ?: AppThemeMode.SYSTEM
-            val palette = prefs[KEY_ACCENT]?.let { runCatching { AppColorPalette.valueOf(it) }.getOrNull() } ?: AppColorPalette.MIUIX_DEFAULT
-            val adBlock = prefs[KEY_ADBLOCK] ?: true
-            val search = prefs[KEY_SEARCH] ?: "https://www.google.com/search?q=%s"
-            val concurrency = prefs[KEY_CONCURRENCY] ?: 8
-            val swipe = prefs[KEY_SWIPE_GESTURES] ?: true
-            val longSpeed = prefs[KEY_LONG_PRESS_SPEED] ?: 2.0f
-            val mediaPanel = prefs[KEY_ENABLE_MEDIA_PANEL] ?: true
-            val mediaPos = prefs[KEY_MEDIA_PANEL_POS]?.let { runCatching { MediaPanelPosition.valueOf(it) }.getOrNull() }
-                ?: MediaPanelPosition.VIDEO_BOTTOM_RIGHT
-            val bgPlay = prefs[KEY_BG_PLAYBACK] ?: true
+            try {
+                repository.awaitInitialLoad()
+                val prefs = appContext.settingsDataStore.data.first()
+                val mode = prefs[KEY_THEME]?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() } ?: AppThemeMode.SYSTEM
+                val palette = AppColorPalette.fromStored(prefs[KEY_ACCENT])
+                val onboardingDone = prefs[KEY_ONBOARDING_DONE] ?: false
+                val adBlock = prefs[KEY_ADBLOCK] ?: true
+                val search = prefs[KEY_SEARCH] ?: "https://www.google.com/search?q=%s"
+                val concurrency = prefs[KEY_CONCURRENCY] ?: 8
+                val swipe = prefs[KEY_SWIPE_GESTURES] ?: true
+                val longSpeed = prefs[KEY_LONG_PRESS_SPEED] ?: 2.0f
+                val mediaPanel = prefs[KEY_ENABLE_MEDIA_PANEL] ?: true
+                val mediaPos = prefs[KEY_MEDIA_PANEL_POS]?.let { runCatching { MediaPanelPosition.valueOf(it) }.getOrNull() }
+                    ?: MediaPanelPosition.VIDEO_BOTTOM_RIGHT
+                val addrBarPos = prefs[KEY_ADDRESS_BAR_POSITION]?.let {
+                    runCatching { AddressBarPosition.valueOf(it) }.getOrNull()
+                } ?: AddressBarPosition.TOP
+                val bgPlay = prefs[KEY_BG_PLAYBACK] ?: true
+                val remoteType = prefs[KEY_REMOTE_DL_TYPE]?.let {
+                    runCatching { RemoteDownloaderType.valueOf(it) }.getOrNull()
+                } ?: RemoteDownloaderType.STREAMDOCK
+                val remoteUrl = prefs[KEY_REMOTE_DL_URL].orEmpty()
+                val remoteSecret = prefs[KEY_REMOTE_DL_SECRET].orEmpty()
+                val subFontSize = (prefs[KEY_SUB_FONT_SIZE] ?: 18f).coerceIn(12f, 32f)
+                val subBgAlpha = (prefs[KEY_SUB_BG_ALPHA] ?: 0f).coerceIn(0f, 1f)
+                val subBottomFrac = (prefs[KEY_SUB_BOTTOM_FRACTION] ?: 0.06f).coerceIn(0.05f, 0.35f)
+                val webDark = prefs[KEY_WEB_DARK_MODE] ?: true
+                val webZoom = (prefs[KEY_WEB_TEXT_ZOOM] ?: 100).coerceIn(85, 150)
+                val desktopHosts = prefs[KEY_DESKTOP_HOSTS]
+                    ?.mapNotNull { desktopSiteKey(it).takeIf(String::isNotEmpty) }
+                    ?.toSet()
+                    ?: emptySet()
 
-            _appearance.value = AppAppearanceConfig(mode, palette)
-            _adBlockEnabled.value = adBlock
-            _searchEngine.value = search
-            _downloadConcurrency.value = concurrency
-            _swipeGesturesEnabled.value = swipe
-            _longPressSpeed.value = longSpeed
-            _enableMediaPanel.value = mediaPanel
-            _mediaPanelPosition.value = mediaPos
-            _backgroundPlaybackEnabled.value = bgPlay
+                _appearance.value = AppAppearanceConfig(mode, palette)
+                _onboardingCompleted.value = onboardingDone
+                _adBlockEnabled.value = adBlock
+                _searchEngine.value = search
+                _downloadConcurrency.value = concurrency
+                _swipeGesturesEnabled.value = swipe
+                _longPressSpeed.value = longSpeed
+                _enableMediaPanel.value = mediaPanel
+                _mediaPanelPosition.value = mediaPos
+                _addressBarPosition.value = addrBarPos
+                _backgroundPlaybackEnabled.value = bgPlay
+                _webDarkMode.value = webDark
+                _webTextZoom.value = webZoom
+                _desktopModeHosts.value = desktopHosts
+                _remoteDownloaderConfig.value = RemoteDownloaderConfig(
+                    type = remoteType,
+                    serverUrl = remoteUrl,
+                    secret = remoteSecret,
+                )
 
-            val cfg = repository.privacyConfig.value.copy(adBlockEnabled = adBlock)
-            if (cfg.customAdRules.isNotEmpty()) {
-                CoreBridge.installAdRules(cfg.customAdRules)
+                val cfg = repository.privacyConfig.value.copy(adBlockEnabled = adBlock)
+                if (cfg.customAdRules.isNotEmpty()) {
+                    CoreBridge.installAdRules(cfg.customAdRules)
+                }
+                engineAdapter.applyPrivacyConfig(cfg)
+                engineAdapter.setAdBlockEnabled(adBlock)
+                engineAdapter.setWebTextZoom(webZoom)
+                engineAdapter.setDesktopModeHosts(desktopHosts)
+                engineAdapter.setWebDarkMode(resolvedAppDarkTheme && webDark)
+                refreshActiveTabDesktopMode()
+                playerController.applyGesturePreferences(swipe, longSpeed)
+                playerController.applySubtitleStyle(
+                    SubtitleStyleConfig(
+                        fontSizeSp = subFontSize,
+                        bgAlpha = subBgAlpha,
+                        bottomPaddingFraction = subBottomFrac,
+                    )
+                )
+
+                val savedSession = repository.restoredTabSession
+                val currentInitial = _tabs.value
+                val untouchedInitial = currentInitial.size == 1 &&
+                    currentInitial.first().url == "about:blank" &&
+                    !externalIntentReceived
+                if (untouchedInitial && savedSession != null && savedSession.tabs.isNotEmpty()) {
+                    val restoredList = savedSession.tabs.map { pt ->
+                        BrowserTab(
+                            id = pt.id.ifBlank { UUID.randomUUID().toString() },
+                            url = pt.url.ifBlank { "about:blank" },
+                            title = pt.title.ifBlank { "新标签页" },
+                        )
+                    }
+                    val restoredIdx = savedSession.activeIndex.coerceIn(0, restoredList.lastIndex)
+                    _tabs.value = restoredList
+                    _activeTabIndex.value = restoredIdx
+                    val activeRestored = restoredList[restoredIdx]
+                    engineAdapter.setActiveTab(activeRestored.id)
+                    if (activeRestored.url.startsWith("http", ignoreCase = true)) {
+                        engineAdapter.loadUrl(activeRestored.id, activeRestored.url)
+                    }
+                }
+            } finally {
+                _prefsLoaded.value = true
             }
-            engineAdapter.applyPrivacyConfig(cfg)
-            engineAdapter.setAdBlockEnabled(adBlock)
-            playerController.applyGesturePreferences(swipe, longSpeed)
         }
+    }
+
+    fun completeOnboarding(enablePrivacyShield: Boolean) {
+        _onboardingCompleted.value = true
+        setAdBlockEnabled(enablePrivacyShield)
+        setPopupBlockerEnabled(enablePrivacyShield)
+        viewModelScope.launch {
+            appContext.settingsDataStore.edit { it[KEY_ONBOARDING_DONE] = true }
+        }
+    }
+
+    fun setAddressBarPosition(position: AddressBarPosition) {
+        _addressBarPosition.value = position
+        viewModelScope.launch {
+            appContext.settingsDataStore.edit { it[KEY_ADDRESS_BAR_POSITION] = position.name }
+        }
+    }
+
+    fun setWebDarkMode(enabled: Boolean) {
+        _webDarkMode.value = enabled
+        engineAdapter.setWebDarkMode(resolvedAppDarkTheme && enabled)
+        viewModelScope.launch {
+            appContext.settingsDataStore.edit { it[KEY_WEB_DARK_MODE] = enabled }
+        }
+    }
+
+    fun syncResolvedDarkTheme(isDarkTheme: Boolean) {
+        if (resolvedAppDarkTheme == isDarkTheme) return
+        resolvedAppDarkTheme = isDarkTheme
+        engineAdapter.setWebDarkMode(isDarkTheme && _webDarkMode.value)
+    }
+
+    fun setWebTextZoom(percent: Int) {
+        val clamped = percent.coerceIn(85, 150)
+        _webTextZoom.value = clamped
+        engineAdapter.setWebTextZoom(clamped)
+        viewModelScope.launch {
+            appContext.settingsDataStore.edit { it[KEY_WEB_TEXT_ZOOM] = clamped }
+        }
+    }
+
+    fun closeAllTabs(incognitoFilter: Boolean? = null) {
+        val current = _tabs.value
+        val toRemove = if (incognitoFilter == null) current else current.filter { it.isIncognito == incognitoFilter }
+        toRemove.forEach {
+            TabThumbnailStore.remove(it.id)
+            engineAdapter.destroyTab(it.id)
+        }
+        val remaining = if (incognitoFilter == null) emptyList() else current.filterNot { it.isIncognito == incognitoFilter }
+        val nextList = remaining.ifEmpty { listOf(BrowserTab(id = UUID.randomUUID().toString())) }
+        _tabs.value = nextList
+        _activeTabIndex.value = 0
+        engineAdapter.setActiveTab(nextList.first().id)
+        repository.saveTabSession(_tabs.value, _activeTabIndex.value)
+    }
+
+    fun prepareForExit() {
+        runCatching { playerController.pause() }
+        runCatching { engineAdapter.pauseActiveVideo(currentTab().id) }
+        val incognitoTabs = _tabs.value.filter { it.isIncognito }
+        if (incognitoTabs.isNotEmpty()) {
+            closeAllTabs(incognitoFilter = true)
+        }
+        repository.flushNow()
     }
 
     fun updateAppearance(transform: (AppAppearanceConfig) -> AppAppearanceConfig) {
@@ -367,10 +958,70 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         updatePrivacyConfig { it.copy(popupBlockerEnabled = enabled) }
     }
 
+    fun setClearUrlsEnabled(enabled: Boolean) {
+        updatePrivacyConfig { it.copy(clearUrlsEnabled = enabled) }
+    }
+
     fun setEnableMediaPanel(enabled: Boolean) {
         _enableMediaPanel.value = enabled
         viewModelScope.launch {
             appContext.settingsDataStore.edit { it[KEY_ENABLE_MEDIA_PANEL] = enabled }
+        }
+    }
+
+    fun updateRemoteDownloaderConfig(config: RemoteDownloaderConfig) {
+        val cleaned = config.copy(
+            serverUrl = config.serverUrl.trim(),
+            secret = config.secret.trim(),
+        )
+        _remoteDownloaderConfig.value = cleaned
+        viewModelScope.launch {
+            appContext.settingsDataStore.edit {
+                it[KEY_REMOTE_DL_TYPE] = cleaned.type.name
+                it[KEY_REMOTE_DL_URL] = cleaned.serverUrl
+                it[KEY_REMOTE_DL_SECRET] = cleaned.secret
+            }
+        }
+    }
+
+    fun pushBatchToRemote(
+        videos: List<SelectedVideoDownload>,
+        subtitles: List<SubtitleOption>,
+        editedTitle: String,
+        overrideConfig: RemoteDownloaderConfig? = null,
+        onResult: (RemotePushResult) -> Unit = {},
+    ) {
+        val cfg = overrideConfig ?: _remoteDownloaderConfig.value
+        if (overrideConfig != null) {
+            updateRemoteDownloaderConfig(overrideConfig)
+        }
+        val tab = currentTab()
+        val firstMedia = videos.firstOrNull()?.media ?: tab.detectedMedia.lastOrNull()
+        val tokenSessionJson = tab.tokenSessionJson
+        viewModelScope.launch {
+            _remotePushBusy.value = true
+            val res = try {
+                RemoteDownloaderClient.pushBatch(
+                    config = cfg,
+                    videos = videos,
+                    subtitles = subtitles,
+                    editedTitle = editedTitle,
+                    pageUrl = tab.url,
+                    defaultReferer = firstMedia?.referer?.ifBlank { tab.url } ?: tab.url,
+                    defaultOrigin = firstMedia?.origin.orEmpty(),
+                    defaultUserAgent = firstMedia?.userAgent.orEmpty(),
+                    defaultCookie = firstMedia?.cookie.orEmpty(),
+                    defaultCookieSourceUrl = firstMedia?.url.orEmpty(),
+                    tokenSessionJson = tokenSessionJson,
+                )
+            } finally {
+                _remotePushBusy.value = false
+            }
+            _uiToast.value = res.message
+            if (res.ok) {
+                _downloaderMedia.value = null
+            }
+            onResult(res)
         }
     }
 
@@ -383,8 +1034,21 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun setBackgroundPlaybackEnabled(enabled: Boolean) {
         _backgroundPlaybackEnabled.value = enabled
+        if (!enabled) {
+            MediaPlaybackService.stop(appContext)
+        }
         viewModelScope.launch {
             appContext.settingsDataStore.edit { it[KEY_BG_PLAYBACK] = enabled }
+        }
+    }
+
+    fun onAppBackgrounded() {
+        if (!_backgroundPlaybackEnabled.value) {
+            runCatching { playerController.pause() }
+            _tabs.value.forEach { runCatching { engineAdapter.pauseActiveVideo(it.id) } }
+            MediaPlaybackService.stop(appContext)
+        } else if (playerController.isPlayingOrReady()) {
+            MediaPlaybackService.ensureRunning(appContext)
         }
     }
 
@@ -394,6 +1058,24 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         updatePrivacyConfig { cfg ->
             val next = if (norm in cfg.adExemptHosts) cfg.adExemptHosts - norm else cfg.adExemptHosts + norm
             cfg.copy(adExemptHosts = next)
+        }
+    }
+
+    fun setSiteShieldEnabled(host: String, enabled: Boolean) {
+        val norm = host.trim().lowercase()
+        if (norm.isEmpty()) return
+        updatePrivacyConfig { cfg ->
+            if (enabled) {
+                cfg.copy(
+                    adExemptHosts = cfg.adExemptHosts - norm,
+                    exemptHosts = cfg.exemptHosts - norm,
+                )
+            } else {
+                cfg.copy(
+                    adExemptHosts = (cfg.adExemptHosts + norm).distinct(),
+                    exemptHosts = (cfg.exemptHosts + norm).distinct(),
+                )
+            }
         }
     }
 
@@ -409,7 +1091,25 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun allowBlockedPopup() {
         val url = _lastBlockedPopupUrl.value ?: return
         _lastBlockedPopupUrl.value = null
-        engineAdapter.allowOneShotRedirect(currentTab().id, url)
+        if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+            engineAdapter.allowOneShotRedirect(currentTab().id, url)
+        } else {
+            runCatching {
+                val intent = if (url.startsWith("intent:", ignoreCase = true)) {
+                    android.content.Intent.parseUri(url, android.content.Intent.URI_INTENT_SCHEME).apply {
+                        addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+                        component = null
+                        selector = null
+                    }
+                } else {
+                    android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(url))
+                }
+                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                appContext.startActivity(intent)
+            }.onFailure {
+                _uiToast.value = "未安装可打开该链接的外部应用"
+            }
+        }
     }
 
     fun dismissBlockedPopup() {
@@ -483,17 +1183,22 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun addCustomAdRule(rule: String) {
         val trimmed = rule.trim().lowercase()
         if (trimmed.isNotEmpty()) {
-            CoreBridge.installAdRules(listOf(trimmed))
-            updatePrivacyConfig { cfg ->
+            val next = repository.updatePrivacy { cfg ->
                 if (trimmed in cfg.customAdRules) cfg else cfg.copy(customAdRules = cfg.customAdRules + trimmed)
             }
+            CoreBridge.installAdRules(next.customAdRules)
+            AdBlockFilter.clearDecisionCache()
+            engineAdapter.applyPrivacyConfig(next)
         }
     }
 
     fun removeCustomAdRule(rule: String) {
-        updatePrivacyConfig { cfg ->
+        val next = repository.updatePrivacy { cfg ->
             cfg.copy(customAdRules = cfg.customAdRules - rule)
         }
+        CoreBridge.installAdRules(next.customAdRules)
+        AdBlockFilter.clearDecisionCache()
+        engineAdapter.applyPrivacyConfig(next)
     }
 
     fun refreshAdblockSubscriptionsNow() {
@@ -503,6 +1208,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val updated = CoreBridge.refreshAdblockSubscriptions(force = true)
                 _adblockSubscriptions.value = updated
+                AdBlockFilter.clearDecisionCache()
                 engineAdapter.applyPrivacyConfig(repository.privacyConfig.value)
                 _uiToast.value = "广告规则已更新（已加载 ${updated.filter { it.enabled }.sumOf { it.ruleCount }} 条规则）"
             } catch (err: Throwable) {
@@ -521,6 +1227,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 val refreshed = CoreBridge.refreshAdblockSubscriptions(force = false)
                 _adblockSubscriptions.value = refreshed
             }
+            AdBlockFilter.clearDecisionCache()
             engineAdapter.applyPrivacyConfig(repository.privacyConfig.value)
         }
     }
@@ -533,6 +1240,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 try {
                     val refreshed = CoreBridge.refreshAdblockSubscriptions(force = true)
                     _adblockSubscriptions.value = refreshed
+                    AdBlockFilter.clearDecisionCache()
                     engineAdapter.applyPrivacyConfig(repository.privacyConfig.value)
                     _uiToast.value = "已订阅并同步规则"
                 } finally {
@@ -547,11 +1255,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun removeAdblockSubscription(id: String) {
         viewModelScope.launch(Dispatchers.IO) {
             _adblockSubscriptions.value = CoreBridge.removeAdblockSubscription(id)
+            AdBlockFilter.clearDecisionCache()
             engineAdapter.applyPrivacyConfig(repository.privacyConfig.value)
         }
     }
 
-    // Bookmarks, History, Omnibox, Privacy & Encrypted Backup
+    // Bookmarks, History, Omnibox & Privacy
     fun isCurrentUrlBookmarked(): Boolean = repository.isBookmarked(currentTab().url)
 
     fun toggleCurrentBookmark(): Boolean {
@@ -561,6 +1270,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun togglePinBookmark(id: String) = repository.togglePinBookmark(id)
 
+    fun updateBookmarkFolder(id: String, folder: String) = repository.updateBookmarkFolder(id, folder)
+
     fun deleteBookmark(id: String) = repository.deleteBookmark(id)
 
     fun importBookmarksHtml(html: String): Int = repository.importNetscapeHtml(html)
@@ -568,6 +1279,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun exportBookmarksHtml(): String = repository.exportNetscapeHtml()
 
     fun deleteHistoryEntry(id: String) = repository.deleteHistoryEntry(id)
+
+    fun deleteHistoryEntries(ids: Set<String>) = repository.deleteHistoryEntries(ids)
 
     fun clearBrowsingData(clearHistory: Boolean, clearCookies: Boolean, clearCache: Boolean) {
         if (clearHistory) repository.clearHistory()
@@ -594,15 +1307,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun exportEncryptedBackup(passphrase: String): ByteArray =
-        repository.exportEncryptedBackup(passphrase)
-
-    fun restoreEncryptedBackup(bytes: ByteArray, passphrase: String): Int {
-        val count = repository.restoreEncryptedBackup(bytes, passphrase)
-        engineAdapter.applyPrivacyConfig(repository.privacyConfig.value)
-        return count
-    }
-
     fun currentTab(): BrowserTab =
         _tabs.value.getOrElse(_activeTabIndex.value) { _tabs.value.first() }
 
@@ -622,56 +1326,129 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     )
 
     fun navigateTo(input: String) {
-        val trimmed = input.trim()
+        val raw = input.trim()
+        val noNewlines = raw.replace("\r", "").replace("\n", "")
+        val trimmed = if (noNewlines.trimStart().startsWith("http://", ignoreCase = true) ||
+            noNewlines.trimStart().startsWith("https://", ignoreCase = true)
+        ) {
+            noNewlines.trim()
+        } else {
+            raw.replace(Regex("[\\r\\n]+"), " ").trim()
+        }
         if (trimmed.isEmpty()) return
-        val target = when {
-            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
-            trimmed.contains(".") && !trimmed.contains(" ") -> "https://$trimmed"
-            else -> {
-                val encoded = java.net.URLEncoder.encode(trimmed, "UTF-8")
-                if (_searchEngine.value.contains("%s")) {
-                    _searchEngine.value.replace("%s", encoded)
-                } else {
-                    _searchEngine.value + encoded
-                }
+        val rawTarget = com.zweb.browser.browser.MediaSniffRules.resolveOmniboxUrlOrNull(trimmed) ?: run {
+            val encoded = java.net.URLEncoder.encode(trimmed, "UTF-8")
+            if (_searchEngine.value.contains("%s")) {
+                _searchEngine.value.replace("%s", encoded)
+            } else {
+                _searchEngine.value + encoded
             }
         }
+        val target = if (repository.privacyConfig.value.clearUrlsEnabled &&
+            rawTarget.startsWith("http", ignoreCase = true)
+        ) {
+            val cleaned = runCatching { CoreBridge.cleanTrackingUrl(rawTarget) }.getOrDefault(rawTarget)
+            if (cleaned != rawTarget && cleaned.startsWith("http", ignoreCase = true)) {
+                repository.incrementBlockedTracker()
+                cleaned
+            } else {
+                rawTarget
+            }
+        } else {
+            rawTarget
+        }
         val tab = currentTab()
-        updateCurrentTab { it.copy(url = target, detectedMedia = emptyList(), activeVideoState = ActivePageVideoState()) }
+        _liveVideoState.value = ActivePageVideoState()
+        _downloaderMedia.value = null
+        updateCurrentTab {
+            it.copy(
+                url = target,
+                detectedMedia = emptyList(),
+                activeVideoState = ActivePageVideoState(),
+                pageError = null,
+            )
+        }
         engineAdapter.loadUrl(tab.id, target)
+        repository.saveTabSession(_tabs.value, _activeTabIndex.value)
     }
 
     fun handleExternalIntentUrl(url: String?) {
-        if (url.isNullOrBlank()) return
-        if (url.startsWith("http://") || url.startsWith("https://")) {
+        val clean = url?.trim().orEmpty()
+        if (clean.isBlank()) return
+        if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
+            externalIntentReceived = true
             _route.value = AppRoute.BROWSER
-            navigateTo(url)
+            navigateTo(clean)
         }
+    }
+
+    fun extractFirstHttpUrl(rawText: String?): String? {
+        if (rawText.isNullOrBlank()) return null
+        val match = Regex("""https?://\S+""", RegexOption.IGNORE_CASE).find(rawText) ?: return null
+        return match.value.trimEnd(')', ']', '>', ',', '.', '，', '。', '；', '！', '？', '"', '\'')
+    }
+
+    fun resolveUriDisplayName(uri: Uri, fallback: String = "本地视频"): String {
+        val fromResolver = runCatching {
+            appContext.contentResolver.query(
+                uri,
+                arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else null
+            }
+        }.getOrNull()?.trim()
+        if (!fromResolver.isNullOrBlank()) return fromResolver
+        val segment = uri.lastPathSegment?.substringAfterLast('/')?.trim()
+        return segment?.takeIf { it.isNotBlank() } ?: fallback
     }
 
     fun goHome() {
         val tab = currentTab()
         _liveVideoState.value = ActivePageVideoState()
+        _downloaderMedia.value = null
         _pendingRedirect.value = null
+        playerController.clearWebSubtitle()
         engineAdapter.stopAndBlank(tab.id)
         updateCurrentTab {
             it.copy(
                 url = "about:blank",
                 title = "新标签页",
+                canGoBack = false,
+                canGoForward = false,
                 progress = 0,
                 isLoading = false,
                 pageBlockedAdsCount = 0,
                 detectedMedia = emptyList(),
+                detectedSubtitles = emptyList(),
                 activeVideoState = ActivePageVideoState(),
+                tokenSessionJson = "",
+                pageError = null,
             )
         }
+        TabThumbnailStore.remove(tab.id)
+        _findInPageState.value = FindInPageState()
+        refreshActiveTabDesktopMode()
+        repository.saveTabSession(_tabs.value, _activeTabIndex.value)
     }
 
     fun goBack(): Boolean {
         val moved = engineAdapter.goBack(currentTab().id)
         if (moved) {
             _liveVideoState.value = ActivePageVideoState()
-            updateCurrentTab { it.copy(detectedMedia = emptyList(), activeVideoState = ActivePageVideoState()) }
+            _downloaderMedia.value = null
+            updateCurrentTab {
+                it.copy(
+                    detectedMedia = emptyList(),
+                    activeVideoState = ActivePageVideoState(),
+                    pageError = null,
+                )
+            }
         }
         return moved
     }
@@ -680,23 +1457,114 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val moved = engineAdapter.goForward(currentTab().id)
         if (moved) {
             _liveVideoState.value = ActivePageVideoState()
-            updateCurrentTab { it.copy(detectedMedia = emptyList(), activeVideoState = ActivePageVideoState()) }
+            _downloaderMedia.value = null
+            updateCurrentTab {
+                it.copy(
+                    detectedMedia = emptyList(),
+                    activeVideoState = ActivePageVideoState(),
+                    pageError = null,
+                )
+            }
         }
         return moved
     }
 
     fun findInPage(query: String) = engineAdapter.findInPage(currentTab().id, query)
 
-    fun clearFindInPage() = engineAdapter.clearFindInPage(currentTab().id)
+    fun findNextInPage(forward: Boolean) = engineAdapter.findNext(currentTab().id, forward)
+
+    fun clearFindInPage() {
+        _findInPageState.value = FindInPageState()
+        engineAdapter.clearFindInPage(currentTab().id)
+    }
+
+    fun respondJsDialog(confirm: Boolean, promptValue: String? = null, suppressFuture: Boolean = false) {
+        _jsDialogPrompt.value = null
+        engineAdapter.respondJsDialog(confirm, promptValue, suppressFuture)
+    }
 
     fun reloadCurrentTab() {
-        engineAdapter.reload(currentTab().id)
+        val tab = currentTab()
+        val retryUrl = tab.pageError?.url?.takeIf {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        } ?: tab.url
+        val needsFreshLoad = tab.pageError != null || (tab.progress == 0 && retryUrl.startsWith("http", ignoreCase = true))
+        updateCurrentTab { it.copy(pageError = null) }
+        if (needsFreshLoad && retryUrl.startsWith("http", ignoreCase = true)) {
+            engineAdapter.loadUrl(tab.id, retryUrl)
+        } else {
+            engineAdapter.reload(tab.id)
+        }
+    }
+
+    fun reloadOrStopCurrentTab() {
+        val tab = currentTab()
+        if (tab.isLoading) {
+            engineAdapter.stopLoading(tab.id)
+            updateTabById(tab.id) { it.copy(isLoading = false, progress = 0) }
+        } else {
+            reloadCurrentTab()
+        }
+    }
+
+    private fun desktopSiteKey(url: String): String {
+        val host = AdBlockFilter.extractHost(url)
+        if (host.isBlank()) return ""
+        return AdBlockFilter.extractRegistrableDomain(host).ifBlank { host }
+    }
+
+    private fun refreshActiveTabDesktopMode() {
+        val url = _tabs.value.getOrNull(_activeTabIndex.value)?.url.orEmpty()
+        val key = desktopSiteKey(url)
+        _desktopMode.value = key.isNotEmpty() && key in _desktopModeHosts.value
     }
 
     fun toggleDesktopMode() {
-        val next = !_desktopMode.value
-        _desktopMode.value = next
-        engineAdapter.setDesktopMode(currentTab().id, next)
+        val tab = currentTab()
+        if (tab.url.isBlank() || tab.url == "about:blank") {
+            _uiToast.value = "请先打开网页再切换桌面版"
+            return
+        }
+        val siteKey = desktopSiteKey(tab.url)
+        if (siteKey.isEmpty()) return
+        val currentHosts = _desktopModeHosts.value
+        val next = siteKey !in currentHosts
+        val updatedHosts = if (next) currentHosts + siteKey else currentHosts - siteKey
+        _desktopModeHosts.value = updatedHosts
+        engineAdapter.setDesktopModeHosts(updatedHosts)
+        engineAdapter.setDesktopMode(tab.id, next)
+        refreshActiveTabDesktopMode()
+        viewModelScope.launch {
+            appContext.settingsDataStore.edit { it[KEY_DESKTOP_HOSTS] = updatedHosts }
+        }
+        _uiToast.value = if (next) "已为 $siteKey 开启桌面版网页" else "已为 $siteKey 恢复移动版网页"
+    }
+
+    fun openUrlInNewTab(url: String, isIncognito: Boolean = currentTab().isIncognito) {
+        val clean = url.trim()
+        if (!clean.startsWith("http://", ignoreCase = true) && !clean.startsWith("https://", ignoreCase = true)) {
+            return
+        }
+        val newTab = BrowserTab(
+            id = UUID.randomUUID().toString(),
+            url = clean,
+            title = AdBlockFilter.extractHost(clean).ifBlank { if (isIncognito) "无痕标签" else "新标签页" },
+            isIncognito = isIncognito,
+        )
+        _tabs.value = _tabs.value + newTab
+        _activeTabIndex.value = _tabs.value.lastIndex
+        _liveVideoState.value = ActivePageVideoState()
+        _downloaderMedia.value = null
+        _pendingRedirect.value = null
+        _lastBlockedPopupUrl.value = null
+        _siteInfoOpen.value = false
+        _findInPageState.value = FindInPageState()
+        playerController.clearWebSubtitle()
+        engineAdapter.setActiveTab(newTab.id)
+        engineAdapter.loadUrl(newTab.id, clean)
+        refreshActiveTabDesktopMode()
+        _route.value = AppRoute.BROWSER
+        repository.saveTabSession(_tabs.value, _activeTabIndex.value)
     }
 
     fun addTab(isIncognito: Boolean = false) {
@@ -707,83 +1575,406 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         )
         _tabs.value = _tabs.value + newTab
         _activeTabIndex.value = _tabs.value.lastIndex
+        _liveVideoState.value = ActivePageVideoState()
+        _downloaderMedia.value = null
+        _pendingRedirect.value = null
+        _lastBlockedPopupUrl.value = null
+        _findInPageState.value = FindInPageState()
         engineAdapter.setActiveTab(newTab.id)
+        refreshActiveTabDesktopMode()
         _route.value = AppRoute.BROWSER
+        repository.saveTabSession(_tabs.value, _activeTabIndex.value)
     }
 
     fun switchTab(index: Int) {
         if (index in _tabs.value.indices) {
             _activeTabIndex.value = index
-            engineAdapter.setActiveTab(_tabs.value[index].id)
+            val nextTab = _tabs.value[index]
+            _liveVideoState.value = nextTab.activeVideoState
+            _downloaderMedia.value = null
+            _pendingRedirect.value = null
+            _lastBlockedPopupUrl.value = null
+            _findInPageState.value = FindInPageState()
+            playerController.clearWebSubtitle()
+            engineAdapter.setActiveTab(nextTab.id)
+            if (nextTab.url.startsWith("http", ignoreCase = true) && !nextTab.isLoading && nextTab.progress == 0) {
+                engineAdapter.loadUrl(nextTab.id, nextTab.url)
+            }
+            refreshActiveTabDesktopMode()
             _route.value = AppRoute.BROWSER
+            repository.saveTabSession(_tabs.value, _activeTabIndex.value)
         }
     }
 
     fun closeTab(index: Int) {
         val list = _tabs.value
+        if (index !in list.indices) return
         if (list.size <= 1) {
             goHome()
             return
         }
+        val curActive = _activeTabIndex.value
         val removed = list[index]
-        engineAdapter.destroyTab(removed.id)
         val nextList = list.filterIndexed { i, _ -> i != index }
+        val nextIdx = when {
+            index < curActive -> (curActive - 1).coerceIn(0, nextList.lastIndex)
+            else -> curActive.coerceIn(0, nextList.lastIndex)
+        }
         _tabs.value = nextList
-        val nextIdx = _activeTabIndex.value.coerceAtMost(nextList.lastIndex)
         _activeTabIndex.value = nextIdx
-        engineAdapter.setActiveTab(nextList[nextIdx].id)
-    }
-
-    fun refreshExtensions() {
-        engineAdapter.listExtensions { _extensions.value = it }
-    }
-
-    fun installExtensionUrl(urlOrId: String) {
-        _extensionStatusMessage.value = "正在下载并转换扩展…"
-        engineAdapter.installFromUrlOrCrx(urlOrId) { _, msg ->
-            _extensionStatusMessage.value = msg
-            refreshExtensions()
+        val nextTab = nextList[nextIdx]
+        _liveVideoState.value = nextTab.activeVideoState
+        _downloaderMedia.value = null
+        _pendingRedirect.value = null
+        _lastBlockedPopupUrl.value = null
+        _findInPageState.value = FindInPageState()
+        playerController.clearWebSubtitle()
+        engineAdapter.setActiveTab(nextTab.id)
+        if (nextTab.url.startsWith("http", ignoreCase = true) && !nextTab.isLoading && nextTab.progress == 0) {
+            engineAdapter.loadUrl(nextTab.id, nextTab.url)
+        }
+        refreshActiveTabDesktopMode()
+        TabThumbnailStore.remove(removed.id)
+        if (!removed.isIncognito && removed.url != "about:blank") {
+            _closedTabUndo.value = ClosedTabUndo(index = index, tab = removed)
+            undoCloseJob?.cancel()
+            undoCloseJob = viewModelScope.launch {
+                delay(4_500L)
+                if (_closedTabUndo.value?.tab?.id == removed.id) {
+                    _closedTabUndo.value = null
+                }
+            }
+        }
+        repository.saveTabSession(_tabs.value, _activeTabIndex.value)
+        viewModelScope.launch {
+            yield()
+            engineAdapter.destroyTab(removed.id)
         }
     }
 
-    fun installExtensionBytes(bytes: ByteArray, fileName: String) {
-        _extensionStatusMessage.value = "正在解析 $fileName…"
-        engineAdapter.installFromLocalBytes(bytes, fileName) { _, msg ->
-            _extensionStatusMessage.value = msg
-            refreshExtensions()
+    fun undoCloseTab() {
+        val undo = _closedTabUndo.value ?: return
+        _closedTabUndo.value = null
+        undoCloseJob?.cancel()
+        val current = _tabs.value
+        if (current.any { it.id == undo.tab.id }) return
+        val insertAt = undo.index.coerceIn(0, current.size)
+        val restoredTab = undo.tab.copy(
+            progress = 0,
+            isLoading = false,
+            surfaceGeneration = undo.tab.surfaceGeneration + 1,
+        )
+        val updated = current.toMutableList().apply { add(insertAt, restoredTab) }
+        _tabs.value = updated
+        _activeTabIndex.value = insertAt
+        _liveVideoState.value = restoredTab.activeVideoState
+        _findInPageState.value = FindInPageState()
+        playerController.clearWebSubtitle()
+        engineAdapter.setActiveTab(restoredTab.id)
+        if (restoredTab.url.startsWith("http", ignoreCase = true)) {
+            engineAdapter.loadUrl(restoredTab.id, restoredTab.url)
+        }
+        refreshActiveTabDesktopMode()
+        repository.saveTabSession(_tabs.value, _activeTabIndex.value)
+    }
+
+    fun dismissUndoCloseTab() {
+        _closedTabUndo.value = null
+        undoCloseJob?.cancel()
+    }
+
+    fun captureActiveTabThumbnail() {
+        val tab = currentTab()
+        if (tab.url != "about:blank") {
+            engineAdapter.captureTabThumbnail(tab.id)
         }
     }
 
-    fun toggleExtension(extensionId: String, enabled: Boolean) {
-        engineAdapter.setExtensionEnabled(extensionId, enabled) { refreshExtensions() }
+    fun dismissContextMenu() {
+        _contextMenuTarget.value = null
     }
 
-    fun uninstallExtension(extensionId: String) {
-        engineAdapter.uninstallExtension(extensionId) { refreshExtensions() }
+    fun saveImageFromContextMenu(imageUrl: String) {
+        val tab = currentTab()
+        val pageUrl = tab.url
+        val ua = ""
+        val cookie = runCatching {
+            if (imageUrl.startsWith("http", ignoreCase = true) &&
+                AdBlockFilter.isSameRegistrableSite(AdBlockFilter.extractHost(imageUrl), AdBlockFilter.extractHost(pageUrl))
+            ) {
+                android.webkit.CookieManager.getInstance().getCookie(imageUrl).orEmpty()
+            } else ""
+        }.getOrDefault("")
+        _uiToast.value = "正在保存图片到相册…"
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = MediaExportHelper.saveImageToGallery(
+                context = appContext,
+                imageUrl = imageUrl,
+                referer = pageUrl,
+                userAgent = ua,
+                cookie = cookie,
+            )
+            res.onSuccess {
+                _uiToast.value = "已保存图片到相册"
+            }.onFailure { err ->
+                _uiToast.value = "图片保存失败：${err.message ?: "未知错误"}"
+            }
+        }
     }
 
-    fun openExtensionPopup(extensionId: String) {
-        engineAdapter.triggerExtensionPopup(extensionId)
+    fun confirmGenericDownload() {
+        val prompt = _genericDownloadPrompt.value ?: return
+        _genericDownloadPrompt.value = null
+        MediaExportHelper.enqueueSystemDownload(appContext, prompt)
+            .onSuccess { _uiToast.value = "已加入系统下载：${prompt.suggestedFileName}" }
+            .onFailure { err -> _uiToast.value = "下载启动失败：${err.message ?: "未知错误"}" }
     }
 
-    fun createExtensionPopupView(context: Context): View? = engineAdapter.createPopupView(context)
+    fun dismissGenericDownload() {
+        _genericDownloadPrompt.value = null
+    }
 
-    fun dismissExtensionPopup() {
-        engineAdapter.dismissPopup()
+    fun dismissExternalSchemePrompt() {
+        _externalSchemePrompt.value = null
+    }
+
+    fun respondHttpAuth(proceed: Boolean, user: String, pass: String) {
+        _httpAuthPrompt.value = null
+        engineAdapter.respondHttpAuth(proceed, user, pass)
+    }
+
+    fun respondWebPermission(grant: Boolean) {
+        _webPermissionPrompt.value = null
+        engineAdapter.respondWebPermission(grant)
+    }
+
+    fun deliverFileChooserResult(uris: Array<Uri>?) {
+        _fileChooserPrompt.value = null
+        engineAdapter.deliverFileChooserResult(uris)
+    }
+
+    fun openSiteInfo() {
+        _siteInfoOpen.value = true
+    }
+
+    fun closeSiteInfo() {
+        _siteInfoOpen.value = false
+    }
+
+    fun clearCurrentSiteData() {
+        val tab = currentTab()
+        val origin = MediaSniffRules.extractOriginOrEmpty(tab.url)
+        val host = AdBlockFilter.extractHost(tab.url)
+        if (origin.isBlank() && host.isBlank()) {
+            _uiToast.value = "当前页面无站点存储数据"
+            return
+        }
+        engineAdapter.clearSiteData(host, origin) {
+            _uiToast.value = "已清除 ${host.ifBlank { "当前站点" }} 的 Cookie 与缓存"
+            _siteInfoOpen.value = false
+            reloadCurrentTab()
+        }
+    }
+
+    fun setBlockThirdPartyCookies(enabled: Boolean) {
+        val next = repository.updatePrivacy { it.copy(blockThirdPartyCookies = enabled) }
+        engineAdapter.applyPrivacyConfig(next)
     }
 
     fun clearUiToast() {
         _uiToast.value = null
     }
 
+    fun showUiToast(message: String) {
+        _uiToast.value = message
+    }
+
     fun openDownloaderSheet(): Boolean {
-        val media = pickBestDetectedMedia()
-        if (media == null) {
-            _uiToast.value = "暂未嗅探到可下载的视频流，请先点击播放网页视频"
+        val tab = currentTab()
+        val live = _liveVideoState.value
+        val tabVideo = tab.activeVideoState
+        val rawMedia = pickBestDetectedMedia() ?: if (live.hasVideo || tabVideo.hasVideo) {
+            DetectedMedia(
+                id = UUID.randomUUID().toString(),
+                url = "mse-record://live",
+                kind = MediaKind.OTHER,
+                pageUrl = tab.url,
+                title = tab.title.ifBlank { live.title }.ifBlank { "网页视频" },
+                posterUrl = live.poster.ifBlank { tabVideo.poster },
+                durationSec = maxOf(live.durationSec, tabVideo.durationSec),
+                videoWidth = maxOf(live.videoWidth, tabVideo.videoWidth),
+                videoHeight = maxOf(live.videoHeight, tabVideo.videoHeight),
+                referer = tab.url,
+                subtitles = tab.detectedSubtitles,
+            )
+        } else if (tab.detectedSubtitles.isNotEmpty()) {
+            DetectedMedia(
+                id = UUID.randomUUID().toString(),
+                url = "",
+                kind = MediaKind.OTHER,
+                pageUrl = tab.url,
+                title = tab.title.ifBlank { "网页字幕" },
+                referer = tab.url,
+                subtitles = tab.detectedSubtitles,
+            )
+        } else null
+        if (rawMedia == null) {
+            _uiToast.value = "暂未嗅探到可下载的视频流或字幕，请先点击播放网页视频"
             return false
         }
-        _downloaderMedia.value = media
+        val bestPoster = rawMedia.posterUrl
+            .ifBlank { live.poster }
+            .ifBlank { tabVideo.poster }
+        val bestDuration = if (rawMedia.durationSec > 1.0) {
+            rawMedia.durationSec
+        } else {
+            maxOf(live.durationSec, tabVideo.durationSec)
+        }
+        val bestTitle = MediaSniffRules.cleanMediaTitle(rawMedia.title, tab.url)
+            .ifBlank { MediaSniffRules.cleanMediaTitle(tab.title, tab.url) }
+            .ifBlank {
+                rawMedia.title.takeIf { it.isNotBlank() && it != "网页视频" && it != "新标签页" }
+                    ?: tab.title.ifBlank { "网页视频" }
+            }
+        _downloaderMedia.value = rawMedia.copy(
+            title = bestTitle,
+            posterUrl = bestPoster,
+            durationSec = bestDuration,
+            videoWidth = if (rawMedia.videoWidth > 0) rawMedia.videoWidth else maxOf(live.videoWidth, tabVideo.videoWidth),
+            videoHeight = if (rawMedia.videoHeight > 0) rawMedia.videoHeight else maxOf(live.videoHeight, tabVideo.videoHeight),
+            subtitles = (rawMedia.subtitles + tab.detectedSubtitles).distinctBy { it.url },
+        )
+        refreshDetectedResources(userTriggered = false)
         return true
+    }
+
+    fun refreshDetectedResources(userTriggered: Boolean = true) {
+        val tab = currentTab()
+        val tabId = tab.id
+        if (_probingResources.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _probingResources.value = true
+            try {
+                val live = _liveVideoState.value
+                val refFallback = tab.detectedMedia.lastOrNull()?.referer?.ifBlank { tab.url } ?: tab.url
+                val uaFallback = tab.detectedMedia.lastOrNull()?.userAgent.orEmpty()
+                val cookieFallback = tab.detectedMedia.lastOrNull()?.cookie.orEmpty()
+
+                val nonAdCount = tab.detectedMedia.count { !isLikelyAdVideoSource(it) }
+                val refreshedMedia = tab.detectedMedia.map { item ->
+                    val probed = MediaProbePipeline.refreshMediaMetadata(item)
+                    val matchesLive = (live.currentSrc.isNotBlank() && probed.url == live.currentSrc) ||
+                        (nonAdCount == 1 && !isLikelyAdVideoSource(probed))
+                    val nextW = if (probed.videoWidth > 0) probed.videoWidth else if (matchesLive) live.videoWidth else 0
+                    val nextH = if (probed.videoHeight > 0) probed.videoHeight else if (matchesLive) live.videoHeight else 0
+                    val nextDur = if (probed.durationSec > 1.0) probed.durationSec else if (matchesLive) live.durationSec else 0.0
+                    val nextVariants = if (probed.variants.size == 1 && probed.variants[0].height <= 0 && nextH > 0) {
+                        listOf(
+                            probed.variants[0].copy(
+                                width = nextW,
+                                height = nextH,
+                                label = MediaProbePipeline.formatResolutionLabel(nextW, nextH),
+                            )
+                        )
+                    } else probed.variants
+                    probed.copy(
+                        videoWidth = nextW,
+                        videoHeight = nextH,
+                        durationSec = nextDur,
+                        variants = nextVariants,
+                    )
+                }
+
+                val allSubsRaw = (tab.detectedSubtitles + refreshedMedia.flatMap { it.subtitles }).distinctBy { it.url }
+                val refreshedSubs = allSubsRaw.map { sub ->
+                    MediaProbePipeline.probeSubtitleSize(
+                        sub = sub,
+                        referer = refFallback,
+                        userAgent = uaFallback,
+                        cookie = cookieFallback,
+                    )
+                }
+                val subMap = refreshedSubs.associateBy { it.url }
+                val finalMedia = refreshedMedia.map { m ->
+                    m.copy(subtitles = (m.subtitles + refreshedSubs).distinctBy { it.url }.map { subMap[it.url] ?: it })
+                }
+
+                _tabs.update { list ->
+                    list.map { t ->
+                        if (t.id != tabId) t
+                        else t.copy(detectedMedia = finalMedia, detectedSubtitles = refreshedSubs)
+                    }
+                }
+                _downloaderMedia.update { cur ->
+                    if (cur == null) null
+                    else {
+                        val updated = finalMedia.firstOrNull { it.url == cur.url }
+                        updated?.copy(
+                            title = cur.title,
+                            posterUrl = updated.posterUrl.ifBlank { cur.posterUrl },
+                            subtitles = refreshedSubs,
+                        ) ?: cur.copy(subtitles = refreshedSubs)
+                    }
+                }
+                if (userTriggered) {
+                    _uiToast.value = "已刷新 ${finalMedia.size} 个视频与 ${refreshedSubs.size} 个字幕信息"
+                }
+            } catch (err: Exception) {
+                if (userTriggered) {
+                    _uiToast.value = "探测失败：${err.message ?: "网络异常"}"
+                }
+            } finally {
+                _probingResources.value = false
+            }
+        }
+    }
+
+    fun startMseRecording(editedTitle: String, playlistGroup: String, fastMode: Boolean) {
+        _downloaderMedia.value = null
+        val tab = currentTab()
+        val live = _liveVideoState.value
+        val dur = maxOf(live.durationSec, tab.activeVideoState.durationSec)
+        val sid = MseStreamRecorder.startSession(
+            context = appContext,
+            title = editedTitle.ifBlank { tab.title },
+            playlistGroup = playlistGroup,
+            fastMode = fastMode,
+            durationSec = dur,
+        )
+        MseStreamRecorder.onAutoFinishRequested = { stopAndExportMseRecording() }
+        val endpoint = LocalMediaProxy.mseChunkEndpoint(sid)
+        engineAdapter.controlActiveVideo(
+            tabId = tab.id,
+            action = "startMseRecord",
+            value = if (fastMode) 1.0 else 0.0,
+            text = endpoint,
+        )
+        _uiToast.value = if (fastMode) {
+            "已开启静音极速缓存，播完将自动保存为 MP4"
+        } else {
+            "已开启边播边存，随时可点击顶部保存 MP4"
+        }
+    }
+
+    fun stopAndExportMseRecording() {
+        engineAdapter.controlActiveVideo(currentTab().id, "stopMseRecord")
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = MseStreamRecorder.stopAndExport(appContext)
+            result.onSuccess { outFile ->
+                MediaDownloadService.refreshNow(appContext)
+                MediaDownloadService.resumePendingMuxesIfNeeded(appContext)
+                MseStreamRecorder.cleanupStaleRecordings(appContext)
+                _uiToast.value = "已保存至媒体库：${outFile.name}"
+            }.onFailure { err ->
+                _uiToast.value = err.message ?: "缓存保存失败"
+            }
+        }
+    }
+
+    fun cancelMseRecording() {
+        engineAdapter.controlActiveVideo(currentTab().id, "stopMseRecord")
+        MseStreamRecorder.cancelSession()
+        _uiToast.value = "已取消视频缓存录制"
     }
 
     fun closeDownloaderSheet() {
@@ -797,58 +1988,171 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun startDownload(
-        media: DetectedMedia,
-        quality: QualityOption,
+    fun startBatchDownload(
+        videos: List<SelectedVideoDownload>,
+        subtitles: List<SubtitleOption>,
         editedTitle: String,
         playlistGroup: String,
         keepRawTs: Boolean = false,
     ) {
         _downloaderMedia.value = null
-        val safeTitle = editedTitle.ifBlank { media.title }
-            .replace(Regex("[\\\\/:*?\"<>|\\r\\n\\t]"), "_")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .trimEnd('.', ' ')
-            .take(80)
-            .trimEnd('.', ' ')
-            .ifBlank { "video_${System.currentTimeMillis() % 100000}" }
-        val taskId = UUID.randomUUID().toString()
-        val cacheDir = File(appContext.filesDir, "dl_cache/$taskId").absolutePath
-        val outDir = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "downloads/$playlistGroup")
-        outDir.mkdirs()
-        val ext = if (keepRawTs && quality.url.contains(".m3u8", ignoreCase = true)) "ts" else "mp4"
-        val outPath = File(outDir, "$safeTitle.$ext").absolutePath
-        val preferredSubUrl = media.subtitles.firstOrNull { it.isDefault }?.url
-            ?: media.subtitles.firstOrNull()?.url
+        val tab = currentTab()
+        val mseOnly = videos.filter { it.media.url.startsWith("mse-record://") }
+        val httpVideos = videos.filter { sel ->
+            val u = sel.quality.url.ifBlank { sel.media.url }
+            u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)
+        }
+        val httpSubtitles = subtitles.filter { sub ->
+            sub.url.startsWith("http://", ignoreCase = true) || sub.url.startsWith("https://", ignoreCase = true)
+        }
+
+        if (httpVideos.isEmpty() && httpSubtitles.isEmpty()) {
+            if (mseOnly.isNotEmpty()) {
+                startMseRecording(editedTitle, playlistGroup, fastMode = true)
+            } else {
+                _uiToast.value = "请至少勾选 1 个视频或字幕资源"
+            }
+            return
+        }
+
+        val baseRaw = editedTitle.ifBlank {
+            httpVideos.firstOrNull()?.media?.title ?: tab.title
+        }
+        val safeBaseTitle = sanitizeDownloadName(baseRaw)
+        val group = sanitizePlaylistGroup(playlistGroup, defaultName = "默认下载")
+        val firstMedia = httpVideos.firstOrNull()?.media ?: tab.detectedMedia.lastOrNull()
+        val subReferer = firstMedia?.referer?.ifBlank { tab.url } ?: tab.url
+        val subUa = firstMedia?.userAgent.orEmpty()
+        val subCookie = firstMedia?.cookie.orEmpty()
 
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                CoreBridge.enqueueMediaDownload(
-                    taskId = taskId,
-                    title = safeTitle,
-                    pageUrl = media.pageUrl,
-                    streamUrl = quality.url,
-                    audioUrl = quality.audioUrl,
-                    subtitleUrl = preferredSubUrl,
-                    playlistGroup = playlistGroup,
-                    cacheDir = cacheDir,
-                    outputPath = outPath,
-                    referer = media.referer.ifBlank { media.pageUrl },
-                    userAgent = media.userAgent,
-                    cookie = media.cookie,
-                    concurrency = _downloadConcurrency.value,
-                    totalBytesEstimate = quality.estimatedBytes,
-                )
-                MediaDownloadService.refreshNow()
-                MediaDownloadService.startTask(appContext, taskId)
-                _uiToast.value = "已加入下载：$safeTitle（菜单→下载与媒体库查看）"
-            }.onFailure { err ->
-                Log.e("ZBrowserDownload", "Failed to enqueue/start download", err)
-                _uiToast.value = "下载启动失败：${err.message ?: "未知错误"}"
+            val downloadsRoot = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "downloads")
+            val outDir = resolveSafeGroupDir(downloadsRoot, group)
+            outDir.mkdirs()
+
+            var enqueuedVideos = 0
+            httpVideos.forEachIndexed { idx, sel ->
+                runCatching {
+                    val media = sel.media
+                    val quality = sel.quality
+                    val itemTitle = if (httpVideos.size <= 1) safeBaseTitle else "${safeBaseTitle}_${idx + 1}"
+                    val taskId = UUID.randomUUID().toString()
+                    val cacheDir = File(appContext.filesDir, "dl_cache/$taskId").absolutePath
+                    val ext = if (keepRawTs && quality.url.contains(".m3u8", ignoreCase = true)) "ts" else "mp4"
+                    val outPath = File(outDir, "$itemTitle.$ext").absolutePath
+                    CoreBridge.enqueueMediaDownload(
+                        taskId = taskId,
+                        title = itemTitle,
+                        pageUrl = media.pageUrl,
+                        streamUrl = quality.url.ifBlank { media.url },
+                        audioUrl = quality.audioUrl,
+                        subtitleUrl = null,
+                        playlistGroup = group,
+                        cacheDir = cacheDir,
+                        outputPath = outPath,
+                        referer = media.referer,
+                        userAgent = media.userAgent,
+                        cookie = media.cookie,
+                        concurrency = _downloadConcurrency.value,
+                        totalBytesEstimate = quality.estimatedBytes.takeIf { it > 0L } ?: media.sizeBytes,
+                    )
+                    MediaDownloadService.registerRelayContext(
+                        taskId = taskId,
+                        referer = media.referer,
+                        userAgent = media.userAgent,
+                        cookie = media.cookie,
+                        isIncognito = tab.isIncognito,
+                    )
+                    MediaDownloadService.startTask(appContext, taskId)
+                    enqueuedVideos++
+                }.onFailure { err ->
+                    Log.e("ZBrowserDownload", "Failed to enqueue video ${sel.media.url}", err)
+                }
+            }
+
+            if (enqueuedVideos > 0) {
+                MediaDownloadService.refreshNow(appContext)
+                MediaDownloadService.resumePendingMuxesIfNeeded(appContext)
+                MseStreamRecorder.cleanupStaleRecordings(appContext)
+            }
+
+            var savedSubtitles = 0
+            httpSubtitles.forEachIndexed { idx, sub ->
+                val subExt = when {
+                    sub.url.contains(".srt", ignoreCase = true) -> "srt"
+                    sub.url.contains(".ass", ignoreCase = true) -> "ass"
+                    sub.url.contains(".ssa", ignoreCase = true) -> "ssa"
+                    else -> "vtt"
+                }
+                val fileName = if (idx == 0 && httpSubtitles.size == 1) {
+                    "$safeBaseTitle.$subExt"
+                } else {
+                    val langTag = sub.lang.trim()
+                        .ifBlank { sub.label.trim() }
+                        .replace(Regex("[^A-Za-z0-9\\u4e00-\\u9fa5_-]"), "_")
+                        .take(16)
+                        .ifBlank { "sub${idx + 1}" }
+                    if (idx == 0) "$safeBaseTitle.$subExt" else "$safeBaseTitle.$langTag.$subExt"
+                }
+                val outFile = File(outDir, fileName)
+                val ok = runCatching {
+                    val (content, _) = MediaProbePipeline.fetchTextWithRedirects(
+                        startUrl = sub.url,
+                        referer = subReferer,
+                        userAgent = subUa,
+                        cookie = subCookie,
+                    )
+                    if (content.isNotBlank()) {
+                        outFile.writeText(content, Charsets.UTF_8)
+                        true
+                    } else false
+                }.getOrDefault(false)
+                if (ok) savedSubtitles++
+            }
+
+            _uiToast.value = when {
+                enqueuedVideos > 0 && savedSubtitles > 0 ->
+                    "已开始下载 $enqueuedVideos 个视频，并保存 $savedSubtitles 个字幕（$group）"
+                enqueuedVideos > 0 ->
+                    "已加入下载：$enqueuedVideos 个视频（目录：$group）"
+                savedSubtitles > 0 ->
+                    "已保存 $savedSubtitles 个字幕文件至「$group」"
+                else ->
+                    "下载启动失败，请检查网络连接"
             }
         }
     }
+
+    private fun sanitizePlaylistGroup(raw: String, defaultName: String = "默认"): String {
+        val cleaned = raw
+            .replace("..", "_")
+            .replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1f]"), "_")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trim('.')
+            .take(48)
+        return cleaned.ifBlank { defaultName }
+    }
+
+    private fun resolveSafeGroupDir(downloadsRoot: File, sanitizedGroup: String): File {
+        downloadsRoot.mkdirs()
+        val rootCanonical = downloadsRoot.canonicalPath
+        val candidate = File(downloadsRoot, sanitizedGroup)
+        return if (candidate.canonicalPath.startsWith(rootCanonical + File.separator) || candidate.canonicalPath == rootCanonical) {
+            candidate
+        } else {
+            File(downloadsRoot, "默认下载")
+        }
+    }
+
+    private fun sanitizeDownloadName(raw: String): String = raw
+        .replace(Regex("[\\\\/:*?\"<>|\\r\\n\\t]"), "_")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .trimEnd('.', ' ')
+        .take(80)
+        .trimEnd('.', ' ')
+        .ifBlank { "video_${System.currentTimeMillis() % 100000}" }
 
     fun enqueueManualDownloads(
         rawUrls: String,
@@ -866,10 +2170,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _uiToast.value = "请输入至少一条以 http:// 或 https:// 开头的媒体链接"
             return
         }
-        val group = playlistGroup.ifBlank { "默认" }
+        val group = sanitizePlaylistGroup(playlistGroup, defaultName = "默认")
         val refClean = referer.trim()
         viewModelScope.launch(Dispatchers.IO) {
-            val outDir = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "downloads/$group")
+            val downloadsRoot = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "downloads")
+            val outDir = resolveSafeGroupDir(downloadsRoot, group)
             outDir.mkdirs()
             urls.forEachIndexed { idx, streamUrl ->
                 runCatching {
@@ -900,19 +2205,75 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         concurrency = _downloadConcurrency.value,
                         totalBytesEstimate = 0L,
                     )
+                    MediaDownloadService.registerRelayContext(
+                        taskId = taskId,
+                        referer = refClean,
+                        userAgent = "",
+                        cookie = "",
+                        isIncognito = false,
+                    )
                     MediaDownloadService.startTask(appContext, taskId)
                 }
             }
             MediaDownloadService.refreshNow()
+        MediaDownloadService.resumePendingMuxesIfNeeded(appContext)
             _uiToast.value = "已添加 ${urls.size} 个下载任务"
         }
     }
 
-    fun openCinemaPlayer(backgroundAudioOnly: Boolean = false): Boolean {
+    fun setPipMode(inPip: Boolean) {
+        _isInPipMode.value = inPip
+    }
+
+    fun onPipDismissed() {
+        _isInPipMode.value = false
+        if (_isSeamlessFullscreen.value) {
+            runCatching { engineAdapter.pauseActiveVideo(currentTab().id) }
+            exitSeamlessFullscreen(immediate = true)
+        }
+        if (_route.value == AppRoute.PLAYER) {
+            playerController.pause()
+        }
+    }
+
+    fun setWebSleepTimer(minutes: Int) {
+        webSleepJob?.cancel()
+        _webSleepTimerMinutes.value = minutes
+        if (minutes > 0) {
+            webSleepJob = viewModelScope.launch {
+                delay(minutes * 60_000L)
+                runCatching { engineAdapter.pauseActiveVideo(currentTab().id) }
+                _webSleepTimerMinutes.value = 0
+                _uiToast.value = "睡眠定时已到，已暂停播放"
+            }
+        }
+    }
+
+    fun openCinemaPlayer(
+        backgroundAudioOnly: Boolean = false,
+        startLandscape: Boolean = false,
+    ): Boolean {
         val media = pickBestDetectedMedia()
         if (media == null) {
             _uiToast.value = "暂未捕获到可接管的视频流，请先点击播放视频后再试"
             return false
+        }
+        return playDetectedMedia(
+            media = media,
+            backgroundAudioOnly = backgroundAudioOnly,
+            startLandscape = startLandscape,
+        )
+    }
+
+    fun playDetectedMedia(
+        media: DetectedMedia,
+        backgroundAudioOnly: Boolean = false,
+        startLandscape: Boolean = false,
+        preferredQualityId: String? = null,
+        preferredSubtitleUrl: String? = null,
+    ): Boolean {
+        if (_isSeamlessFullscreen.value) {
+            exitSeamlessFullscreen(immediate = true)
         }
         val tab = currentTab()
         val liveSec = maxOf(_liveVideoState.value.currentTimeSec, tab.activeVideoState.currentTimeSec)
@@ -922,6 +2283,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         engineAdapter.pauseActiveVideo(tab.id)
         val sessionId = UUID.randomUUID().toString()
         currentProxySessionId = sessionId
+        currentProxySessionTabId = tab.id
 
         val referer = media.referer.ifBlank { media.pageUrl }
         LocalMediaProxy.registerSessionConfig(
@@ -940,12 +2302,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 },
             )
         }
-        val firstRaw = media.variants.firstOrNull()
-        val first = proxiedQualities.firstOrNull() ?: QualityOption(
-            id = "default",
-            label = "高清",
-            url = LocalMediaProxy.buildProxiedUrl(sessionId, media.url, media.kind),
-        )
+        val firstRaw = media.variants.firstOrNull { preferredQualityId != null && it.id == preferredQualityId }
+            ?: media.variants.firstOrNull()
+        val first = proxiedQualities.firstOrNull { preferredQualityId != null && it.id == preferredQualityId }
+            ?: proxiedQualities.firstOrNull()
+            ?: QualityOption(
+                id = "default",
+                label = "高清",
+                url = LocalMediaProxy.buildProxiedUrl(sessionId, media.url, media.kind),
+            )
         val mimeType = when (media.kind) {
             MediaKind.HLS -> MimeTypes.APPLICATION_M3U8
             MediaKind.DASH -> MimeTypes.APPLICATION_MPD
@@ -970,7 +2335,21 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             userAgent = media.userAgent,
             cookie = media.cookie,
         )
+        if (preferredSubtitleUrl != null) {
+            playerController.selectSubtitle(preferredSubtitleUrl)
+        }
+        val hintW = media.videoWidth.takeIf { it > 0 } ?: tab.activeVideoState.videoWidth
+        val hintH = media.videoHeight.takeIf { it > 0 } ?: tab.activeVideoState.videoHeight
+        playerController.hintVideoSize(hintW, hintH)
+        if (_backgroundPlaybackEnabled.value || backgroundAudioOnly) {
+            MediaPlaybackService.ensureRunning(appContext)
+        }
         if (!backgroundAudioOnly) {
+            if (_route.value != AppRoute.PLAYER) {
+                playerReturnRoute = _route.value
+            }
+            _enteredPlayerInLandscape.value = startLandscape
+            _playerLandscape.value = startLandscape
             _route.value = AppRoute.PLAYER
         } else {
             playerController.showToast("已切入后台音频播放")
@@ -978,19 +2357,32 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         return true
     }
 
-    fun enterSeamlessFullscreen(): Boolean {
+    private var seamlessExitJob: Job? = null
+
+    fun enterSeamlessFullscreen(immediate: Boolean = false): Boolean {
+        if (_isSeamlessFullscreen.value) return true
         val tab = currentTab()
-        if (tab.activeVideoState.hasVideo) {
+        if (tab.activeVideoState.hasVideo || _liveVideoState.value.hasVideo) {
+            seamlessExitJob?.cancel()
+            seamlessExitJob = null
+            engineAdapter.setFullscreenSurface(tab.id, true)
             engineAdapter.controlActiveVideo(tab.id, "enterFullscreen")
             _isSeamlessFullscreen.value = true
             return true
         }
-        return openCinemaPlayer()
+        return openCinemaPlayer(startLandscape = true)
     }
 
-    fun exitSeamlessFullscreen() {
-        engineAdapter.controlActiveVideo(currentTab().id, "exitFullscreen")
+    fun exitSeamlessFullscreen(immediate: Boolean = false) {
+        seamlessExitJob?.cancel()
+        seamlessExitJob = null
+        webSleepJob?.cancel()
+        _webSleepTimerMinutes.value = 0
+        val tabId = currentTab().id
         _isSeamlessFullscreen.value = false
+        engineAdapter.controlActiveVideo(tabId, "exitFullscreen") {
+            engineAdapter.setFullscreenSurface(tabId, false)
+        }
     }
 
     fun seamlessTogglePlay() {
@@ -1022,9 +2414,67 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         engineAdapter.controlActiveVideo(currentTab().id, "setLoop", value = if (loop) 1.0 else 0.0)
     }
 
-    fun switchSeamlessToExoPlayer() {
-        exitSeamlessFullscreen()
-        openCinemaPlayer()
+    fun selectWebSubtitle(
+        subUrl: String?,
+        label: String = "",
+        referer: String = "",
+        userAgent: String = "",
+        cookie: String = "",
+        announce: Boolean = true,
+    ) {
+        playerController.selectWebSubtitle(
+            url = subUrl,
+            label = label,
+            referer = referer,
+            userAgent = userAgent,
+            cookie = cookie,
+            announce = announce,
+        ) { msg ->
+            _uiToast.value = msg
+        }
+    }
+
+    fun switchSeamlessToExoPlayer(
+        backgroundAudioOnly: Boolean = false,
+        preferredQualityId: String? = null,
+        preferredSubtitleUrl: String? = null,
+    ) {
+        val media = pickBestDetectedMedia()
+        if (media == null) {
+            _uiToast.value = "当前为网页加密 MSE 流，保持网页零缓冲直通播放"
+            return
+        }
+        val effectiveSubUrl = preferredSubtitleUrl ?: playerController.webSelectedSubtitleUrl.value
+        exitSeamlessFullscreen(immediate = true)
+        playDetectedMedia(
+            media = media,
+            backgroundAudioOnly = backgroundAudioOnly,
+            startLandscape = !backgroundAudioOnly,
+            preferredQualityId = preferredQualityId,
+            preferredSubtitleUrl = effectiveSubUrl,
+        )
+    }
+
+    fun castActiveWebVideoToDlna(device: DlnaDevice, fallbackTitle: String) {
+        val media = pickBestDetectedMedia()
+        val rawUrl = media?.url?.takeIf { MediaSniffRules.isRemotePushableHttpUrl(it) }
+            ?: _liveVideoState.value.currentSrc.takeIf { MediaSniffRules.isRemotePushableHttpUrl(it) }
+        if (rawUrl.isNullOrBlank()) {
+            _uiToast.value = "当前视频为网页加密流，暂不支持直投电视"
+            return
+        }
+        val title = media?.title?.ifBlank { fallbackTitle } ?: fallbackTitle
+        val referer = media?.referer?.ifBlank { currentTab().url } ?: currentTab().url
+        playerController.castExternalMediaToDlna(
+            device = device,
+            rawStreamUrl = rawUrl,
+            title = title,
+            referer = referer,
+            userAgent = media?.userAgent.orEmpty(),
+            cookie = media?.cookie.orEmpty(),
+        ) {
+            engineAdapter.pauseActiveVideo(currentTab().id)
+        }
     }
 
     fun exitWebFullScreen() {
@@ -1032,59 +2482,208 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _isWebFullscreen.value = false
     }
 
+    fun togglePlayerLandscapeFromUi() {
+        _enteredPlayerInLandscape.value = false
+        _playerLandscape.value = !_playerLandscape.value
+    }
+
+    fun handlePlayerBack() {
+        if (_playerLandscape.value && !_enteredPlayerInLandscape.value) {
+            _playerLandscape.value = false
+        } else {
+            exitCinemaPlayer(keepBackgroundAudio = false)
+        }
+    }
+
     fun exitCinemaPlayer(keepBackgroundAudio: Boolean) {
-        val curPos = playerController.exoPlayer.currentPosition
+        val curPos = playerController.currentPositionMs()
         if (curPos > 1000L) {
             currentRawMediaUrl?.let { lastPlaybackPosByUrl[it] = curPos }
         }
-        if (!keepBackgroundAudio) {
+        if (keepBackgroundAudio) {
+            MediaPlaybackService.ensureRunning(appContext)
+        } else {
             playerController.pause()
+            MediaPlaybackService.stop(appContext)
         }
-        _route.value = AppRoute.BROWSER
+        _playerLandscape.value = false
+        _enteredPlayerInLandscape.value = false
+        _route.value = playerReturnRoute.takeIf { it != AppRoute.PLAYER } ?: AppRoute.BROWSER
     }
 
     fun playLocalFile(path: String, title: String) {
         val file = File(path)
-        val uri = Uri.fromFile(file).toString()
-        val basePath = path.substringBeforeLast('.')
-        val sidecarSubs = listOf("vtt", "srt").mapNotNull { ext ->
-            val subFile = File("$basePath.$ext")
-            if (subFile.exists() && subFile.length() > 0L) {
-                SubtitleOption(
-                    url = Uri.fromFile(subFile).toString(),
-                    label = "本地字幕 ($ext)",
-                    lang = "und",
-                    isDefault = true,
-                )
-            } else null
+        playLocalOrExternalVideoUri(
+            uri = Uri.fromFile(file),
+            title = title,
+        )
+    }
+
+    fun playLocalOrExternalVideoUri(
+        uri: Uri,
+        title: String? = null,
+        subtitleUris: List<Pair<Uri, String>> = emptyList(),
+        mimeType: String? = null,
+    ) {
+        if (_isSeamlessFullscreen.value) {
+            exitSeamlessFullscreen(immediate = true)
+        }
+        val uriString = uri.toString()
+        val resolvedTitle = title?.trim()?.takeIf { it.isNotBlank() }
+            ?: resolveUriDisplayName(uri, "本地视频").substringBeforeLast('.').ifBlank { "本地视频" }
+
+        val pickedSubs = subtitleUris.mapIndexed { idx, (subUri, rawLabel) ->
+            val subStr = subUri.toString()
+            val cleanLabel = rawLabel.trim().ifBlank { resolveUriDisplayName(subUri, "本地字幕") }
+            SubtitleOption(
+                url = subStr,
+                label = cleanLabel,
+                lang = "und",
+                isDefault = idx == 0,
+            )
+        }
+        if (pickedSubs.isNotEmpty()) {
+            playerController.registerLocalSubtitleUris(pickedSubs.map { it.url })
+        }
+
+        val sidecarSubs = if (pickedSubs.isEmpty() && uri.scheme.equals("file", ignoreCase = true)) {
+            val filePath = uri.path.orEmpty()
+            val basePath = filePath.substringBeforeLast('.')
+            if (basePath.isNotBlank()) {
+                listOf("vtt", "srt", "ass", "ssa").mapNotNull { ext ->
+                    val subFile = File("$basePath.$ext")
+                    if (subFile.exists() && subFile.length() > 0L) {
+                        SubtitleOption(
+                            url = Uri.fromFile(subFile).toString(),
+                            label = "本地字幕 ($ext)",
+                            lang = "und",
+                            isDefault = true,
+                        )
+                    } else null
+                }
+            } else emptyList()
+        } else {
+            emptyList()
+        }
+
+        val normalizedMime = when (mimeType?.trim()?.lowercase()) {
+            "application/vnd.apple.mpegurl", "application/x-mpegurl" -> androidx.media3.common.MimeTypes.APPLICATION_M3U8
+            "application/dash+xml" -> androidx.media3.common.MimeTypes.APPLICATION_MPD
+            else -> null
+        }
+        val qualityLabel = when {
+            uri.scheme.equals("http", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true) -> "外部链接"
+            else -> "本地文件"
         }
 
         playerController.playMedia(
-            streamUrl = uri,
-            title = title,
+            streamUrl = uriString,
+            title = resolvedTitle,
             posterUrl = "",
-            qualities = listOf(QualityOption("local", "本地文件", uri)),
+            qualities = listOf(QualityOption("local", qualityLabel, uriString)),
             selectedQualityId = "local",
-            subtitles = sidecarSubs,
+            subtitles = pickedSubs.ifEmpty { sidecarSubs },
             sessionId = null,
+            mimeType = normalizedMime,
         )
+        if (_backgroundPlaybackEnabled.value) {
+            MediaPlaybackService.ensureRunning(appContext)
+        }
+        if (_route.value != AppRoute.PLAYER) {
+            playerReturnRoute = _route.value
+        }
+        _enteredPlayerInLandscape.value = false
+        _playerLandscape.value = false
         _route.value = AppRoute.PLAYER
     }
 
+    fun attachLocalSubtitleToPlayer(uri: Uri, displayName: String? = null) {
+        val label = displayName?.trim()?.takeIf { it.isNotBlank() }
+            ?: resolveUriDisplayName(uri, "本地字幕")
+        playerController.attachLocalSubtitle(uri.toString(), label)
+    }
+
+    fun attachLocalWebSubtitle(uri: Uri, displayName: String? = null) {
+        val label = displayName?.trim()?.takeIf { it.isNotBlank() }
+            ?: resolveUriDisplayName(uri, "本地字幕")
+        playerController.attachLocalWebSubtitle(uri.toString(), label) { msg ->
+            _uiToast.value = msg
+        }
+    }
+
     fun navigateRoute(route: AppRoute) {
+        if (route == AppRoute.PRIVACY && _route.value != AppRoute.PRIVACY) {
+            privacyReturnRoute = if (_route.value == AppRoute.SETTINGS) AppRoute.SETTINGS else AppRoute.BROWSER
+        }
         _route.value = route
+    }
+
+    fun navigateBackFromPrivacy() {
+        _route.value = privacyReturnRoute
+    }
+
+    fun isLikelyAdSource(item: DetectedMedia): Boolean = isLikelyAdVideoSource(item)
+
+    /** Cycles the native player through the other videos sniffed on the current page. */
+    fun playNextDetectedSource() {
+        val sources = currentTab().detectedMedia
+            .filter { it.url.isNotBlank() }
+            .sortedBy { if (isLikelyAdVideoSource(it)) 1 else 0 }
+        if (sources.size <= 1) {
+            playerController.showToast("页面中没有其他视频源")
+            return
+        }
+        val curIdx = sources.indexOfFirst { it.url == currentRawMediaUrl }
+        val next = sources[(curIdx + 1).mod(sources.size)]
+        playDetectedMedia(
+            media = next,
+            startLandscape = _playerLandscape.value,
+        )
+        playerController.showToast("切换视频源 ${(curIdx + 1).mod(sources.size) + 1}/${sources.size}")
+    }
+
+    private fun isLikelyAdVideoSource(item: DetectedMedia): Boolean {
+        val lower = item.url.lowercase()
+        if (lower.contains("apd-vlive") ||
+            lower.contains("v.gdt.qq.com") ||
+            lower.contains("advideo") ||
+            lower.contains("preroll") ||
+            lower.contains("/advert") ||
+            lower.contains("/ads/") ||
+            lower.contains("adsmedia") ||
+            lower.contains("commercial")
+        ) {
+            return true
+        }
+        // Short clips are almost always pre-roll / mid-roll ads (HLS ads included).
+        return item.durationSec in 1.0..75.0
     }
 
     private fun pickBestDetectedMedia(): DetectedMedia? {
         val tab = currentTab()
+        val live = if (_liveVideoState.value.hasVideo) _liveVideoState.value else tab.activeVideoState
+        val liveSrc = live.currentSrc
+        val nonAd = tab.detectedMedia.filterNot { isLikelyAdVideoSource(it) }
+        // 1) The stream the page's main <video> is actually playing (unless it's an ad clip).
+        nonAd.firstOrNull { liveSrc.isNotBlank() && it.url == liveSrc }?.let { return it }
+        // 2) A stream whose duration matches the page video (main feature, not the pre-roll).
+        if (live.durationSec > 90.0) {
+            nonAd.filter { it.durationSec > 0.0 }
+                .minByOrNull { kotlin.math.abs(it.durationSec - live.durationSec) }
+                ?.takeIf { kotlin.math.abs(it.durationSec - live.durationSec) < maxOf(15.0, live.durationSec * 0.05) }
+                ?.let { return it }
+        }
         val detected = tab.detectedMedia
             .mapIndexed { index, item ->
-                val tier = when (item.kind) {
+                val remoteBonus = if (MediaSniffRules.isRemotePushableHttpUrl(item.url)) 20 else 0
+                val adPenalty = if (isLikelyAdVideoSource(item)) 0 else 10
+                val tier = remoteBonus + adPenalty + when (item.kind) {
                     MediaKind.HLS, MediaKind.DASH -> 3
                     MediaKind.MP4, MediaKind.WEBM -> 2
                     MediaKind.OTHER -> 1
                 }
-                Triple(tier, index, item)
+                val durBucket = if (item.durationSec > 90.0) item.durationSec.toInt() else 0
+                Triple(tier, durBucket * 1000 + index, item)
             }
             .maxWithOrNull(compareBy<Triple<Int, Int, DetectedMedia>> { it.first }.thenBy { it.second })
             ?.third
@@ -1121,15 +2720,36 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         return null
     }
 
-    private fun updateCurrentTab(transform: (BrowserTab) -> BrowserTab) {
-        val idx = _activeTabIndex.value
+    private fun getTabById(tabId: String): BrowserTab? =
+        _tabs.value.firstOrNull { it.id == tabId }
+
+    private fun updateTabById(tabId: String, transform: (BrowserTab) -> BrowserTab) {
         _tabs.update { current ->
-            if (idx !in current.indices) current
-            else current.mapIndexed { i, tab -> if (i == idx) transform(tab) else tab }
+            if (current.none { it.id == tabId }) current
+            else current.map { tab -> if (tab.id == tabId) transform(tab) else tab }
+        }
+    }
+
+    private fun updateCurrentTab(transform: (BrowserTab) -> BrowserTab) {
+        val targetId = currentTab().id
+        updateTabById(targetId, transform)
+    }
+
+    private fun normalizeRelayPageUrl(url: String): String =
+        url.trim().substringBefore('#')
+
+    private fun completePendingTabRelay(pageUrl: String, candidateUrl: String) {
+        if (pageUrl.isBlank() || candidateUrl.isBlank()) return
+        val key = normalizeRelayPageUrl(pageUrl)
+        val waiting = pendingTabTokenRelays[key] ?: return
+        val (expiredUrl, deferred) = waiting
+        if (candidateUrl != expiredUrl && !deferred.isCompleted) {
+            deferred.complete(candidateUrl)
         }
     }
 
     override fun onCleared() {
+        MediaDownloadService.activeTabRelayProvider = null
         playerController.release()
         engineAdapter.releaseAll()
         super.onCleared()
@@ -1138,6 +2758,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     companion object {
         private val KEY_THEME = stringPreferencesKey("theme_mode")
         private val KEY_ACCENT = stringPreferencesKey("accent_palette")
+        private val KEY_ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
         private val KEY_ADBLOCK = booleanPreferencesKey("adblock")
         private val KEY_SEARCH = stringPreferencesKey("search_engine")
         private val KEY_CONCURRENCY = intPreferencesKey("download_concurrency")
@@ -1145,6 +2766,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         private val KEY_LONG_PRESS_SPEED = floatPreferencesKey("long_press_speed")
         private val KEY_ENABLE_MEDIA_PANEL = booleanPreferencesKey("enable_media_panel")
         private val KEY_MEDIA_PANEL_POS = stringPreferencesKey("media_panel_pos")
+        private val KEY_ADDRESS_BAR_POSITION = stringPreferencesKey("address_bar_position")
         private val KEY_BG_PLAYBACK = booleanPreferencesKey("background_playback")
+        private val KEY_REMOTE_DL_TYPE = stringPreferencesKey("remote_dl_type")
+        private val KEY_REMOTE_DL_URL = stringPreferencesKey("remote_dl_url")
+        private val KEY_REMOTE_DL_SECRET = stringPreferencesKey("remote_dl_secret")
+        private val KEY_SUB_FONT_SIZE = floatPreferencesKey("subtitle_font_size_sp")
+        private val KEY_SUB_BG_ALPHA = floatPreferencesKey("subtitle_bg_alpha")
+        private val KEY_SUB_BOTTOM_FRACTION = floatPreferencesKey("subtitle_bottom_fraction")
+        private val KEY_WEB_DARK_MODE = booleanPreferencesKey("web_dark_mode")
+        private val KEY_WEB_TEXT_ZOOM = intPreferencesKey("web_text_zoom")
+        private val KEY_DESKTOP_HOSTS = stringSetPreferencesKey("desktop_mode_hosts")
     }
 }

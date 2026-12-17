@@ -1,5 +1,6 @@
 package com.zweb.browser.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -11,6 +12,7 @@ enum class MediaKind {
     OTHER,
 }
 
+@Immutable
 @Serializable
 data class QualityOption(
     val id: String,
@@ -22,16 +24,30 @@ data class QualityOption(
     val bandwidthBps: Long = 0L,
     val codecs: String = "",
     val estimatedBytes: Long = 0L,
+    val segmentCount: Int = 0,
 )
 
+@Immutable
 @Serializable
 data class SubtitleOption(
     val url: String,
     val label: String,
     val lang: String = "",
     val isDefault: Boolean = false,
+    val sizeBytes: Long = 0L,
 )
 
+@Immutable
+data class AudioTrackOption(
+    val id: String,
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val label: String,
+    val lang: String = "",
+    val meta: String = "",
+)
+
+@Immutable
 @Serializable
 data class DetectedMedia(
     val id: String,
@@ -41,7 +57,14 @@ data class DetectedMedia(
     val title: String,
     val posterUrl: String = "",
     val durationSec: Double = 0.0,
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+    val segmentCount: Int = 0,
+    val sizeBytes: Long = 0L,
+    val isLive: Boolean = false,
+    val isEncrypted: Boolean = false,
     val referer: String = "",
+    val origin: String = "",
     val userAgent: String = "",
     val cookie: String = "",
     val variants: List<QualityOption> = emptyList(),
@@ -50,6 +73,7 @@ data class DetectedMedia(
     val detectedAtMs: Long = System.currentTimeMillis(),
 )
 
+@Immutable
 data class ActivePageVideoState(
     val hasVideo: Boolean = false,
     val playing: Boolean = false,
@@ -67,8 +91,98 @@ data class ActivePageVideoState(
     val rectBottom: Int = 0,
     val rectLeft: Int = 0,
     val rectRight: Int = 0,
+    val viewportHeight: Int = 0,
+    val viewportWidth: Int = 0,
 )
 
+@Immutable
+data class WebPageError(
+    val url: String,
+    val errorCode: Int,
+    val description: String,
+    val isSslError: Boolean = false,
+)
+
+@Immutable
+data class WebContextMenuTarget(
+    val tabId: String,
+    val linkUrl: String? = null,
+    val imageUrl: String? = null,
+)
+
+@Immutable
+data class GenericDownloadPrompt(
+    val tabId: String,
+    val url: String,
+    val userAgent: String,
+    val contentDisposition: String,
+    val mimeType: String,
+    val contentLength: Long,
+    val pageUrl: String,
+    val cookie: String,
+    val suggestedFileName: String,
+    val isApk: Boolean,
+)
+
+@Immutable
+data class HttpAuthPrompt(
+    val tabId: String,
+    val host: String,
+    val realm: String,
+)
+
+@Immutable
+data class WebPermissionPrompt(
+    val tabId: String,
+    val origin: String,
+    val resources: List<String>,
+    val isGeolocation: Boolean,
+)
+
+@Immutable
+data class ExternalSchemePrompt(
+    val tabId: String,
+    val url: String,
+    val scheme: String,
+)
+
+@Immutable
+data class FileChooserPrompt(
+    val tabId: String,
+    val acceptTypes: List<String>,
+    val allowMultiple: Boolean,
+)
+
+enum class JsDialogKind {
+    ALERT,
+    CONFIRM,
+    PROMPT,
+}
+
+@Immutable
+data class JsDialogPrompt(
+    val tabId: String,
+    val kind: JsDialogKind,
+    val host: String,
+    val message: String,
+    val defaultValue: String = "",
+    val showSuppressOption: Boolean = false,
+)
+
+@Immutable
+data class FindInPageState(
+    val activeMatchOrdinal: Int = 0,
+    val numberOfMatches: Int = 0,
+    val isDoneCounting: Boolean = true,
+)
+
+@Immutable
+data class ClosedTabUndo(
+    val index: Int,
+    val tab: BrowserTab,
+)
+
+@Immutable
 data class BrowserTab(
     val id: String,
     val title: String = "新标签页",
@@ -80,8 +194,31 @@ data class BrowserTab(
     val isLoading: Boolean = false,
     val pageBlockedAdsCount: Int = 0,
     val detectedMedia: List<DetectedMedia> = emptyList(),
+    val detectedSubtitles: List<SubtitleOption> = emptyList(),
     val activeVideoState: ActivePageVideoState = ActivePageVideoState(),
+    val tokenSessionJson: String = "",
+    val surfaceGeneration: Int = 0,
+    val pageError: WebPageError? = null,
 )
+
+@Serializable
+enum class RemoteDownloaderType(val label: String, val shortLabel: String) {
+    STREAMDOCK("StreamDock (m3u8-dl)", "StreamDock"),
+    FLUXDOWN("FluxDown", "FluxDown"),
+}
+
+@Serializable
+data class RemoteDownloaderConfig(
+    val type: RemoteDownloaderType = RemoteDownloaderType.STREAMDOCK,
+    val serverUrl: String = "",
+    val secret: String = "",
+) {
+    val isConfigured: Boolean
+        get() {
+            val u = serverUrl.trim().lowercase()
+            return u.startsWith("http://") || u.startsWith("https://")
+        }
+}
 
 @Serializable
 enum class MediaPanelPosition(val label: String) {
@@ -89,6 +226,13 @@ enum class MediaPanelPosition(val label: String) {
     PAGE_BOTTOM_RIGHT("页面右下角"),
 }
 
+@Serializable
+enum class AddressBarPosition(val label: String) {
+    BOTTOM("底部"),
+    TOP("顶部"),
+}
+
+@Immutable
 @Serializable
 data class BookmarkItem(
     val id: String,
@@ -99,6 +243,7 @@ data class BookmarkItem(
     val pinnedToHome: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class HistoryEntry(
     val id: String,
@@ -107,6 +252,7 @@ data class HistoryEntry(
     val visitedAtMs: Long = System.currentTimeMillis(),
 )
 
+@Immutable
 @Serializable
 data class PrivacyShieldConfig(
     val canvasProtection: Boolean = true,
@@ -116,6 +262,8 @@ data class PrivacyShieldConfig(
     val webrtcGuard: Boolean = true,
     val adBlockEnabled: Boolean = true,
     val popupBlockerEnabled: Boolean = true,
+    val clearUrlsEnabled: Boolean = true,
+    val blockThirdPartyCookies: Boolean = false,
     val exemptHosts: List<String> = emptyList(),
     val adExemptHosts: List<String> = emptyList(),
     val popupExemptHosts: List<String> = emptyList(),
@@ -151,10 +299,10 @@ enum class RepeatModeOption(val label: String) {
 }
 
 data class SubtitleStyleConfig(
-    val fontSizeSp: Float = 16f,
+    val fontSizeSp: Float = 18f,
     val textColorHex: Long = 0xFFFFFFFF,
-    val bgAlpha: Float = 0.45f,
-    val bottomPaddingFraction: Float = 0.08f,
+    val bgAlpha: Float = 0f,
+    val bottomPaddingFraction: Float = 0.06f,
 )
 
 data class PlayerSettings(
@@ -175,9 +323,6 @@ data class MediaTechInfo(
     val videoDecoder: String = "—",
     val videoHardwareAccel: Boolean = true,
     val audioMime: String = "—",
-    val audioChannels: Int = 0,
-    val audioSampleRateHz: Int = 0,
-    val audioDecoder: String = "—",
     val bitrateBps: Long = 0L,
 )
 
@@ -196,6 +341,5 @@ enum class AppRoute {
     BOOKMARKS,
     HISTORY,
     PRIVACY,
-    EXTENSIONS,
     SETTINGS,
 }

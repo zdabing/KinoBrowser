@@ -5,6 +5,7 @@
 
     const adapters = [];
     let currentLease = null;
+    let lastNotifiedKey = '';
     let pendingRefresh = null;
     let failureCount = 0;
     let nextAttemptAtMs = 0;
@@ -12,7 +13,14 @@
 
     function notifyUpdated(lease) {
         currentLease = lease;
+        const key = String((lease && lease.streamUrl) || '') + '|' + String((lease && lease.expiresAtMs) || 0);
+        if (key === lastNotifiedKey) return;
+        lastNotifiedKey = key;
         try {
+            if (window.__zbHostBridge && typeof window.__zbHostBridge.postMessage === 'function') {
+                window.__zbHostBridge.postMessage(JSON.stringify({ type: 'tokenUpdated', data: lease }));
+                return;
+            }
             if (window.ZBrowserAuth && typeof window.ZBrowserAuth.onTokenUpdated === 'function') {
                 window.ZBrowserAuth.onTokenUpdated(JSON.stringify(lease));
             }
@@ -21,12 +29,17 @@
 
     function notifyError(reason) {
         try {
+            const payload = {
+                pageUrl: window.location.href,
+                reason: String(reason || 'refresh_failed'),
+                failures: failureCount
+            };
+            if (window.__zbHostBridge && typeof window.__zbHostBridge.postMessage === 'function') {
+                window.__zbHostBridge.postMessage(JSON.stringify({ type: 'tokenError', data: payload }));
+                return;
+            }
             if (window.ZBrowserAuth && typeof window.ZBrowserAuth.onTokenError === 'function') {
-                window.ZBrowserAuth.onTokenError(JSON.stringify({
-                    pageUrl: window.location.href,
-                    reason: String(reason || 'refresh_failed'),
-                    failures: failureCount
-                }));
+                window.ZBrowserAuth.onTokenError(JSON.stringify(payload));
             }
         } catch (_) {}
     }
@@ -96,6 +109,9 @@
         registerAdapter: function (adapter) {
             if (adapter && typeof adapter.matches === 'function') {
                 adapters.push(adapter);
+                adapters.sort(function (a, b) {
+                    return (Number(b && b.priority) || 0) - (Number(a && a.priority) || 0);
+                });
             }
         },
         reportLease: function (streamUrl, expiresAtMs, extra) {

@@ -1,7 +1,6 @@
 pub mod adblock;
-pub mod backup;
 pub mod bookmarks_html;
-pub mod crx;
+pub mod clearurls;
 pub mod crypto;
 pub mod dash;
 pub mod downloader;
@@ -9,9 +8,8 @@ pub mod error;
 pub mod hls;
 pub mod token;
 
-pub use adblock::FilterListSubscription;
+pub use adblock::{AdBlockDecision, CosmeticPageResources, FilterListSubscription};
 pub use bookmarks_html::BookmarkRecord;
-pub use crx::ConvertedExtensionInfo;
 pub use dash::{DashRepresentation, ParsedDashManifest};
 pub use downloader::{DownloadEngine, DownloadTaskSnapshot, DownloadTaskState, EnqueueMediaRequest};
 pub use error::CoreError;
@@ -47,11 +45,6 @@ pub fn decrypt_aes128_segment(
     media_sequence: i64,
 ) -> Result<Vec<u8>, CoreError> {
     crypto::decrypt_aes128_cbc_internal(&ciphertext, &key, iv_hex.as_deref(), media_sequence)
-}
-
-#[uniffi::export]
-pub fn should_block_ad(url: String, page_host: String) -> bool {
-    adblock::should_block_ad_internal(&url, &page_host)
 }
 
 #[uniffi::export]
@@ -98,43 +91,31 @@ pub fn get_adblock_bundle_version() -> u64 {
 }
 
 #[uniffi::export]
-pub fn export_adblock_bundle_json() -> String {
-    adblock::export_adblock_bundle_json_internal()
+pub fn check_ad_request(
+    url: String,
+    page_url: String,
+    request_type: String,
+) -> AdBlockDecision {
+    adblock::check_ad_request_internal(&url, &page_url, &request_type)
 }
 
 #[uniffi::export]
-pub fn get_cosmetic_selectors_for_host(host: String) -> Vec<String> {
-    adblock::get_cosmetic_selectors_for_host_internal(&host)
+pub fn get_cosmetic_resources_for_url(page_url: String) -> CosmeticPageResources {
+    adblock::get_cosmetic_resources_for_url_internal(&page_url)
 }
 
 #[uniffi::export]
-pub fn convert_extension_package(
-    archive_bytes: Vec<u8>,
-    dest_root_dir: String,
-    hint_id: Option<String>,
-) -> Result<ConvertedExtensionInfo, CoreError> {
-    crx::convert_crx_or_zip_to_gecko_dir(&archive_bytes, &dest_root_dir, hint_id.as_deref())
+pub fn get_hidden_class_id_selectors(
+    page_url: String,
+    classes: Vec<String>,
+    ids: Vec<String>,
+) -> Vec<String> {
+    adblock::get_hidden_class_id_selectors_internal(&page_url, &classes, &ids)
 }
 
 #[uniffi::export]
-pub fn resolve_chrome_crx_download_url(store_url_or_id: String) -> Result<String, CoreError> {
-    crx::chrome_web_store_crx_url(&store_url_or_id)
-}
-
-#[uniffi::export]
-pub fn encrypt_backup_payload(
-    plaintext_json: String,
-    passphrase: String,
-) -> Result<Vec<u8>, CoreError> {
-    backup::encrypt_backup_internal(&plaintext_json, &passphrase)
-}
-
-#[uniffi::export]
-pub fn decrypt_backup_payload(
-    encrypted_bytes: Vec<u8>,
-    passphrase: String,
-) -> Result<String, CoreError> {
-    backup::decrypt_backup_internal(&encrypted_bytes, &passphrase)
+pub fn clean_tracking_url(url: String) -> String {
+    clearurls::clean_tracking_url_internal(&url)
 }
 
 #[uniffi::export]
@@ -153,8 +134,9 @@ mod tests {
     use aes::Aes128;
     use cbc::Encryptor;
     use cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
-    use std::io::{Cursor, Write};
-    use zip::write::SimpleFileOptions;
+    use std::sync::Mutex;
+
+    static ADBLOCK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn parses_master_and_media_m3u8() {
@@ -246,79 +228,6 @@ seg1.ts
     }
 
     #[test]
-    fn converts_crx3_and_patches_manifest_for_geckoview() {
-        let mut zip_buf = Vec::new();
-        {
-            let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
-            let opts = SimpleFileOptions::default();
-            zw.start_file("manifest.json", opts).unwrap();
-            zw.write_all(
-                br#"{
-                  "manifest_version": 3,
-                  "name": "Demo Translator",
-                  "version": "2.1.0",
-                  "background": { "service_worker": "sw.js" },
-                  "action": { "default_popup": "popup.html" }
-                }"#,
-            )
-            .unwrap();
-            zw.start_file("sw.js", opts).unwrap();
-            zw.write_all(b"console.log('ok');").unwrap();
-            zw.finish().unwrap();
-        }
-
-        let mut crx3 = Vec::new();
-        crx3.extend_from_slice(b"Cr24");
-        crx3.extend_from_slice(&3u32.to_le_bytes());
-        crx3.extend_from_slice(&4u32.to_le_bytes());
-        crx3.extend_from_slice(&[1, 2, 3, 4]);
-        crx3.extend_from_slice(&zip_buf);
-
-        let tmp = std::env::temp_dir().join("zbrowser_crx_test");
-        let info = convert_extension_package(
-            crx3,
-            tmp.to_string_lossy().to_string(),
-            Some("cjpalhdlnbpafiamejdnhcphjbkeiagm".to_string()),
-        )
-        .unwrap();
-
-        assert_eq!(info.name, "Demo Translator");
-        assert_eq!(info.extension_id, "cjpalhdlnbpafiamejdnhcphjbkeiagm@zbrowser.ext");
-        assert_eq!(info.default_popup.as_deref(), Some("popup.html"));
-
-        let patched = std::fs::read_to_string(
-            std::path::Path::new(&info.unpacked_dir).join("manifest.json"),
-        )
-        .unwrap();
-        assert!(patched.contains("browser_specific_settings"));
-        assert!(patched.contains("\"scripts\""));
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn resolves_chrome_web_store_url() {
-        let url = resolve_chrome_crx_download_url(
-            "https://chromewebstore.google.com/detail/ublock-origin/cjpalhdlnbpafiamejdnhcphjbkeiagm"
-                .to_string(),
-        )
-        .unwrap();
-        assert!(url.contains("id%3Dcjpalhdlnbpafiamejdnhcphjbkeiagm%26uc"));
-    }
-
-    #[test]
-    fn encrypted_backup_round_trip_and_wrong_passphrase() {
-        let payload = r#"{"bookmarks":[{"title":"GitHub","url":"https://github.com"}]}"#.to_string();
-        let encrypted = encrypt_backup_payload(payload.clone(), "StrongPass!2026".to_string()).unwrap();
-        assert!(encrypted.starts_with(b"ZBK1"));
-
-        let decrypted = decrypt_backup_payload(encrypted.clone(), "StrongPass!2026".to_string()).unwrap();
-        assert_eq!(decrypted, payload);
-
-        let wrong = decrypt_backup_payload(encrypted, "WrongPass".to_string());
-        assert!(wrong.is_err());
-    }
-
-    #[test]
     fn netscape_bookmarks_html_round_trip() {
         let items = vec![
             BookmarkRecord {
@@ -376,19 +285,29 @@ seg1.ts
 
     #[test]
     fn adblock_protects_first_party_and_blocks_known_ad_hosts() {
-        assert!(!should_block_ad(
-            "https://cdn.mysite.com/video/1080p.m3u8".to_string(),
-            "mysite.com".to_string()
-        ));
-        assert!(should_block_ad(
-            "https://googleads.g.doubleclick.net/pagead/ads".to_string(),
-            "mysite.com".to_string()
-        ));
+        let _guard = ADBLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !check_ad_request(
+                "https://cdn.mysite.com/video/1080p.m3u8".to_string(),
+                "https://mysite.com/".to_string(),
+                "media".to_string()
+            )
+            .blocked
+        );
+        assert!(
+            check_ad_request(
+                "https://googleads.g.doubleclick.net/pagead/ads".to_string(),
+                "https://mysite.com/".to_string(),
+                "".to_string()
+            )
+            .blocked
+        );
     }
 
     #[test]
     fn adblock_passes_adblock_tester_matrix_without_false_positives() {
-        let host = "adblock-tester.com".to_string();
+        let _guard = ADBLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let page_url = "https://adblock-tester.com/".to_string();
         let blocked_cases = [
             "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
             "https://an.yandex.ru/system/context.js",
@@ -405,21 +324,30 @@ seg1.ts
             "https://adblock-tester.com/banners/pr_advertising_ads_banner.swf?v=1",
         ];
         for url in blocked_cases {
-            assert!(should_block_ad(url.to_string(), host.clone()), "expected blocked: {url}");
+            assert!(
+                check_ad_request(url.to_string(), page_url.clone(), "".to_string()).blocked,
+                "expected blocked: {url}"
+            );
         }
 
         let allowed_cases = [
-            ("https://adblock-tester.com/src.cd761dad.js", "adblock-tester.com"),
-            ("https://cdn.libvio.io/video/master.m3u8", "libvio.io"),
-            ("https://supjav.com/455086.html", "supjav.com"),
+            ("https://adblock-tester.com/src.cd761dad.js", "https://adblock-tester.com/"),
+            ("https://cdn.libvio.io/video/master.m3u8", "https://libvio.io/"),
+            ("https://supjav.com/455086.html", "https://supjav.com/"),
+            ("https://img.examplecdn.com/uploads/banners/hero.webp", "https://mysite.com/"),
+            ("https://delivery.contentful.com/spaces/demo/photo.jpg", "https://mysite.com/"),
         ];
-        for (url, page_host) in allowed_cases {
-            assert!(!should_block_ad(url.to_string(), page_host.to_string()), "false positive: {url}");
+        for (url, src) in allowed_cases {
+            assert!(
+                !check_ad_request(url.to_string(), src.to_string(), "".to_string()).blocked,
+                "false positive: {url}"
+            );
         }
     }
 
     #[test]
     fn adblock_parses_abp_rules_and_cosmetic_selectors() {
+        let _guard = ADBLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let count = adblock::test_parse_rules(
             r#"! Title: Test List
 ||tracker.example.org^$third-party
@@ -429,36 +357,56 @@ seg1.ts
 0.0.0.0 bad.adnetwork.test
 demo.site##.ad-box
 demo.site##div:has(.ad)
+demo.site##+js(aopr, ads)
+demo.site##div:has-text(Ad)
 "#,
         );
         assert!(count >= 4);
-        assert!(should_block_ad(
-            "https://sub.tracker.example.org/collect".to_string(),
-            "demo.site".to_string()
-        ));
-        assert!(should_block_ad(
-            "https://bad.adnetwork.test/banner.js".to_string(),
-            "demo.site".to_string()
-        ));
-        assert!(!should_block_ad(
-            "https://cdn.safe.example.org/player.js".to_string(),
-            "demo.site".to_string()
-        ));
-        assert!(should_block_ad(
-            "https://d2wy8f7a9ursnm.cloudfront.net/v4/bugsnag.min.js".to_string(),
-            "adblock-tester.com".to_string()
-        ));
-        assert!(!should_block_ad(
-            "https://ajax.googleapis.com/ajax/libs/jquery/3.7.1/jquery.min.js".to_string(),
-            "example.org".to_string()
-        ));
-        let selectors = get_cosmetic_selectors_for_host("sub.demo.site".to_string());
-        assert_eq!(selectors, vec![".ad-box".to_string()]);
-
-        let bundle = export_adblock_bundle_json();
-        assert!(bundle.contains("\"version\":"));
-        assert!(bundle.contains("tracker.example.org"));
-        assert!(bundle.contains("safe.example.org"));
+        assert!(
+            check_ad_request(
+                "https://sub.tracker.example.org/collect".to_string(),
+                "https://demo.site/".to_string(),
+                "".to_string()
+            )
+            .blocked
+        );
+        assert!(
+            check_ad_request(
+                "https://bad.adnetwork.test/banner.js".to_string(),
+                "https://demo.site/".to_string(),
+                "".to_string()
+            )
+            .blocked
+        );
+        assert!(
+            !check_ad_request(
+                "https://cdn.safe.example.org/player.js".to_string(),
+                "https://demo.site/".to_string(),
+                "".to_string()
+            )
+            .blocked
+        );
+        assert!(
+            check_ad_request(
+                "https://d2wy8f7a9ursnm.cloudfront.net/v4/bugsnag.min.js".to_string(),
+                "https://adblock-tester.com/".to_string(),
+                "".to_string()
+            )
+            .blocked
+        );
+        assert!(
+            !check_ad_request(
+                "https://ajax.googleapis.com/ajax/libs/jquery/3.7.1/jquery.min.js".to_string(),
+                "https://example.org/".to_string(),
+                "".to_string()
+            )
+            .blocked
+        );
+        let selectors = get_cosmetic_resources_for_url("https://sub.demo.site/".to_string()).hide_selectors;
+        assert_eq!(
+            selectors,
+            vec![".ad-box".to_string(), "div:has(.ad)".to_string()]
+        );
     }
 
     #[test]
@@ -640,5 +588,225 @@ media.mp4
         assert_eq!(repaired[0], 0x47);
         assert_eq!(repaired[1], 1);
         assert_eq!(repaired[188], 0x47);
+    }
+
+    #[test]
+    fn adblock_rust_supports_path_domain_important_badfilter_and_cosmetic_apis() {
+        let _guard = ADBLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let count = adblock::test_parse_rules(
+            r#"! Title: Advanced Adblock Test
+||site.test/ads/*
+||cdn.test/banner.js$script,domain=news.test
+||allow.test^
+@@||allow.test/app.js
+||allow.test/must-block.js$important
+||disabled.test^
+||disabled.test^$badfilter
+##.mid-page-ad
+###mid_ad_slot
+news.test##.promo-banner:style(display: none !important)
+"#,
+        );
+        assert!(count >= 6);
+
+        // Path rule blocks /ads/* but allows /articles/*
+        assert!(check_ad_request(
+            "https://site.test/ads/slot1.js".to_string(),
+            "https://news.test/story".to_string(),
+            "script".to_string()
+        )
+        .blocked);
+        assert!(!check_ad_request(
+            "https://site.test/articles/123".to_string(),
+            "https://news.test/story".to_string(),
+            "document".to_string()
+        )
+        .blocked);
+
+        // Domain + resource type scoping
+        assert!(check_ad_request(
+            "https://cdn.test/banner.js".to_string(),
+            "https://news.test/page".to_string(),
+            "script".to_string()
+        )
+        .blocked);
+        assert!(!check_ad_request(
+            "https://cdn.test/banner.js".to_string(),
+            "https://news.test/page".to_string(),
+            "image".to_string()
+        )
+        .blocked);
+        assert!(!check_ad_request(
+            "https://cdn.test/banner.js".to_string(),
+            "https://other.test/page".to_string(),
+            "script".to_string()
+        )
+        .blocked);
+
+        // Exception vs $important
+        let allowed_res = check_ad_request(
+            "https://allow.test/app.js".to_string(),
+            "https://news.test/".to_string(),
+            "script".to_string(),
+        );
+        assert!(!allowed_res.blocked);
+        assert!(allowed_res.matched_exception);
+
+        let important_res = check_ad_request(
+            "https://allow.test/must-block.js".to_string(),
+            "https://news.test/".to_string(),
+            "script".to_string(),
+        );
+        assert!(important_res.blocked);
+        assert!(important_res.important);
+
+        // $badfilter disables matching rule
+        assert!(!check_ad_request(
+            "https://disabled.test/tracker.js".to_string(),
+            "https://news.test/".to_string(),
+            "script".to_string()
+        )
+        .blocked);
+
+        // Generic class/ID lookup + :style() extraction
+        let page_res = get_cosmetic_resources_for_url("https://news.test/article".to_string());
+        assert!(page_res
+            .style_rules
+            .iter()
+            .any(|r| r.contains(".promo-banner") && r.contains("display: none !important")));
+
+        let generic = get_hidden_class_id_selectors(
+            "https://news.test/article".to_string(),
+            vec!["mid-page-ad".to_string(), "article-body".to_string()],
+            vec!["mid_ad_slot".to_string()],
+        );
+        assert!(generic.iter().any(|s| s == ".mid-page-ad"));
+        assert!(generic.iter().any(|s| s == "#mid_ad_slot"));
+    }
+
+    #[test]
+    fn adblock_subscription_validator_rejects_html_json_and_accepts_valid_lists() {
+        assert!(adblock::validate_filter_list_content("", true).is_err());
+        assert!(adblock::validate_filter_list_content(
+            "<!DOCTYPE html><html><title>404 Not Found</title></html>",
+            true
+        )
+        .is_err());
+        assert!(adblock::validate_filter_list_content(
+            "{\"error\":\"rate limited\"}",
+            false
+        )
+        .is_err());
+
+        let valid_abp = "[Adblock Plus 2.0]\n! Title: Demo\n||ads.one.test^\n||ads.two.test^\n";
+        assert!(adblock::validate_filter_list_content(valid_abp, false).unwrap() >= 2);
+        assert!(adblock::validate_filter_list_content(valid_abp, true).is_err());
+
+        let mut valid_builtin = String::from("[Adblock Plus 2.0]\n! Title: Builtin\n");
+        for i in 0..12 {
+            valid_builtin.push_str(&format!("||ad{i}.example.test^\n"));
+        }
+        assert_eq!(
+            adblock::validate_filter_list_content(&valid_builtin, true).unwrap(),
+            12
+        );
+
+        let valid_hosts = "0.0.0.0 ad1.example.test\n0.0.0.0 ad2.example.test\n0.0.0.0 ad3.example.test\n";
+        assert_eq!(
+            adblock::validate_filter_list_content(valid_hosts, false).unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn clearurls_strips_trackers_unwraps_redirects_and_preserves_signed_and_auth_urls() {
+        let cleaned = clean_tracking_url(
+            "https://example.com/post?id=42&utm_source=x&utm_medium=social&fbclid=123&gclid=abc"
+                .to_string(),
+        );
+        assert_eq!(cleaned, "https://example.com/post?id=42");
+        assert_eq!(clean_tracking_url(cleaned.clone()), cleaned);
+
+        let bili = clean_tracking_url(
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=2&spm_id_from=333.1007&vd_source=deadbeef"
+                .to_string(),
+        );
+        assert_eq!(bili, "https://www.bilibili.com/video/BV1xx411c7mD?p=2");
+
+        let yt = clean_tracking_url("https://youtu.be/dQw4w9WgXcQ?si=track123&t=42".to_string());
+        assert_eq!(yt, "https://youtu.be/dQw4w9WgXcQ?t=42");
+
+        let unwrapped = clean_tracking_url(
+            "https://link.zhihu.com/?target=https%3A%2F%2Fexample.org%2Fdoc%3Fpage%3D1%26utm_source%3Dzhihu"
+                .to_string(),
+        );
+        assert_eq!(unwrapped, "https://example.org/doc?page=1");
+
+        let xhs = clean_tracking_url(
+            "https://www.xiaohongshu.com/explore/123?xsec_token=KEEP_ME&xsec_source=pc_feed"
+                .to_string(),
+        );
+        assert_eq!(
+            xhs,
+            "https://www.xiaohongshu.com/explore/123?xsec_token=KEEP_ME"
+        );
+
+        let media = "https://cdn.example.com/live/master.m3u8?token=SECRET&expires=1999999999&utm_source=keep";
+        assert_eq!(clean_tracking_url(media.to_string()), media);
+
+        let oauth = "https://accounts.example.com/oauth/authorize?client_id=1&redirect_uri=https://app.test/cb&utm_source=login";
+        assert_eq!(clean_tracking_url(oauth.to_string()), oauth);
+    }
+
+    #[test]
+    fn adblock_engine_dat_cache_round_trip_and_invalidation() {
+        let _guard = ADBLOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join("zbrowser_adblock_dat_cache_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        std::fs::write(
+            tmp.join("list_easylist.txt"),
+            "[Adblock Plus 2.0]\n||cached-ad.example.test^\ncached.example.test##.banner-gap\n",
+        )
+        .unwrap();
+
+        let dir_str = tmp.to_string_lossy().to_string();
+        let subs = init_adblock_storage(dir_str.clone());
+        assert!(subs.iter().any(|s| s.id == "adguard_mobile" && s.enabled));
+        assert!(subs.iter().any(|s| s.id == "ublock_filters" && s.enabled));
+        assert!(subs.iter().any(|s| s.id == "adguard_chinese" && s.enabled));
+        assert!(tmp.join("adblock_engine.dat").exists());
+        assert!(tmp.join("adblock_engine.sha256").exists());
+        let fp1 = std::fs::read_to_string(tmp.join("adblock_engine.sha256")).unwrap();
+
+        // Second init with unchanged files hits .dat snapshot cache and preserves rules.
+        init_adblock_storage(dir_str);
+        assert!(
+            check_ad_request(
+                "https://cached-ad.example.test/slot.js".to_string(),
+                "https://cached.example.test/".to_string(),
+                "script".to_string()
+            )
+            .blocked
+        );
+        let cos = get_cosmetic_resources_for_url("https://cached.example.test/".to_string());
+        assert!(cos.hide_selectors.iter().any(|s| s == ".banner-gap"));
+
+        // Changing custom rules invalidates fingerprint and updates .dat snapshot.
+        add_ad_filter_rules(vec!["||custom-only.example.test^".to_string()]);
+        let fp2 = std::fs::read_to_string(tmp.join("adblock_engine.sha256")).unwrap();
+        assert_ne!(fp1, fp2);
+        assert!(
+            check_ad_request(
+                "https://custom-only.example.test/track.js".to_string(),
+                "https://cached.example.test/".to_string(),
+                "script".to_string()
+            )
+            .blocked
+        );
+
+        add_ad_filter_rules(Vec::new());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

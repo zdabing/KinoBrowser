@@ -3,193 +3,19 @@ package com.zweb.browser.browser
 import android.net.Uri
 import com.zweb.browser.bridge.CoreBridge
 import com.zweb.browser.model.PrivacyShieldConfig
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Shared native Adblock + Pop-up/Ad-redirect filter protecting main-site video playback
- * while blocking ad networks, popunders, cam banners, and external hijack redirects.
+ * Shared native Adblock + Pop-up/Ad-redirect filter backed by Rust `adblock-rust`.
  */
 object AdBlockFilter {
-    val DEFAULT_BLOCKED_HOSTS: Set<String> = setOf(
-        "doubleclick.net",
-        "googlesyndication.com",
-        "googleadservices.com",
-        "adservice.google.com",
-        "pagead2.googlesyndication.com",
-        "google-analytics.com",
-        "googletagmanager.com",
-        "an.yandex.ru",
-        "sentry-cdn.com",
-        "sentry.io",
-        "bugsnag.com",
-        "d2wy8f7a9ursnm.cloudfront.net",
-        "popads.net",
-        "popcash.net",
-        "propellerads.com",
-        "exoclick.com",
-        "exosrv.com",
-        "exdynsrv.com",
-        "juicyads.com",
-        "jads.co",
-        "adtng.com",
-        "trafficjunky.net",
-        "trafficfactory.biz",
-        "adsterra.com",
-        "onclickalgo.com",
-        "onclkds.com",
-        "onclickmax.com",
-        "onclickperformance.com",
-        "realsrv.com",
-        "tsyndicate.com",
-        "magsrv.com",
-        "hilltopads.net",
-        "clickadu.com",
-        "clickadilla.com",
-        "admaven.com",
-        "monetag.com",
-        "alwingulla.com",
-        "saawsedge.com",
-        "strpst.com",
-        "stripchat.com",
-        "stripst.com",
-        "striptracking.com",
-        "doppiocdn.com",
-        "doppiocdn.net",
-        "doppiocdn.org",
-        "doppiocdn.live",
-        "xlirdr.com",
-        "rmhfrtnd.com",
-        "bngpt.com",
-        "bongacams.com",
-        "chaturbate.com",
-        "myavlive.com",
-        "livejasmin.com",
-        "cam4.com",
-        "awempire.com",
-        "mnaspm.com",
-        "o333o.com",
-        "trafficstars.com",
-        "ts-srv.com",
-        "adspyglass.com",
-        "adsco.re",
-        "twinrdengine.com",
-        "topcreativeformat.com",
-        "highperformanceformat.com",
-        "profitablecpmrate.com",
-        "effectivegatecpm.com",
-        "greentrafsa.com",
-        "eix304.com",
-        "luugy.com",
-        "attirecideryeah.com",
-        "acscdn.com",
-        "dtscout.com",
-        "betterbanner.org",
-        "pushame.com",
-        "wpadmngr.com",
-        "bidgear.com",
-        "criteo.com",
-        "criteo.net",
-        "taboola.com",
-        "outbrain.com",
-        "mgid.com",
-        "adnxs.com",
-        "rubiconproject.com",
-        "pubmatic.com",
-        "openx.net",
-        "revcontent.com",
-        "bidvertiser.com",
-        "a-ads.com",
-        "adskeeper.co.uk",
-        "adcash.com",
-        "ero-advertising.com",
-        "plugrush.com",
-        "adblade.com",
-        "infolinks.com",
-        "adform.net",
-        "smartadserver.com",
-        "scorecardresearch.com",
-        "quantserve.com",
-        "hotjar.com",
-        "histats.com",
-        "statcounter.com",
-        "cloudflareinsights.com",
-        "doubleverify.com",
-        "moatads.com",
-        "mc.yandex.ru",
-        "connect.facebook.net",
-        "union.baidu.com",
-        "cpro.baidu.com",
-        "pos.baidu.com",
-        "hm.baidu.com",
-        "eclick.baidu.com",
-        "tanx.com",
-        "alimama.com",
-        "cnzz.com",
-        "51.la",
-        "miaozhen.com",
-        "pangle-global.com",
-        "pangolin-sdk-toutiao.com",
-        "ads.youtube.com",
-        "ads-twitter.com",
-        "amazon-adsystem.com",
-        "media.net",
-        "casalemedia.com",
-        "adsrvr.org",
-    )
-
-    val FIRST_PARTY_AD_PATH_HINTS: List<String> = listOf(
-        "/banners/pr_advertising",
-        "_ads_banner",
-        "/ads/ads.js",
-        "/pagead/",
-        "/vast.xml",
-        "/vpaid",
-        "/popunder",
-        "/adserver/",
-        "/ads/prebid",
-        "/banner_ad",
-        "/adclick",
-    )
-
-    val DEFAULT_BLOCKED_PATH_HINTS: List<String> = listOf(
-        "/vast.xml",
-        "/vpaid",
-        "/popunder",
-        "/pagead/",
-        "/ads/prebid",
-        "/adserver/",
-        "/adclick",
-        "/banner_ad",
-        "/banners/",
-        "/ads/ads.js",
-        "bugsnag.min.js",
-        "bugsnag.js",
-        "campaignid=",
-        "campaigntype=",
-        "creativeid=",
-        "smartpop",
-        "traffictype=",
-        "trafficsubtype=",
-        "banneriframe",
-        "stripcash",
-        "widgetv4universal",
-        "widgetv4",
-        "zoneid=",
-        "idzone=",
-        "adzone=",
-        "/inpage",
-        "/ad?",
-        "spotid=",
-        "dovr=",
-        "type=300x250",
-        "type=300x100",
-    )
-
     private val POPUNDER_URL_RE = Regex(
         "(?i)(?:/4/\\d{6,}\\b|/\\d{6,}/?\\?var=[a-z0-9]{5,}|/ad\\?[^#]*spotid=|\\bdovr=true\\b)"
     )
 
     private val AD_SUBDOMAIN_RE = Regex(
-        "^(ad[sx]?\\d*|adserver|pop(under|up)?|smartpop|syndication|banners?|clicks?|trk|tracker|pixel|creative|promo|delivery|aff)\\."
+        "^(ad[sx]?\\d*|adserver|adservice|pop(under|up)?|smartpop|syndication|clicks?|trk|tracker|pixel|aff)\\."
     )
 
     private val SEARCH_AND_PORTAL_DOMAINS = setOf(
@@ -222,13 +48,58 @@ object AdBlockFilter {
         "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
         "co.uk", "org.uk", "ac.uk",
         "com.vn", "net.vn", "org.vn",
-        "com.tw", "com.hk", "co.jp", "ne.jp", "co.kr",
+        "com.tw", "com.hk", "co.jp", "ne.jp", "or.jp", "co.kr",
         "com.au", "com.br", "com.sg", "com.my",
+        "github.io", "pages.dev", "vercel.app", "netlify.app", "appspot.com",
     )
 
-    fun extractHost(url: String?): String = runCatching {
-        Uri.parse(url.orEmpty()).host.orEmpty().trim().lowercase()
-    }.getOrDefault("")
+    private val cacheEpoch = AtomicInteger(1)
+
+    fun extractHost(url: String?): String {
+        val raw = url?.trim().orEmpty()
+        if (raw.isEmpty()) return ""
+        val start = when {
+            raw.startsWith("https://", ignoreCase = true) -> 8
+            raw.startsWith("http://", ignoreCase = true) -> 7
+            else -> return runCatching { Uri.parse(raw).host.orEmpty().trim().lowercase() }.getOrDefault("")
+        }
+        var slashIdx = raw.length
+        for (i in start until raw.length) {
+            val ch = raw[i]
+            if (ch == '/' || ch == '?' || ch == '#') {
+                slashIdx = i
+                break
+            }
+        }
+        var hostStart = start
+        for (i in start until slashIdx) {
+            if (raw[i] == '@') {
+                hostStart = i + 1
+            }
+        }
+        if (hostStart >= slashIdx) return ""
+        if (raw[hostStart] == '[') {
+            return runCatching { Uri.parse(raw).host.orEmpty().trim().lowercase() }.getOrDefault("")
+        }
+        var hostEnd = slashIdx
+        for (i in hostStart until slashIdx) {
+            if (raw[i] == ':') {
+                hostEnd = i
+                break
+            }
+        }
+        if (hostEnd <= hostStart) return ""
+        var hasUpper = false
+        for (i in hostStart until hostEnd) {
+            val c = raw[i]
+            if (c in 'A'..'Z') {
+                hasUpper = true
+                break
+            }
+        }
+        val slice = raw.substring(hostStart, hostEnd)
+        return if (hasUpper) slice.lowercase() else slice
+    }
 
     fun extractRegistrableDomain(host: String): String {
         val clean = host.trim().lowercase().trimEnd('.')
@@ -258,14 +129,96 @@ object AdBlockFilter {
     }
 
     fun isBlockedAppScheme(url: String): Boolean {
-        val scheme = runCatching { Uri.parse(url).scheme.orEmpty().lowercase() }.getOrDefault("")
+        val raw = url.trim()
+        val colonIdx = raw.indexOf(':')
+        val scheme = if (colonIdx > 0 && raw.indexOfAny(charArrayOf('/', '?', '#')).let { it == -1 || colonIdx < it }) {
+            raw.substring(0, colonIdx).lowercase()
+        } else {
+            runCatching { Uri.parse(raw).scheme.orEmpty().lowercase() }.getOrDefault("")
+        }
         if (scheme.isBlank() || scheme == "http" || scheme == "https" || scheme == "about" || scheme == "blob" || scheme == "data" || scheme == "javascript") {
             return false
         }
-        return scheme in BLOCKED_SCHEMES || url.startsWith("intent:", ignoreCase = true)
+        return scheme in BLOCKED_SCHEMES || raw.startsWith("intent:", ignoreCase = true)
     }
 
-    fun matchesAdRule(url: String, pageHost: String, customRules: List<String>): Boolean {
+    private val decisionCache: MutableMap<String, Boolean> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, Boolean>(512, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean = size > 4096
+        }
+    )
+
+    fun clearDecisionCache() {
+        cacheEpoch.incrementAndGet()
+        decisionCache.clear()
+    }
+
+    fun inferRequestType(url: String, headers: Map<String, String>? = null): String {
+        val dest = headers?.entries
+            ?.firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }
+            ?.value
+            ?.trim()
+            ?.lowercase()
+            .orEmpty()
+        when (dest) {
+            "script" -> return "script"
+            "image" -> return "image"
+            "style" -> return "stylesheet"
+            "iframe", "frame" -> return "subdocument"
+            "document" -> return "document"
+            "font" -> return "font"
+            "video", "audio" -> return "media"
+            "object", "embed" -> return "object"
+            "empty" -> return "xmlhttprequest"
+        }
+        val accept = headers?.entries
+            ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }
+            ?.value
+            ?.lowercase()
+            .orEmpty()
+        if (accept.contains("text/css")) return "stylesheet"
+        if (accept.startsWith("image/")) return "image"
+
+        val lower = url.lowercase()
+        if (lower.startsWith("ws://") || lower.startsWith("wss://")) return "websocket"
+        val clean = lower.substringBefore('?').substringBefore('#')
+        return when {
+            clean.endsWith(".js") || clean.endsWith(".mjs") -> "script"
+            clean.endsWith(".css") -> "stylesheet"
+            clean.endsWith(".png") || clean.endsWith(".jpg") || clean.endsWith(".jpeg") ||
+                clean.endsWith(".gif") || clean.endsWith(".webp") || clean.endsWith(".avif") ||
+                clean.endsWith(".svg") || clean.endsWith(".ico") -> "image"
+            clean.endsWith(".woff2") || clean.endsWith(".woff") || clean.endsWith(".ttf") ||
+                clean.endsWith(".otf") -> "font"
+            clean.endsWith(".m3u8") || clean.endsWith(".mpd") || clean.endsWith(".mp4") ||
+                clean.endsWith(".webm") || clean.endsWith(".ts") || clean.endsWith(".m4s") -> "media"
+            clean.endsWith(".html") || clean.endsWith(".htm") -> "subdocument"
+            else -> "other"
+        }
+    }
+
+    fun matchesAdRule(
+        url: String,
+        pageHost: String,
+        customRules: List<String>,
+        pageUrl: String = "",
+        requestType: String = "other",
+    ): Boolean {
+        val pageKey = pageUrl.ifBlank { pageHost }
+        val cacheKey = "${cacheEpoch.get()}|${customRules.hashCode()}|$requestType|$pageKey|$url"
+        decisionCache[cacheKey]?.let { return it }
+        val result = computeMatchesAdRule(url, pageHost, customRules, pageUrl, requestType)
+        decisionCache[cacheKey] = result
+        return result
+    }
+
+    private fun computeMatchesAdRule(
+        url: String,
+        pageHost: String,
+        customRules: List<String>,
+        pageUrl: String,
+        requestType: String,
+    ): Boolean {
         val host = extractHost(url)
         if (host.isEmpty()) return false
         val lowerUrl = url.lowercase()
@@ -279,41 +232,50 @@ object AdBlockFilter {
             cleanPath.endsWith(".html") ||
             cleanPath.endsWith(".htm")
 
-        if (pageHost.isNotBlank() && isSameRegistrableSite(host, pageHost)) {
-            if (!isMediaAsset && FIRST_PARTY_AD_PATH_HINTS.any { lowerUrl.contains(it) }) {
+        val isSameSite = pageHost.isNotBlank() && isSameRegistrableSite(host, pageHost)
+        if (isSameSite && isMediaAsset) {
+            return false
+        }
+
+        val effectivePageUrl = pageUrl.ifBlank {
+            if (pageHost.isNotBlank()) "https://$pageHost/" else ""
+        }
+        val nativeDecision = runCatching {
+            CoreBridge.checkAdRequest(url, effectivePageUrl, requestType)
+        }.getOrNull()
+        if (nativeDecision != null) {
+            if (nativeDecision.matchedException) {
+                return false
+            }
+            if (nativeDecision.blocked) {
                 return true
             }
-            return runCatching { CoreBridge.isAdBlocked(url, pageHost) }.getOrDefault(false)
+            return !isSameSite && POPUNDER_URL_RE.containsMatchIn(url)
         }
-        if (DEFAULT_BLOCKED_HOSTS.any { blocked -> host == blocked || host.endsWith(".$blocked") }) {
+
+        // Minimal fallback when native .so is unavailable (e.g. JVM unit tests).
+        if (!isSameSite && (AD_SUBDOMAIN_RE.containsMatchIn(host) || POPUNDER_URL_RE.containsMatchIn(url))) {
             return true
         }
-        if (AD_SUBDOMAIN_RE.containsMatchIn(host)) {
-            return true
+        return customRules.any { rule ->
+            val r = rule.trim().lowercase()
+            r.isNotEmpty() && lowerUrl.contains(r)
         }
-        if (!isMediaAsset && DEFAULT_BLOCKED_PATH_HINTS.any { lowerUrl.contains(it) }) {
-            return true
-        }
-        if (POPUNDER_URL_RE.containsMatchIn(url)) {
-            return true
-        }
-        if (customRules.any { rule ->
-                val r = rule.trim().lowercase()
-                r.isNotEmpty() && lowerUrl.contains(r)
-            }
-        ) {
-            return true
-        }
-        return runCatching { CoreBridge.isAdBlocked(url, pageHost) }.getOrDefault(false)
     }
 
     fun isLikelyPopunderOrAd(url: String, pageHost: String, customRules: List<String>): Boolean =
         isBlockedAppScheme(url) || matchesAdRule(url, pageHost, customRules)
 
-    fun shouldBlockAd(url: String, pageHost: String, cfg: PrivacyShieldConfig): Boolean {
+    fun shouldBlockAd(
+        url: String,
+        pageHost: String,
+        cfg: PrivacyShieldConfig,
+        pageUrl: String = "",
+        requestType: String = "other",
+    ): Boolean {
         if (!cfg.adBlockEnabled) return false
         if (isHostInExemptList(pageHost, cfg.adExemptHosts)) return false
-        return matchesAdRule(url, pageHost, cfg.customAdRules)
+        return matchesAdRule(url, pageHost, cfg.customAdRules, pageUrl, requestType)
     }
 
     fun shouldPromptExternalRedirect(

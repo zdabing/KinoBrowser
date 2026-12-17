@@ -3,75 +3,73 @@ package com.zweb.browser.ui
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.graphics.Color as AndroidColor
 import android.media.AudioManager
-import android.os.BatteryManager
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.util.TypedValue
-import android.view.SurfaceView
+import android.view.LayoutInflater
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBackIos
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
-import androidx.compose.material.icons.rounded.AspectRatio
-import androidx.compose.material.icons.rounded.BatteryFull
+import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.BrightnessHigh
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.ClosedCaption
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FastForward
-import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Headphones
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
-import androidx.compose.material.icons.rounded.Replay10
-import androidx.compose.material.icons.rounded.SkipNext
-import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Tv
-import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,7 +77,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
@@ -87,80 +84,112 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Popup
+import androidx.compose.ui.zIndex
+import androidx.media3.common.text.Cue
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.zweb.browser.R
 import com.zweb.browser.model.AspectRatioMode
+import com.zweb.browser.model.DetectedMedia
 import com.zweb.browser.model.GestureOverlayState
 import com.zweb.browser.model.RepeatModeOption
 import com.zweb.browser.player.CinemaPlayerController
+import com.zweb.browser.player.DlnaDevice
 import com.zweb.browser.player.FrameCaptureHelper
+import com.zweb.browser.player.PlaybackProgressState
+import com.zweb.browser.service.MediaDownloadService
+import com.zweb.browser.ui.components.KinoModalBottomSheet
+import com.zweb.browser.ui.theme.KinoCinemaColors
 import kotlinx.coroutines.delay
-import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.CardDefaults
-import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.ProgressIndicatorDefaults
-import top.yukonga.miuix.kmp.basic.Slider
-import top.yukonga.miuix.kmp.basic.SliderDefaults
-import top.yukonga.miuix.kmp.basic.Surface
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.extra.SuperDialog
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.icons.basic.Check
-import top.yukonga.miuix.kmp.icon.icons.useful.Back
-import top.yukonga.miuix.kmp.icon.icons.useful.Info
-import top.yukonga.miuix.kmp.icon.icons.useful.More
-import top.yukonga.miuix.kmp.icon.icons.useful.Pause
-import top.yukonga.miuix.kmp.icon.icons.useful.Play
-import top.yukonga.miuix.kmp.theme.MiuixTheme
+import kotlinx.coroutines.flow.StateFlow
+import uniffi.zbrowser_core.DownloadTaskState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Cinema-grade single-engine (Media3 ExoPlayer) fullscreen player UI styled with Miuix controls.
+ * Cinema player powered by Media3 ExoPlayer.
+ * - Fullscreen (landscape, or portrait for vertical videos): [UnifiedCinemaFullscreenOverlay].
+ * - Portrait: 16:9 stage with a minimal HUD, full title, quick chips (quality / speed / subtitle /
+ *   aspect), tool tiles, the other videos found on the page (ads flagged) and offline videos.
+ * Both use the same quick panels ([PlayerPanelHost] + [PlayerPanelContent]).
  */
 @OptIn(UnstableApi::class)
-@kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CinemaPlayerScreen(
     controller: CinemaPlayerController,
+    isLandscape: Boolean,
+    isInPipMode: Boolean = false,
+    detectedSources: List<DetectedMedia>,
+    onToggleLandscape: () -> Unit,
+    onPlayDetectedSource: (DetectedMedia) -> Unit,
+    onOpenDownloader: () -> Unit,
+    onPlayLocal: (String, String) -> Unit,
     onBack: () -> Unit,
     onBackgroundAudio: () -> Unit,
     onRequestPip: () -> Unit,
+    currentSourceUrl: String? = null,
+    isAdSource: (DetectedMedia) -> Boolean = { false },
+    onNextSource: (() -> Unit)? = null,
+    onAttachLocalSubtitle: ((Uri, String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
-    val colorScheme = MiuixTheme.colorScheme
-    val accent = colorScheme.primary
     val state by controller.state.collectAsState()
+    val localSubtitleLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null && onAttachLocalSubtitle != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val displayName = runCatching {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) c.getString(idx) else null
+                    } else null
+                }
+            }.getOrNull()?.trim()
+                ?: uri.lastPathSegment?.substringAfterLast('/')
+                ?: "本地字幕"
+            onAttachLocalSubtitle(uri, displayName)
+        }
+    }
+    val pickLocalSubtitleCallback: (() -> Unit)? = if (onAttachLocalSubtitle != null) {
+        { localSubtitleLauncher.launch(arrayOf("*/*")) }
+    } else null
 
     var hudVisible by remember { mutableStateOf(true) }
-    var isLocked by remember { mutableStateOf(false) }
-    var lockRevealTick by remember { mutableIntStateOf(0) }
-    var showControlDrawer by remember { mutableStateOf(false) }
-    val showDlnaDialog = remember { mutableStateOf(false) }
-    var showMoreMenu by remember { mutableStateOf(false) }
-    var showTechPanel by remember { mutableStateOf(false) }
+    var panel by remember { mutableStateOf(PlayerPanel.NONE) }
+    var showDlnaSheet by remember { mutableStateOf(false) }
     var gestureOverlay by remember { mutableStateOf<GestureOverlayState>(GestureOverlayState.Hidden) }
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    val externalCues by controller.externalCues.collectAsState()
+    LaunchedEffect(externalCues, playerViewRef) {
+        val normalized = externalCues.map { cue ->
+            val isBottomPinned = (cue.lineType == Cue.LINE_TYPE_NUMBER && cue.line < 0f) ||
+                (cue.lineType == Cue.LINE_TYPE_FRACTION && cue.line >= 0.70f)
+            if (isBottomPinned) {
+                cue.buildUpon().setLine(Cue.DIMEN_UNSET, Cue.TYPE_UNSET).build()
+            } else {
+                cue
+            }
+        }
+        playerViewRef?.subtitleView?.setCues(normalized)
+    }
+    var speedBeforeBoost by remember { mutableFloatStateOf(1.0f) }
 
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     var brightnessFraction by remember { mutableFloatStateOf(0.6f) }
@@ -172,612 +201,417 @@ fun CinemaPlayerScreen(
     }
     var dragSeekTargetMs by remember { mutableLongStateOf(0L) }
     var isDraggingSeek by remember { mutableStateOf(false) }
-    var batteryPct by remember { mutableIntStateOf(readBatteryPercent(context)) }
 
     val latestState by rememberUpdatedState(state)
-    val latestLocked by rememberUpdatedState(isLocked)
-    val latestDrawerOpen by rememberUpdatedState(showControlDrawer || showTechPanel || showDlnaDialog.value)
+    val latestPanelOpen by rememberUpdatedState(panel != PlayerPanel.NONE || showDlnaSheet)
 
-    LaunchedEffect(
-        hudVisible,
-        state.isPlaying,
-        isLocked,
-        showControlDrawer,
-        showDlnaDialog.value,
-        showMoreMenu,
-        showTechPanel,
-        isDraggingSeek,
-    ) {
-        if (hudVisible && state.isPlaying && !isLocked && !isDraggingSeek &&
-            !showControlDrawer && !showDlnaDialog.value && !showMoreMenu && !showTechPanel
-        ) {
+    LaunchedEffect(hudVisible, state.isPlaying, panel, showDlnaSheet, isDraggingSeek) {
+        if (hudVisible && state.isPlaying && panel == PlayerPanel.NONE && !showDlnaSheet && !isDraggingSeek) {
             delay(4000L)
             hudVisible = false
         }
     }
+    BackHandler(enabled = !isLandscape && (panel != PlayerPanel.NONE || showDlnaSheet)) {
+        if (showDlnaSheet) showDlnaSheet = false else panel = PlayerPanel.NONE
+    }
 
-    LaunchedEffect(lockRevealTick, isLocked) {
-        if (isLocked && hudVisible) {
-            delay(2500L)
-            hudVisible = false
+    // Pure ExoPlayer surface (shared by fullscreen & portrait)
+    val videoPlayerLayer: @Composable (Modifier) -> Unit = { surfaceMod ->
+        Box(modifier = surfaceMod.background(Color.Black)) {
+            if (state.isBuffering && state.posterUrl.isNotBlank()) {
+                AsyncImage(
+                    model = state.posterUrl,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .blur(20.dp),
+                )
+            }
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    (LayoutInflater.from(ctx).inflate(R.layout.kino_texture_player_view, null) as PlayerView).apply {
+                        useController = false
+                        player = controller.exoPlayer
+                        keepScreenOn = true
+                        playerViewRef = this
+                    }
+                },
+                update = { pv ->
+                    playerViewRef = pv
+                    pv.resizeMode = when (state.settings.aspectRatio) {
+                        AspectRatioMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        AspectRatioMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                        AspectRatioMode.STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                        AspectRatioMode.RATIO_16_9 -> AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH
+                    }
+                    pv.subtitleView?.let { sub ->
+                        val style = state.settings.subtitleStyle
+                        sub.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, style.fontSizeSp)
+                        val bgAlphaInt = (style.bgAlpha * 255).roundToInt().coerceIn(0, 255)
+                        val bgColor = AndroidColor.argb(bgAlphaInt, 9, 10, 13)
+                        sub.setStyle(
+                            CaptionStyleCompat(
+                                style.textColorHex.toInt(),
+                                bgColor,
+                                AndroidColor.TRANSPARENT,
+                                CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                                AndroidColor.BLACK,
+                                null,
+                            )
+                        )
+                        sub.setBottomPaddingFraction(style.bottomPaddingFraction)
+                    }
+                },
+            )
         }
     }
 
-    LaunchedEffect(hudVisible) {
-        if (hudVisible) batteryPct = readBatteryPercent(context)
+    val captureScreenshot = {
+        FrameCaptureHelper.captureAndSave(context, playerViewRef?.videoSurfaceView) { _, msg ->
+            controller.showToast(msg)
+        }
+    }
+    val openCast = {
+        controller.scanDlnaDevices()
+        showDlnaSheet = true
     }
 
-    BackHandler(enabled = !showDlnaDialog.value) {
-        when {
-            showMoreMenu -> showMoreMenu = false
-            showTechPanel -> showTechPanel = false
-            showControlDrawer -> showControlDrawer = false
-            else -> onBack()
+    val activeQuality = resolveDisplayQualityLabel(
+        state.qualityOptions.firstOrNull { it.id == state.selectedQualityId }?.label.orEmpty(),
+        state.techInfo.resolution,
+    )
+    val currentSource = detectedSources.firstOrNull { it.url == currentSourceUrl }
+    val sourceHost = hostOf(currentSource?.pageUrl.orEmpty().ifBlank { currentSource?.url.orEmpty() })
+    val kernelLabel = if (state.techInfo.videoHardwareAccel) "原生硬解" else "原生播放"
+    val streamKind = currentSource?.kind?.name
+        ?: if (state.currentSessionId == null) "本地文件" else null
+    val sourceLine = listOfNotNull(sourceHost.ifBlank { null }, kernelLabel).joinToString(" · ")
+    val techLines = remember(state.techInfo, streamKind) {
+        buildList {
+            if (state.techInfo.resolution != "—") add("分辨率：${state.techInfo.resolution}")
+            add("视频编码：${state.techInfo.videoMime}")
+            add("解码器：${state.techInfo.videoDecoder}")
+            if (state.techInfo.frameRate > 0f) add("帧率：${state.techInfo.frameRate.roundToInt()} fps")
+            if (state.techInfo.bitrateBps > 0L) add("码率：${String.format(Locale.US, "%.1f Mbps", state.techInfo.bitrateBps / 1_000_000.0)}")
+            add("音频：${state.techInfo.audioMime}")
+            streamKind?.let { add("流格式：$it") }
         }
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black),
+            .background(KinoCinemaColors.Canvas),
     ) {
-        if (state.isBuffering && state.posterUrl.isNotBlank()) {
-            AsyncImage(
-                model = state.posterUrl,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
+        if (isLandscape || isInPipMode) {
+            UnifiedCinemaFullscreenOverlay(
+                title = state.title,
+                modeBadgeText = kernelLabel,
+                sourceLine = sourceLine,
+                playing = state.isPlaying,
+                isBuffering = state.isBuffering && state.errorMessage == null,
+                errorMessage = state.errorMessage,
+                toastMessage = state.toastMessage,
+                progressFlow = controller.progressState,
+                resolutionText = state.techInfo.resolution.takeIf { it != "—" }.orEmpty(),
+                qualityLabel = activeQuality,
+                playbackRate = state.settings.speed,
+                aspectMode = state.settings.aspectRatio,
+                supportedAspects = AspectRatioMode.entries,
+                loopEnabled = state.settings.repeatMode == RepeatModeOption.ONE,
+                sleepTimerMinutes = state.settings.sleepTimerMinutes,
+                swipeGestureEnabled = state.settings.swipeGestureEnabled,
+                longPressSpeed = state.settings.longPressSpeed,
+                isInPipMode = isInPipMode,
+                qualityOptions = state.qualityOptions,
+                selectedQualityId = state.selectedQualityId,
+                subtitleOptions = state.subtitleOptions,
+                selectedSubtitleUrl = state.selectedSubtitleUrl,
+                subtitleLoadingUrl = state.subtitleLoadingUrl,
+                subtitleFontSizeSp = state.settings.subtitleStyle.fontSizeSp,
+                subtitleBgAlpha = state.settings.subtitleStyle.bgAlpha,
+                onChangeSubtitleBgAlpha = { a -> controller.updateSubtitleStyle { it.copy(bgAlpha = a) } },
+                subtitleBottomFraction = state.settings.subtitleStyle.bottomPaddingFraction,
+                onChangeSubtitleBottomFraction = { f -> controller.updateSubtitleStyle { it.copy(bottomPaddingFraction = f) } },
+                skipIntroEnabled = state.settings.skipIntroOutro,
+                onToggleSkipIntro = { controller.toggleSkipIntroOutro() },
+                kernelLabel = "$kernelLabel（Media3）",
+                dlnaDevices = state.dlnaDevices,
+                isScanningDlna = state.isScanningDlna,
+                techLines = techLines,
+                onBack = onBack,
+                onExitFullscreenToQueue = if (isLandscape && !isInPipMode) onToggleLandscape else null,
+                onTogglePlay = { controller.togglePlayPause() },
+                onSeekTo = { controller.seekTo(it) },
+                onSeekBy = { controller.seekTo(controller.progressState.value.positionMs + it) },
+                onSetSpeed = { controller.setSpeed(it) },
+                onSetAspect = { controller.setAspectRatio(it) },
+                onSetLoop = { enabled ->
+                    controller.setRepeatMode(if (enabled) RepeatModeOption.ONE else RepeatModeOption.OFF)
+                },
+                onSelectQuality = if (state.qualityOptions.size > 1) { q -> controller.switchQuality(q) } else null,
+                onSelectSubtitle = { controller.selectSubtitle(it) },
+                onChangeSubtitleFontSize = { sz -> controller.updateSubtitleStyle { it.copy(fontSizeSp = sz) } },
+                onSetSleepTimer = { controller.setSleepTimer(it) },
+                onDownload = onOpenDownloader,
+                onBackgroundAudio = onBackgroundAudio,
+                onRequestPip = onRequestPip,
+                onCaptureScreenshot = captureScreenshot,
+                onScanDlna = { controller.scanDlnaDevices() },
+                onCastDlna = { controller.castToDlna(it) },
+                onRetryError = { controller.retryCurrent() },
+                onNextSource = onNextSource,
+                onPickLocalSubtitle = pickLocalSubtitleCallback,
+                audioTrackOptions = state.audioTrackOptions,
+                selectedAudioTrackId = state.selectedAudioTrackId,
+                onSelectAudioTrack = { controller.selectAudioTrack(it) },
+                videoBackgroundContent = { videoPlayerLayer(Modifier.fillMaxSize()) },
+            )
+        } else {
+            // ======================================================== PORTRAIT
+            val model = PlayerControlsModel(
+                qualityOptions = state.qualityOptions,
+                selectedQualityId = state.selectedQualityId,
+                qualityLabel = activeQuality,
+                speed = state.settings.speed,
+                longPressSpeed = state.settings.longPressSpeed,
+                subtitleOptions = state.subtitleOptions,
+                selectedSubtitleUrl = state.selectedSubtitleUrl,
+                subtitleLoadingUrl = state.subtitleLoadingUrl,
+                subtitleFontSizeSp = state.settings.subtitleStyle.fontSizeSp,
+                subtitleBgAlpha = state.settings.subtitleStyle.bgAlpha,
+                subtitleBottomFraction = state.settings.subtitleStyle.bottomPaddingFraction,
+                audioTrackOptions = state.audioTrackOptions,
+                selectedAudioTrackId = state.selectedAudioTrackId,
+                aspectMode = state.settings.aspectRatio,
+                supportedAspects = AspectRatioMode.entries,
+                loopEnabled = state.settings.repeatMode == RepeatModeOption.ONE,
+                skipIntroEnabled = state.settings.skipIntroOutro,
+                sleepTimerMinutes = state.settings.sleepTimerMinutes,
+                kernelLabel = "$kernelLabel（Media3）",
+                switchKernelLabel = "",
+                techRows = techLines.mapNotNull { line ->
+                    val idx = line.indexOf('：')
+                    if (idx <= 0) null else line.substring(0, idx) to line.substring(idx + 1)
+                }.filter { it.second.isNotBlank() && it.second != "—" },
+                onSelectQuality = if (state.qualityOptions.size > 1) { q -> controller.switchQuality(q) } else null,
+                onSetSpeed = { controller.setSpeed(it) },
+                onSelectSubtitle = { controller.selectSubtitle(it) },
+                onSubtitleFontSize = { sz -> controller.updateSubtitleStyle { it.copy(fontSizeSp = sz) } },
+                onSubtitleBgAlpha = { a -> controller.updateSubtitleStyle { it.copy(bgAlpha = a) } },
+                onSubtitleBottomFraction = { f -> controller.updateSubtitleStyle { it.copy(bottomPaddingFraction = f) } },
+                onSetAspect = { controller.setAspectRatio(it) },
+                onSetLoop = { on -> controller.setRepeatMode(if (on) RepeatModeOption.ONE else RepeatModeOption.OFF) },
+                onToggleSkipIntro = { controller.toggleSkipIntroOutro() },
+                onSetSleepTimer = { controller.setSleepTimer(it) },
+                onDownload = onOpenDownloader,
+                onBackgroundAudio = onBackgroundAudio,
+                onScreenshot = captureScreenshot,
+                onCast = openCast,
+                onSwitchKernel = null,
+                onPickLocalSubtitle = pickLocalSubtitleCallback,
+                onSelectAudioTrack = { controller.selectAudioTrack(it) },
+            )
+
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .blur(26.dp)
-                    .alpha(0.45f),
-            )
-        }
-
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    player = controller.exoPlayer
-                    useController = false
-                    playerViewRef = this
-                }
-            },
-            update = { pv ->
-                playerViewRef = pv
-                pv.resizeMode = when (state.settings.aspectRatio) {
-                    AspectRatioMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    AspectRatioMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                    AspectRatioMode.STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                    AspectRatioMode.RATIO_16_9 -> AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH
-                }
-                val subCfg = state.settings.subtitleStyle
-                pv.subtitleView?.apply {
-                    val fgColor = subCfg.textColorHex.toInt()
-                    val bgAlphaInt = (subCfg.bgAlpha.coerceIn(0f, 1f) * 255).toInt()
-                    val bgColor = AndroidColor.argb(bgAlphaInt, 0, 0, 0)
-                    setStyle(
-                        CaptionStyleCompat(
-                            fgColor,
-                            bgColor,
-                            AndroidColor.TRANSPARENT,
-                            CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
-                            AndroidColor.BLACK,
-                            null,
-                        )
-                    )
-                    setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, subCfg.fontSizeSp)
-                    setBottomPaddingFraction(subCfg.bottomPaddingFraction)
-                }
-            },
-        )
-
-        // Gesture layer
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(state.settings.longPressSpeed) {
-                    detectTapGestures(
-                        onTap = {
-                            if (latestDrawerOpen) {
-                                showControlDrawer = false
-                                showTechPanel = false
-                            } else {
-                                hudVisible = !hudVisible
-                                if (latestLocked && hudVisible) lockRevealTick++
-                            }
-                        },
-                        onDoubleTap = { offset ->
-                            if (latestLocked || latestDrawerOpen) return@detectTapGestures
-                            val dur = latestState.durationMs.coerceAtLeast(0L)
-                            when {
-                                offset.x < size.width * 0.30f -> {
-                                    val target = (latestState.positionMs - 10_000L).coerceAtLeast(0L)
-                                    controller.seekTo(target)
-                                    controller.showToast("快退 10 秒")
-                                }
-                                offset.x > size.width * 0.70f -> {
-                                    val target = if (dur > 0L) (latestState.positionMs + 10_000L).coerceAtMost(dur) else latestState.positionMs + 10_000L
-                                    controller.seekTo(target)
-                                    controller.showToast("快进 10 秒")
-                                }
-                                else -> controller.togglePlayPause()
-                            }
-                        },
-                        onLongPress = {
-                            if (!latestLocked && !latestDrawerOpen) {
-                                val boost = latestState.settings.longPressSpeed
-                                controller.setSpeed(boost)
-                                gestureOverlay = GestureOverlayState.SpeedBoost(boost)
-                            }
-                        },
-                        onPress = {
-                            tryAwaitRelease()
-                            if (gestureOverlay is GestureOverlayState.SpeedBoost) {
-                                controller.setSpeed(1.0f)
-                                gestureOverlay = GestureOverlayState.Hidden
-                            }
-                        },
-                    )
-                }
-                .pointerInput(state.settings.swipeGestureEnabled) {
-                    if (!state.settings.swipeGestureEnabled) return@pointerInput
-                    var mode = 0
-                    var startX = 0f
-                    var totalDx = 0f
-                    var totalDy = 0f
-                    detectDragGestures(
-                        onDragStart = { offset ->
-                            if (latestLocked || latestDrawerOpen) {
-                                mode = -1
-                                return@detectDragGestures
-                            }
-                            mode = 0
-                            startX = offset.x
-                            totalDx = 0f
-                            totalDy = 0f
-                            dragSeekTargetMs = latestState.positionMs
-                            isDraggingSeek = false
-                        },
-                        onDragEnd = {
-                            if (mode == 3) {
-                                controller.seekTo(dragSeekTargetMs)
-                            }
-                            isDraggingSeek = false
-                            gestureOverlay = GestureOverlayState.Hidden
-                            mode = 0
-                        },
-                        onDragCancel = {
-                            isDraggingSeek = false
-                            gestureOverlay = GestureOverlayState.Hidden
-                            mode = 0
-                        },
-                        onDrag = { change, dragAmount ->
-                            if (mode == -1) return@detectDragGestures
-                            change.consume()
-                            totalDx += dragAmount.x
-                            totalDy += dragAmount.y
-                            if (mode == 0) {
-                                if (abs(totalDx) > 12f || abs(totalDy) > 12f) {
-                                    mode = if (abs(totalDx) >= abs(totalDy)) {
-                                        isDraggingSeek = true
-                                        3
-                                    } else if (startX < size.width * 0.5f) {
-                                        1
-                                    } else {
-                                        2
-                                    }
-                                } else {
-                                    return@detectDragGestures
-                                }
-                            }
-
-                            when (mode) {
-                                3 -> {
-                                    val dur = latestState.durationMs.coerceAtLeast(0L)
-                                    val spanMs = when {
-                                        dur <= 0L -> 180_000L
-                                        dur <= 180_000L -> dur.coerceAtLeast(45_000L)
-                                        dur <= 1_200_000L -> (dur * 0.45f).toLong().coerceAtLeast(180_000L)
-                                        else -> (dur * 0.25f).toLong().coerceIn(300_000L, 1_200_000L)
-                                    }
-                                    val deltaMs = (dragAmount.x / size.width * spanMs.toFloat()).toLong()
-                                    val upper = if (dur > 0L) dur else Long.MAX_VALUE
-                                    dragSeekTargetMs = (dragSeekTargetMs + deltaMs).coerceIn(0L, upper)
-                                    gestureOverlay = GestureOverlayState.Seek(
-                                        targetMs = dragSeekTargetMs,
-                                        deltaMs = dragSeekTargetMs - latestState.positionMs,
-                                        durationMs = dur,
-                                    )
-                                }
-                                1 -> {
-                                    brightnessFraction = (brightnessFraction - dragAmount.y / (size.height * 0.85f)).coerceIn(0.05f, 1f)
-                                    activity?.window?.let { win ->
-                                        val lp = win.attributes
-                                        lp.screenBrightness = brightnessFraction
-                                        win.attributes = lp
-                                    }
-                                    gestureOverlay = GestureOverlayState.Brightness((brightnessFraction * 100).roundToInt())
-                                }
-                                2 -> {
-                                    volumeFraction = (volumeFraction - dragAmount.y / (size.height * 0.85f)).coerceIn(0f, 1f)
-                                    val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, (volumeFraction * maxVol).roundToInt(), 0)
-                                    gestureOverlay = GestureOverlayState.Volume((volumeFraction * 100).roundToInt())
-                                }
-                            }
-                        },
-                    )
-                },
-        )
-
-        if (state.isBuffering && state.errorMessage == null) {
-            Column(
-                modifier = Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .background(KinoCinemaColors.Canvas)
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
             ) {
-                CircularProgressIndicator(
-                    colors = ProgressIndicatorDefaults.progressIndicatorColors(foregroundColor = Color.White),
-                    strokeWidth = 2.5.dp,
-                    size = 34.dp,
-                )
-                Text(
-                    text = formatNetworkSpeed(state.liveBytesPerSec),
-                    color = Color.White.copy(alpha = 0.9f),
-                    fontSize = 12.sp,
-                )
-            }
-        }
-
-        state.errorMessage?.let { errText ->
-            Surface(
-                modifier = Modifier.align(Alignment.Center).padding(horizontal = 28.dp),
-                shape = RoundedCornerShape(18.dp),
-                color = Color(0xE6181B22),
-            ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Text(text = "视频加载失败", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                    Text(text = errText, color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp)
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        TextButton(
-                            text = "重试",
-                            onClick = { controller.retryCurrent() },
-                            colors = ButtonDefaults.textButtonColorsPrimary(),
-                        )
-                        TextButton(
-                            text = "返回网页播放",
-                            onClick = onBack,
-                        )
-                    }
-                }
-            }
-        }
-
-        AnimatedVisibility(
-            visible = gestureOverlay != GestureOverlayState.Hidden,
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .displayCutoutPadding()
-                .padding(top = 18.dp),
-            enter = fadeIn(),
-            exit = fadeOut(),
-        ) {
-            GestureCapsulePill(gestureOverlay)
-        }
-
-        state.toastMessage?.let { msg ->
-            Surface(
-                modifier = Modifier.align(Alignment.Center).padding(top = 104.dp),
-                shape = RoundedCornerShape(20.dp),
-                color = Color(0xCC14171E),
-            ) {
-                Text(
-                    text = msg,
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                )
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .displayCutoutPadding(),
-        ) {
-            // Lock button
-            AnimatedVisibility(
-                visible = hudVisible,
-                modifier = Modifier.align(Alignment.CenterStart).padding(start = 18.dp),
-                enter = fadeIn(),
-                exit = fadeOut(),
-            ) {
+                // ---------------- 16:9 stage
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x55000000))
-                        .clickable {
-                            isLocked = !isLocked
-                            if (isLocked) lockRevealTick++
-                        },
-                    contentAlignment = Alignment.Center,
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                        .background(Color.Black),
                 ) {
-                    Icon(
-                        imageVector = if (isLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
-                        contentDescription = "锁定屏幕",
-                        tint = Color.White,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-            }
+                    videoPlayerLayer(Modifier.fillMaxSize())
 
-            // Center Transport Controls
-            AnimatedVisibility(
-                visible = hudVisible && !isLocked && !state.isBuffering && state.errorMessage == null && !showControlDrawer && !showTechPanel,
-                modifier = Modifier.align(Alignment.Center),
-                enter = fadeIn(),
-                exit = fadeOut(),
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(42.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                    // Gestures
                     Box(
                         modifier = Modifier
-                            .size(46.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x45000000))
-                            .clickable {
-                                controller.seekTo((state.positionMs - 10_000L).coerceAtLeast(0L))
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Rounded.Replay10, contentDescription = "快退10秒", tint = Color.White, modifier = Modifier.size(28.dp))
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .size(58.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x5A000000))
-                            .clickable { controller.togglePlayPause() },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (state.isPlaying) MiuixIcons.Useful.Pause else MiuixIcons.Useful.Play,
-                            contentDescription = "播放/暂停",
-                            tint = Color.White,
-                            modifier = Modifier.size(32.dp),
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .size(46.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x45000000))
-                            .clickable {
-                                val target = if (state.durationMs > 0L) {
-                                    (state.positionMs + 10_000L).coerceAtMost(state.durationMs)
-                                } else {
-                                    state.positionMs + 10_000L
-                                }
-                                controller.seekTo(target)
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Rounded.Forward10, contentDescription = "快进10秒", tint = Color.White, modifier = Modifier.size(28.dp))
-                    }
-                }
-            }
-
-            // Top + Bottom Cinema HUD
-            AnimatedVisibility(
-                visible = hudVisible && !isLocked && !showControlDrawer && !showTechPanel,
-                enter = fadeIn(),
-                exit = fadeOut(),
-            ) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.TopCenter)
-                            .background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent)))
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconButton(onClick = onBack) {
-                            Icon(MiuixIcons.Useful.Back, contentDescription = "返回", tint = Color.White)
-                        }
-                        Text(
-                            text = currentClock(),
-                            color = Color.White.copy(alpha = 0.85f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Spacer(modifier = Modifier.weight(1f))
-                        Text(
-                            text = formatNetworkSpeed(state.liveBytesPerSec),
-                            color = Color.White.copy(alpha = 0.78f),
-                            fontSize = 11.sp,
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Icon(Icons.Rounded.Wifi, contentDescription = null, tint = Color.White.copy(alpha = 0.78f), modifier = Modifier.size(15.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Icon(Icons.Rounded.BatteryFull, contentDescription = null, tint = Color.White.copy(alpha = 0.78f), modifier = Modifier.size(15.dp))
-                        Text(
-                            text = "$batteryPct%",
-                            color = Color.White.copy(alpha = 0.78f),
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(start = 2.dp, end = 6.dp),
-                        )
-
-                        IconButton(onClick = onRequestPip) {
-                            Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = "画中画", tint = Color.White, modifier = Modifier.size(21.dp))
-                        }
-                        IconButton(onClick = {
-                            val all = AspectRatioMode.entries
-                            val next = all[(all.indexOf(state.settings.aspectRatio) + 1) % all.size]
-                            controller.setAspectRatio(next)
-                        }) {
-                            Icon(Icons.Rounded.AspectRatio, contentDescription = "画面比例", tint = Color.White, modifier = Modifier.size(21.dp))
-                        }
-                        Box {
-                            IconButton(onClick = { showMoreMenu = true }) {
-                                Icon(MiuixIcons.Useful.More, contentDescription = "更多", tint = Color.White, modifier = Modifier.size(21.dp))
+                            .fillMaxSize()
+                            .pointerInput(state.settings.longPressSpeed) {
+                                detectTapGestures(
+                                    onTap = {
+                                        if (latestPanelOpen) panel = PlayerPanel.NONE else hudVisible = !hudVisible
+                                    },
+                                    onDoubleTap = { offset ->
+                                        if (latestPanelOpen) return@detectTapGestures
+                                        when {
+                                            offset.x < size.width * 0.35f -> {
+                                                controller.seekTo(controller.progressState.value.positionMs - 10_000L)
+                                                controller.showToast("快退 10 秒")
+                                            }
+                                            offset.x > size.width * 0.65f -> {
+                                                controller.seekTo(controller.progressState.value.positionMs + 10_000L)
+                                                controller.showToast("快进 10 秒")
+                                            }
+                                            else -> controller.togglePlayPause()
+                                        }
+                                    },
+                                    onLongPress = {
+                                        if (!latestPanelOpen) {
+                                            val boost = latestState.settings.longPressSpeed
+                                            speedBeforeBoost = latestState.settings.speed
+                                            controller.setSpeed(boost)
+                                            gestureOverlay = GestureOverlayState.SpeedBoost(boost)
+                                        }
+                                    },
+                                    onPress = {
+                                        tryAwaitRelease()
+                                        if (gestureOverlay is GestureOverlayState.SpeedBoost) {
+                                            controller.setSpeed(speedBeforeBoost)
+                                            gestureOverlay = GestureOverlayState.Hidden
+                                        }
+                                    },
+                                )
                             }
-                            if (showMoreMenu) {
-                                Popup(
-                                    alignment = Alignment.TopEnd,
-                                    onDismissRequest = { showMoreMenu = false },
-                                ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(16.dp),
-                                        color = Color(0xEB161922),
-                                        shadowElevation = 8.dp,
-                                        modifier = Modifier.padding(top = 44.dp, end = 8.dp).width(196.dp),
-                                    ) {
-                                        Column(modifier = Modifier.padding(vertical = 6.dp)) {
-                                            PlayerMenuRow(Icons.Rounded.Cast, "投屏到设备 (DLNA)") {
-                                                showMoreMenu = false
-                                                showDlnaDialog.value = true
-                                                controller.scanDlnaDevices()
+                            .pointerInput(state.settings.swipeGestureEnabled) {
+                                if (!state.settings.swipeGestureEnabled) return@pointerInput
+                                var mode = 0
+                                var startX = 0f
+                                var totalDx = 0f
+                                var totalDy = 0f
+                                detectDragGestures(
+                                    onDragStart = { offset ->
+                                        if (latestPanelOpen) {
+                                            mode = -1
+                                            return@detectDragGestures
+                                        }
+                                        mode = 0
+                                        startX = offset.x
+                                        totalDx = 0f
+                                        totalDy = 0f
+                                        dragSeekTargetMs = controller.progressState.value.positionMs
+                                        isDraggingSeek = false
+                                    },
+                                    onDragEnd = {
+                                        if (mode == 3) controller.seekTo(dragSeekTargetMs)
+                                        isDraggingSeek = false
+                                        gestureOverlay = GestureOverlayState.Hidden
+                                        mode = 0
+                                    },
+                                    onDragCancel = {
+                                        isDraggingSeek = false
+                                        gestureOverlay = GestureOverlayState.Hidden
+                                        mode = 0
+                                    },
+                                    onDrag = { change, dragAmount ->
+                                        if (mode == -1) return@detectDragGestures
+                                        change.consume()
+                                        totalDx += dragAmount.x
+                                        totalDy += dragAmount.y
+                                        if (mode == 0) {
+                                            if (abs(totalDx) > 12f || abs(totalDy) > 12f) {
+                                                mode = if (abs(totalDx) >= abs(totalDy)) {
+                                                    isDraggingSeek = true
+                                                    3
+                                                } else if (startX < size.width * 0.5f) 1 else 2
+                                            } else return@detectDragGestures
+                                        }
+                                        when (mode) {
+                                            3 -> {
+                                                val prog = controller.progressState.value
+                                                val dur = prog.durationMs
+                                                val spanMs = if (dur > 0L) (dur * 0.35f).toLong().coerceIn(45_000L, 600_000L) else 180_000L
+                                                val deltaMs = (dragAmount.x / size.width * spanMs).toLong()
+                                                dragSeekTargetMs = (dragSeekTargetMs + deltaMs).coerceIn(0L, if (dur > 0L) dur else Long.MAX_VALUE)
+                                                gestureOverlay = GestureOverlayState.Seek(dragSeekTargetMs, dragSeekTargetMs - prog.positionMs, dur)
                                             }
-                                            PlayerMenuRow(Icons.Rounded.CameraAlt, "截图") {
-                                                showMoreMenu = false
-                                                val surface = playerViewRef?.videoSurfaceView as? SurfaceView
-                                                FrameCaptureHelper.captureAndSave(context, surface) { _, msg ->
-                                                    controller.showToast(msg)
+                                            1 -> {
+                                                brightnessFraction = (brightnessFraction - dragAmount.y / (size.height * 0.85f)).coerceIn(0.05f, 1f)
+                                                activity?.window?.let { win ->
+                                                    val lp = win.attributes
+                                                    lp.screenBrightness = brightnessFraction
+                                                    win.attributes = lp
                                                 }
+                                                gestureOverlay = GestureOverlayState.Brightness((brightnessFraction * 100).roundToInt())
                                             }
-                                            PlayerMenuRow(MiuixIcons.Useful.Info, "媒体信息") {
-                                                showMoreMenu = false
-                                                showTechPanel = true
-                                            }
-                                            PlayerMenuRow(Icons.Rounded.SkipNext, "跳过片头/片尾") {
-                                                showMoreMenu = false
-                                                controller.toggleSkipIntroOutro()
-                                            }
-                                            PlayerMenuRow(Icons.Rounded.Headphones, "后台纯音频播放") {
-                                                showMoreMenu = false
-                                                onBackgroundAudio()
+                                            2 -> {
+                                                volumeFraction = (volumeFraction - dragAmount.y / (size.height * 0.85f)).coerceIn(0f, 1f)
+                                                val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, (volumeFraction * maxVol).roundToInt(), 0)
+                                                gestureOverlay = GestureOverlayState.Volume((volumeFraction * 100).roundToInt())
                                             }
                                         }
-                                    }
+                                    },
+                                )
+                            },
+                    )
+
+                    if (state.isBuffering && state.errorMessage == null) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            trackColor = Color.White.copy(alpha = 0.18f),
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .size(32.dp),
+                        )
+                    }
+                    state.errorMessage?.let { err ->
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = KinoCinemaColors.HudGlassDark,
+                            border = BorderStroke(1.dp, KinoCinemaColors.HudBorder),
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(horizontal = 20.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(err, color = Color.White, fontSize = 12.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    HudChip(label = "重试", active = true, onClick = { controller.retryCurrent() })
+                                    if (onNextSource != null) HudChip(label = "换个视频源", onClick = onNextSource)
                                 }
                             }
                         }
                     }
 
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.BottomCenter)
-                            .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xD6000000))))
-                            .padding(horizontal = 20.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    // Minimal HUD
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = hudVisible && gestureOverlay !is GestureOverlayState.SpeedBoost,
+                        enter = fadeIn(tween(140)),
+                        exit = fadeOut(tween(140)),
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = state.title,
-                                    color = Color.White,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                val specLine = buildTechSubtitleLine(state.techInfo)
-                                if (specLine.isNotEmpty()) {
-                                    Text(
-                                        text = specLine,
-                                        color = Color.White.copy(alpha = 0.65f),
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-
+                        Box(modifier = Modifier.fillMaxSize()) {
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .align(Alignment.TopCenter)
+                                    .background(Brush.verticalGradient(listOf(Color(0x99000000), Color.Transparent)))
+                                    .padding(horizontal = 4.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                val rawQLabel = state.qualityOptions.firstOrNull { it.id == state.selectedQualityId }?.label.orEmpty()
-                                val qLabel = resolveDisplayQualityLabel(rawQLabel, state.techInfo.resolution)
-                                Text(
-                                    text = qLabel,
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                                        .clickable { showControlDrawer = true }
-                                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                                )
-                                Text(
-                                    text = "${state.settings.speed}x",
-                                    color = Color.White.copy(alpha = 0.92f),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable { showControlDrawer = true }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                )
-                                IconButton(
-                                    onClick = { showControlDrawer = true },
-                                    minWidth = 34.dp,
-                                    minHeight = 34.dp,
-                                ) {
-                                    Icon(Icons.Rounded.ClosedCaption, contentDescription = "字幕", tint = Color.White, modifier = Modifier.size(21.dp))
-                                }
-                                IconButton(
-                                    onClick = { showControlDrawer = true },
-                                    minWidth = 34.dp,
-                                    minHeight = 34.dp,
-                                ) {
-                                    Icon(Icons.Rounded.Tune, contentDescription = "播放设置", tint = Color.White, modifier = Modifier.size(20.dp))
-                                }
+                                HudIconButton(Icons.AutoMirrored.Rounded.ArrowBackIos, "返回", onBack, iconSize = 18.dp)
+                                Spacer(Modifier.weight(1f))
+                                HudIconButton(Icons.Rounded.PictureInPictureAlt, "画中画", onRequestPip, iconSize = 19.dp)
+                                HudIconButton(Icons.Rounded.MoreHoriz, "更多", { panel = PlayerPanel.MORE }, iconSize = 21.dp)
                             }
-                        }
-
-                        val shownPosMs = if (isDraggingSeek) dragSeekTargetMs else state.positionMs
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            IconButton(
-                                onClick = { controller.togglePlayPause() },
-                                minWidth = 30.dp,
-                                minHeight = 30.dp,
-                            ) {
-                                Icon(
-                                    imageVector = if (state.isPlaying) MiuixIcons.Useful.Pause else MiuixIcons.Useful.Play,
-                                    contentDescription = "播放/暂停",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(20.dp),
+                            if (!state.isBuffering && state.errorMessage == null) {
+                                HudIconButton(
+                                    icon = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (state.isPlaying) "暂停" else "播放",
+                                    onClick = { controller.togglePlayPause() },
+                                    modifier = Modifier.align(Alignment.Center),
+                                    size = 50.dp,
+                                    iconSize = 26.dp,
+                                    glass = true,
                                 )
                             }
-                            Text(
-                                text = formatClockMs(shownPosMs),
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            CinemaSeekBar(
-                                positionMs = shownPosMs,
-                                bufferedMs = state.bufferedMs,
-                                durationMs = state.durationMs,
+                            PortraitProgressRow(
+                                progressFlow = controller.progressState,
+                                isDraggingSeek = isDraggingSeek,
+                                dragSeekTargetMs = dragSeekTargetMs,
                                 onSeekPreview = { target ->
                                     isDraggingSeek = true
                                     dragSeekTargetMs = target
@@ -786,341 +620,263 @@ fun CinemaPlayerScreen(
                                     controller.seekTo(target)
                                     isDraggingSeek = false
                                 },
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = formatClockMs(state.durationMs),
-                                color = Color.White.copy(alpha = 0.75f),
-                                fontSize = 12.sp,
+                                onToggleLandscape = onToggleLandscape,
+                                modifier = Modifier.align(Alignment.BottomCenter),
                             )
                         }
                     }
-                }
-            }
 
-            // Right slide-out Control Drawer
-            AnimatedVisibility(
-                visible = showControlDrawer,
-                modifier = Modifier.align(Alignment.CenterEnd),
-                enter = slideInHorizontally { it },
-                exit = slideOutHorizontally { it },
-            ) {
-                Surface(
-                    modifier = Modifier.fillMaxHeight().width(320.dp),
-                    color = Color(0xEB12151C),
-                    shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp),
-                ) {
-                    LazyColumn(
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = gestureOverlay != GestureOverlayState.Hidden,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
                         modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 18.dp, vertical = 16.dp)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = {},
-                            ),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                            .align(Alignment.TopCenter)
+                            .zIndex(12f)
+                            .padding(top = 48.dp),
                     ) {
-                        item {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("播放控制与偏好", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                Text(
-                                    text = "关闭",
-                                    color = accent,
-                                    fontSize = 13.sp,
-                                    modifier = Modifier.clickable { showControlDrawer = false },
-                                )
-                            }
+                        GestureCapsulePill(gestureOverlay)
+                    }
+                    state.toastMessage?.let { msg ->
+                        Surface(
+                            shape = CircleShape,
+                            color = KinoCinemaColors.HudGlassDark,
+                            border = BorderStroke(1.dp, KinoCinemaColors.HudBorder),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .zIndex(11f)
+                                .padding(top = if (gestureOverlay != GestureOverlayState.Hidden) 88.dp else 48.dp),
+                        ) {
+                            Text(msg, color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
                         }
+                    }
+                }
 
-                        item {
-                            DrawerSectionTitle("清晰度")
-                            Spacer(modifier = Modifier.height(8.dp))
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                state.qualityOptions.forEach { option ->
-                                    val selected = option.id == state.selectedQualityId
-                                    DrawerPillChip(
-                                        label = option.label,
-                                        selected = selected,
-                                        accent = accent,
-                                        onClick = {
-                                            showControlDrawer = false
-                                            controller.switchQuality(option)
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
-                        item {
-                            DrawerSectionTitle("播放速度")
-                            Spacer(modifier = Modifier.height(8.dp))
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f).forEach { spd ->
-                                    DrawerPillChip(
-                                        label = "${spd}x",
-                                        selected = abs(state.settings.speed - spd) < 0.01f,
-                                        accent = accent,
-                                        onClick = { controller.setSpeed(spd) },
-                                    )
-                                }
-                            }
-                        }
-
-                        item {
-                            DrawerSectionTitle("画面比例")
-                            Spacer(modifier = Modifier.height(8.dp))
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                AspectRatioMode.entries.forEach { mode ->
-                                    DrawerPillChip(
-                                        label = mode.label,
-                                        selected = state.settings.aspectRatio == mode,
-                                        accent = accent,
-                                        onClick = { controller.setAspectRatio(mode) },
-                                    )
-                                }
-                            }
-                        }
-
-                        item {
-                            DrawerSectionTitle("循环与定时")
-                            Spacer(modifier = Modifier.height(8.dp))
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                RepeatModeOption.entries.forEach { rpt ->
-                                    DrawerPillChip(
-                                        label = if (rpt == RepeatModeOption.OFF) "不循环" else rpt.label,
-                                        selected = state.settings.repeatMode == rpt,
-                                        accent = accent,
-                                        onClick = { controller.setRepeatMode(rpt) },
-                                    )
-                                }
-                                listOf(0, 15, 30, 60).forEach { mins ->
-                                    DrawerPillChip(
-                                        label = if (mins == 0) "不定时" else "${mins}分钟后关",
-                                        selected = state.settings.sleepTimerMinutes == mins && mins > 0,
-                                        accent = accent,
-                                        onClick = { controller.setSleepTimer(mins) },
-                                    )
-                                }
-                            }
-                        }
-
-                        item {
-                            DrawerSectionTitle("字幕轨道与样式")
-                            Spacer(modifier = Modifier.height(8.dp))
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                item {
-                                    DrawerPillChip(
-                                        label = "关闭字幕",
-                                        selected = state.selectedSubtitleUrl == null,
-                                        accent = accent,
-                                        onClick = { controller.selectSubtitle(null) },
-                                    )
-                                }
-                                items(state.subtitleOptions) { sub ->
-                                    DrawerPillChip(
-                                        label = sub.label,
-                                        selected = state.selectedSubtitleUrl == sub.url,
-                                        accent = accent,
-                                        onClick = { controller.selectSubtitle(sub.url) },
-                                    )
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Text("颜色", color = Color.White.copy(alpha = 0.75f), fontSize = 12.sp)
-                                listOf(0xFFFFFFFFL, 0xFFFFEB3BL, 0xFF60A5FAL, 0xFF82D99AL).forEach { hex ->
-                                    val selected = state.settings.subtitleStyle.textColorHex == hex
-                                    Box(
-                                        modifier = Modifier
-                                            .size(22.dp)
-                                            .clip(CircleShape)
-                                            .background(Color(hex))
-                                            .border(
-                                                if (selected) 2.dp else 1.dp,
-                                                if (selected) accent else Color.White.copy(alpha = 0.4f),
-                                                CircleShape,
-                                            )
-                                            .clickable { controller.updateSubtitleStyle { it.copy(textColorHex = hex) } },
-                                    )
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(6.dp))
-                            val sliderColors = SliderDefaults.sliderColors(
-                                foregroundColor = accent,
-                                backgroundColor = Color.White.copy(alpha = 0.25f),
-                                thumbColor = Color.White,
+                // ---------------- details
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = cleanPlayerTitle(state.title).ifBlank { "影院播放" },
+                                color = Color.White,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                lineHeight = 23.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("字号 ${state.settings.subtitleStyle.fontSizeSp.toInt()}sp", color = Color.White.copy(alpha = 0.75f), fontSize = 12.sp)
-                                Slider(
-                                    value = state.settings.subtitleStyle.fontSizeSp,
-                                    onValueChange = { sz -> controller.updateSubtitleStyle { it.copy(fontSizeSp = sz) } },
-                                    valueRange = 12f..28f,
-                                    colors = sliderColors,
-                                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
-                                )
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("背景 ${(state.settings.subtitleStyle.bgAlpha * 100).toInt()}%", color = Color.White.copy(alpha = 0.75f), fontSize = 12.sp)
-                                Slider(
-                                    value = state.settings.subtitleStyle.bgAlpha,
-                                    onValueChange = { alpha -> controller.updateSubtitleStyle { it.copy(bgAlpha = alpha) } },
-                                    valueRange = 0f..0.9f,
-                                    colors = sliderColors,
-                                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
-                                )
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("位置", color = Color.White.copy(alpha = 0.75f), fontSize = 12.sp)
-                                Slider(
-                                    value = state.settings.subtitleStyle.bottomPaddingFraction,
-                                    onValueChange = { frac -> controller.updateSubtitleStyle { it.copy(bottomPaddingFraction = frac) } },
-                                    valueRange = 0.03f..0.25f,
-                                    colors = sliderColors,
-                                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
-                                )
-                            }
+                            val meta = listOfNotNull(
+                                sourceHost.ifBlank { null },
+                                activeQuality,
+                                streamKind,
+                                kernelLabel,
+                            ).joinToString(" · ")
+                            Text(meta, color = PlayerHudColors.Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
-                }
-            }
 
-            // Tech Info Panel
-            AnimatedVisibility(
-                visible = showTechPanel,
-                modifier = Modifier.align(Alignment.CenterEnd),
-                enter = slideInHorizontally { it },
-                exit = slideOutHorizontally { it },
-            ) {
-                Surface(
-                    modifier = Modifier.fillMaxHeight().width(320.dp),
-                    color = Color(0xEB12151C),
-                    shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("媒体技术信息", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                            Text("关闭", color = accent, modifier = Modifier.clickable { showTechPanel = false })
+                    item {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            HudChip(label = activeQuality, onClick = { panel = PlayerPanel.QUALITY })
+                            val speedActive = abs(state.settings.speed - 1f) > 0.01f
+                            HudChip(
+                                label = if (speedActive) "倍速 ${formatSpeed(state.settings.speed)}" else "倍速",
+                                active = speedActive,
+                                onClick = { panel = PlayerPanel.SPEED },
+                            )
+                            val selSub = state.subtitleOptions.firstOrNull { it.url == state.selectedSubtitleUrl }
+                            HudChip(
+                                label = selSub?.let { "字幕 ${shortSubtitleLabel(it)}" } ?: "字幕",
+                                active = selSub != null,
+                                loading = state.subtitleLoadingUrl != null,
+                                leadingIcon = Icons.Rounded.ClosedCaption,
+                                onClick = { panel = PlayerPanel.SUBTITLE },
+                            )
+                            if (state.audioTrackOptions.size > 1) {
+                                val selAudio = state.audioTrackOptions.firstOrNull { it.id == state.selectedAudioTrackId }
+                                HudChip(
+                                    label = selAudio?.label?.take(6) ?: "音轨",
+                                    active = selAudio != null,
+                                    leadingIcon = Icons.Rounded.Audiotrack,
+                                    onClick = { panel = PlayerPanel.AUDIO },
+                                )
+                            }
+                            HudChip(label = state.settings.aspectRatio.label, onClick = { panel = PlayerPanel.MORE })
                         }
-                        TechInfoRow("视频分辨率", state.techInfo.resolution)
-                        TechInfoRow("视频编码", state.techInfo.videoMime)
-                        TechInfoRow(
-                            "视频解码方式",
-                            "${if (state.techInfo.videoHardwareAccel) "硬解码" else "软解码"} · ${state.techInfo.videoDecoder}",
-                        )
-                        TechInfoRow("帧率 / 码率", "${if (state.techInfo.frameRate > 0f) "${state.techInfo.frameRate} fps" else "—"} · ${formatBitrate(state.techInfo.bitrateBps)}")
-                        TechInfoRow("音频编码", state.techInfo.audioMime)
-                        TechInfoRow("声道 / 采样率", "${state.techInfo.audioChannels} ch · ${state.techInfo.audioSampleRateHz} Hz")
-                        TechInfoRow("音频解码器", state.techInfo.audioDecoder)
-                        TechInfoRow("播放内核", "AndroidX Media3 (ExoPlayer)")
                     }
-                }
-            }
-        }
 
-        // Miuix SuperDialog for DLNA Cast
-        SuperDialog(
-            show = showDlnaDialog,
-            title = "投屏到设备",
-            onDismissRequest = { showDlnaDialog.value = false },
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (state.isScanningDlna) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        CircularProgressIndicator(size = 18.dp, strokeWidth = 2.dp)
-                        Text("正在搜索附近设备…请确认电视与手机在同一 Wi-Fi", color = colorScheme.onSurfaceVariantSummary, fontSize = 13.sp)
+                    item {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ToolTile(Icons.Rounded.Download, "下载", Modifier.weight(1f), onOpenDownloader)
+                            ToolTile(Icons.Rounded.Headphones, "后台听", Modifier.weight(1f), onBackgroundAudio)
+                            ToolTile(Icons.Rounded.Cast, "投屏", Modifier.weight(1f), openCast)
+                            ToolTile(Icons.Rounded.CameraAlt, "截图", Modifier.weight(1f), captureScreenshot)
+                        }
                     }
-                } else if (state.dlnaDevices.isEmpty()) {
-                    Text("暂未发现 DLNA 设备，请确认电视端投屏功能已开启。", color = colorScheme.onSurfaceVariantSummary, fontSize = 13.sp)
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.height(160.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(state.dlnaDevices) { dev ->
-                            Card(
-                                modifier = Modifier.fillMaxWidth(),
-                                colors = CardDefaults.defaultColors(color = colorScheme.secondaryContainer),
-                                insideMargin = PaddingValues(12.dp),
-                                onClick = {
-                                    showDlnaDialog.value = false
-                                    controller.castToDlna(dev)
-                                },
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Rounded.Tv, contentDescription = null, tint = colorScheme.primary)
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Text(dev.friendlyName, color = colorScheme.onSurface, fontWeight = FontWeight.Medium)
+
+                    if (detectedSources.isNotEmpty()) {
+                        item { PanelSectionLabel("页面中的其他视频 · ${detectedSources.size}") }
+                        item {
+                            PanelCard {
+                                detectedSources.forEach { src ->
+                                    val isCurrent = src.url == currentSourceUrl
+                                    val isAd = isAdSource(src)
+                                    SourceRow(
+                                        media = src,
+                                        isCurrent = isCurrent,
+                                        isAd = isAd,
+                                        onClick = { if (!isCurrent) onPlayDetectedSource(src) },
+                                    )
                                 }
                             }
                         }
                     }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    TextButton(
-                        text = "取消",
-                        onClick = { showDlnaDialog.value = false },
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(
-                        text = "重新扫描",
-                        onClick = { controller.scanDlnaDevices() },
-                        colors = ButtonDefaults.textButtonColorsPrimary(),
-                        modifier = Modifier.weight(1f),
-                    )
+
+                    item(key = "offline_section") {
+                        OfflineCompletedSection(
+                            currentTitle = state.title,
+                            onPlayLocal = onPlayLocal,
+                        )
+                    }
                 }
             }
+
+            PlayerPanelHost(panel = panel, onDismiss = { panel = PlayerPanel.NONE }) { p ->
+                PlayerPanelContent(p, model) { panel = PlayerPanel.NONE }
+            }
         }
+    }
+
+    if (showDlnaSheet && !isLandscape && !isInPipMode) {
+        DlnaCastModalSheet(
+            dlnaDevices = state.dlnaDevices,
+            isScanningDlna = state.isScanningDlna,
+            onDismiss = { showDlnaSheet = false },
+            onSelectDevice = { device ->
+                controller.castToDlna(device)
+                showDlnaSheet = false
+            },
+        )
     }
 }
 
 @Composable
-private fun PlayerMenuRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
+private fun SourceRow(
+    media: DetectedMedia,
+    isCurrent: Boolean,
+    isAd: Boolean,
     onClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 11.dp),
+            .padding(horizontal = 12.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-        Text(label, color = Color.White, fontSize = 13.sp)
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(if (isCurrent) PlayerHudColors.AccentBright else Color.Transparent),
+        )
+        val dur = if (media.durationSec > 0.0) formatClockMs((media.durationSec * 1000).toLong()) else null
+        val quality = qualityTierLabel(media.videoWidth, media.videoHeight)
+        val desc = listOfNotNull(
+            if (isAd) "疑似广告" else "视频",
+            media.kind.name,
+            quality,
+            dur,
+        ).joinToString(" · ")
+        Text(
+            text = desc,
+            color = if (isAd) PlayerHudColors.Dim else Color.White,
+            fontSize = 13.sp,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        when {
+            isCurrent -> Text("播放中", color = PlayerHudColors.ActiveText, fontSize = 11.sp)
+            isAd -> Text(
+                "广告",
+                color = PlayerHudColors.Warn,
+                fontSize = 10.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(PlayerHudColors.Warn.copy(alpha = 0.15f))
+                    .padding(horizontal = 5.dp, vertical = 1.dp),
+            )
+            else -> Text("播放", color = PlayerHudColors.Dim, fontSize = 11.sp)
+        }
+    }
+}
+
+@Composable
+internal fun DlnaCastModalSheet(
+    dlnaDevices: List<DlnaDevice>,
+    isScanningDlna: Boolean,
+    onDismiss: () -> Unit,
+    onSelectDevice: (DlnaDevice) -> Unit,
+) {
+    KinoModalBottomSheet(
+        onDismiss = onDismiss,
+        title = "无线投屏 (DLNA)",
+        subtitle = if (isScanningDlna) "正在扫描局域网电视与投影设备…" else "发现 ${dlnaDevices.size} 台可用设备",
+    ) { hide ->
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (isScanningDlna) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 20.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text("搜索局域网设备中…", fontSize = 13.sp)
+                }
+            } else if (dlnaDevices.isEmpty()) {
+                Text(
+                    text = "未发现 DLNA 设备，请确保手机与电视连接在同一 Wi-Fi 下。",
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(vertical = 10.dp),
+                )
+            } else {
+                dlnaDevices.forEach { device ->
+                    Surface(
+                        onClick = {
+                            hide()
+                            onSelectDevice(device)
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        color = KinoCinemaColors.Surface,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(Icons.Rounded.Tv, contentDescription = null, tint = KinoCinemaColors.Accent)
+                            Text(device.friendlyName, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1133,278 +889,117 @@ internal fun CinemaSeekBar(
     onSeekCommit: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var dragging by remember { mutableStateOf(false) }
-    var dragFrac by remember { mutableFloatStateOf(0f) }
+    val safeDur = durationMs.coerceAtLeast(1L)
+    val playFrac = (positionMs.toFloat() / safeDur).coerceIn(0f, 1f)
+    val bufFrac = (bufferedMs.toFloat() / safeDur).coerceIn(playFrac, 1f)
+    var dragMs by remember { mutableLongStateOf(positionMs) }
 
-    val activeFrac = if (dragging) {
-        dragFrac
-    } else if (durationMs > 0L) {
-        (positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
-    } else 0f
-
-    val bufferedFrac = if (durationMs > 0L) {
-        (bufferedMs.toFloat() / durationMs).coerceIn(0f, 1f)
-    } else 0f
-
-    BoxWithConstraints(
+    Box(
         modifier = modifier
-            .height(26.dp)
+            .height(24.dp)
             .pointerInput(durationMs) {
                 detectTapGestures { offset ->
-                    if (durationMs <= 0L) return@detectTapGestures
                     val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                    onSeekCommit((frac * durationMs).toLong())
+                    onSeekCommit((frac * safeDur).toLong())
                 }
             }
             .pointerInput(durationMs) {
                 detectHorizontalDragGestures(
                     onDragStart = { offset ->
-                        if (durationMs <= 0L) return@detectHorizontalDragGestures
-                        dragging = true
-                        dragFrac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        onSeekPreview((dragFrac * durationMs).toLong())
-                    },
-                    onDragEnd = {
-                        if (dragging && durationMs > 0L) {
-                            onSeekCommit((dragFrac * durationMs).toLong())
-                        }
-                        dragging = false
-                    },
-                    onDragCancel = {
-                        dragging = false
+                        val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        dragMs = (frac * safeDur).toLong()
+                        onSeekPreview(dragMs)
                     },
                     onHorizontalDrag = { change, _ ->
-                        if (!dragging || durationMs <= 0L) return@detectHorizontalDragGestures
                         change.consume()
-                        dragFrac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        onSeekPreview((dragFrac * durationMs).toLong())
+                        val frac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        dragMs = (frac * safeDur).toLong()
+                        onSeekPreview(dragMs)
                     },
+                    onDragEnd = { onSeekCommit(dragMs) },
                 )
             },
         contentAlignment = Alignment.CenterStart,
     ) {
-        val density = LocalDensity.current
-        val trackWidthPx = with(density) { maxWidth.toPx() }
-        val thumbSize = if (dragging) 13.dp else 10.dp
-        val thumbRadiusPx = with(density) { (thumbSize / 2).toPx() }
-        val thumbX = ((trackWidthPx * activeFrac) - thumbRadiusPx).roundToInt().coerceIn(0, (trackWidthPx - thumbRadiusPx * 2).roundToInt().coerceAtLeast(0))
-
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(3.5.dp)
-                .clip(RoundedCornerShape(2.dp))
-                .background(Color.White.copy(alpha = 0.25f)),
+                .height(3.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.20f)),
         ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(bufferedFrac)
+                    .fillMaxWidth(bufFrac)
                     .fillMaxHeight()
-                    .background(Color.White.copy(alpha = 0.45f)),
+                    .background(KinoCinemaColors.BufferTrack),
             )
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(activeFrac)
+                    .fillMaxWidth(playFrac)
                     .fillMaxHeight()
+                    .background(PlayerHudColors.AccentBright),
+            )
+        }
+        androidx.compose.foundation.layout.BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .padding(start = (maxWidth - 12.dp) * playFrac)
+                    .size(12.dp)
+                    .clip(CircleShape)
                     .background(Color.White),
             )
         }
-
-        Box(
-            modifier = Modifier
-                .offset { IntOffset(thumbX, 0) }
-                .size(thumbSize)
-                .clip(CircleShape)
-                .background(Color.White),
-        )
-    }
-}
-
-@Composable
-internal fun DrawerSectionTitle(text: String) {
-    Text(
-        text = text,
-        color = Color.White.copy(alpha = 0.6f),
-        fontSize = 12.sp,
-        fontWeight = FontWeight.Medium,
-    )
-}
-
-@Composable
-internal fun DrawerPillChip(
-    label: String,
-    selected: Boolean,
-    accent: Color,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (selected) accent else Color(0xFF232834))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (selected) {
-            Icon(MiuixIcons.Basic.Check, null, tint = Color.White, modifier = Modifier.size(14.dp))
-            Spacer(modifier = Modifier.width(4.dp))
-        }
-        Text(
-            text = label,
-            color = Color.White,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-        )
     }
 }
 
 @Composable
 internal fun GestureCapsulePill(state: GestureOverlayState) {
-    Surface(shape = RoundedCornerShape(18.dp), color = Color(0xD814171E)) {
-        when (state) {
-            is GestureOverlayState.Brightness -> {
-                Row(
-                    modifier = Modifier.width(196.dp).padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(Icons.Rounded.BrightnessHigh, null, tint = Color.White, modifier = Modifier.size(17.dp))
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(Color.White.copy(alpha = 0.25f)),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth((state.percent / 100f).coerceIn(0f, 1f))
-                                .fillMaxHeight()
-                                .background(Color.White),
-                        )
-                    }
-                    Text("${state.percent}%", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    Surface(
+        shape = CircleShape,
+        color = Color(0xE610131B),
+        shadowElevation = 6.dp,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (state is GestureOverlayState.SpeedBoost) KinoCinemaColors.Accent.copy(alpha = 0.65f) else KinoCinemaColors.HudBorder,
+        ),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            when (state) {
+                is GestureOverlayState.SpeedBoost -> {
+                    Icon(Icons.Rounded.FastForward, contentDescription = null, tint = KinoCinemaColors.Accent, modifier = Modifier.size(16.dp))
+                    Text("长按 ${state.speed}x 倍速中", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
-            }
-            is GestureOverlayState.Volume -> {
-                Row(
-                    modifier = Modifier.width(196.dp).padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.VolumeUp, null, tint = Color.White, modifier = Modifier.size(17.dp))
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(Color.White.copy(alpha = 0.25f)),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth((state.percent / 100f).coerceIn(0f, 1f))
-                                .fillMaxHeight()
-                                .background(Color.White),
-                        )
-                    }
-                    Text("${state.percent}%", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                is GestureOverlayState.Brightness -> {
+                    Icon(Icons.Rounded.BrightnessHigh, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                    Text("亮度 ${state.percent}%", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
-            }
-            is GestureOverlayState.Seek -> {
-                Column(
-                    modifier = Modifier.width(210.dp).padding(horizontal = 14.dp, vertical = 9.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(Icons.Rounded.FastForward, null, tint = Color.White, modifier = Modifier.size(16.dp))
-                        val deltaSec = state.deltaMs / 1000L
-                        val sign = if (deltaSec >= 0) "+" else ""
-                        Text(
-                            text = "${formatClockMs(state.targetMs)} / ${formatClockMs(state.durationMs)} ($sign${deltaSec}s)",
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
-                    val frac = if (state.durationMs > 0L) (state.targetMs.toFloat() / state.durationMs).coerceIn(0f, 1f) else 0f
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(Color.White.copy(alpha = 0.25f)),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(frac)
-                                .fillMaxHeight()
-                                .background(Color.White),
-                        )
-                    }
+                is GestureOverlayState.Volume -> {
+                    Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                    Text("音量 ${state.percent}%", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
-            }
-            is GestureOverlayState.SpeedBoost -> {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(Icons.Rounded.Speed, null, tint = Color.White, modifier = Modifier.size(17.dp))
-                    Text("倍速 ${state.speed}x 播放中", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                is GestureOverlayState.Seek -> {
+                    val sign = if (state.deltaMs >= 0) "+" else "-"
+                    val deltaSec = abs(state.deltaMs) / 1000
+                    Text(
+                        text = "${formatClockMs(state.targetMs)} ($sign${deltaSec}s)",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
+                GestureOverlayState.Hidden -> Unit
             }
-            GestureOverlayState.Hidden -> Unit
         }
     }
 }
 
-@Composable
-private fun TechInfoRow(label: String, value: String) {
-    Column {
-        Text(label, color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
-        Text(value, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-    }
-}
-
-internal fun resolveDisplayQualityLabel(optionLabel: String, resolution: String): String {
-    val isGeneric = optionLabel.isBlank() ||
-        optionLabel in setOf("高清", "默认", "默认画质", "MP4 原流", "原画 HLS", "原画 DASH", "WebM 原流")
-    if (!isGeneric) return optionLabel
-    val parts = resolution.split("×").mapNotNull { it.trim().toIntOrNull() }
-    if (parts.size == 2) {
-        val w = parts[0]
-        val h = parts[1]
-        return when {
-            h >= 2160 || w >= 3840 -> "4K"
-            h >= 1440 || w >= 2560 -> "2K"
-            h >= 1080 || w >= 1920 -> "1080p"
-            h >= 720 || w >= 1280 -> "720p"
-            h >= 480 -> "480p"
-            h > 0 -> "${h}p"
-            else -> "高清"
-        }
-    }
-    return optionLabel.ifBlank { "高清" }
-}
-
-private fun buildTechSubtitleLine(info: com.zweb.browser.model.MediaTechInfo): String {
-    val parts = mutableListOf<String>()
-    if (info.resolution != "—") parts.add(info.resolution)
-    if (info.frameRate > 0f) parts.add("${info.frameRate.toInt()}fps")
-    if (info.videoMime != "—") parts.add(info.videoMime)
-    return parts.joinToString(" · ")
-}
-
-internal fun readBatteryPercent(context: Context): Int {
-    val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-    val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-    val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-    return if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt() else 100
-}
+internal fun currentClock(): String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
 
 internal fun formatClockMs(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)
@@ -1415,17 +1010,71 @@ internal fun formatClockMs(ms: Long): String {
     else String.format(Locale.US, "%02d:%02d", m, s)
 }
 
-private fun formatNetworkSpeed(bytesPerSec: Long): String {
-    if (bytesPerSec <= 0L) return "0 KB/s"
-    val kb = bytesPerSec / 1024.0
-    return if (kb >= 1024.0) String.format(Locale.US, "%.1f MB/s", kb / 1024.0)
-    else String.format(Locale.US, "%.1f KB/s", kb)
+internal fun resolveDisplayQualityLabel(label: String, resolution: String): String {
+    // Prefer the real decoded/rendered size ("854 × 363" → 480P) over the sniffed variant label,
+    // which for web fullscreen was the highest variant and showed e.g. "2K" for a 480P stream.
+    val parts = resolution.split('×', 'x', 'X').map { it.trim().toIntOrNull() ?: 0 }
+    if (parts.size == 2) {
+        qualityTierLabel(parts[0], parts[1])?.let { return it }
+    }
+    return normalizeQualityLabel(label)
 }
 
-private fun formatBitrate(bps: Long): String {
-    if (bps <= 0L) return "—"
-    return String.format(Locale.US, "%.2f Mbps", bps / 1_000_000.0)
+@Composable
+private fun PortraitProgressRow(
+    progressFlow: StateFlow<PlaybackProgressState>,
+    isDraggingSeek: Boolean,
+    dragSeekTargetMs: Long,
+    onSeekPreview: (Long) -> Unit,
+    onSeekCommit: (Long) -> Unit,
+    onToggleLandscape: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val prog by progressFlow.collectAsState()
+    val shownPosMs = if (isDraggingSeek) dragSeekTargetMs else prog.positionMs
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xB3000000))))
+            .padding(start = 12.dp, end = 2.dp, top = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(formatClockMs(shownPosMs), color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+        CinemaSeekBar(
+            positionMs = shownPosMs,
+            bufferedMs = prog.bufferedMs,
+            durationMs = prog.durationMs,
+            onSeekPreview = onSeekPreview,
+            onSeekCommit = onSeekCommit,
+            modifier = Modifier.weight(1f),
+        )
+        Text(formatClockMs(prog.durationMs), color = Color.White.copy(alpha = 0.75f), fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+        HudIconButton(Icons.Rounded.Fullscreen, "全屏", onToggleLandscape, iconSize = 22.dp)
+    }
 }
 
-internal fun currentClock(): String =
-    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+@Composable
+private fun OfflineCompletedSection(
+    currentTitle: String,
+    onPlayLocal: (String, String) -> Unit,
+) {
+    val downloadTasks by MediaDownloadService.tasks.collectAsState()
+    val completedOffline = remember(downloadTasks) {
+        downloadTasks.filter { it.state == DownloadTaskState.COMPLETED }
+    }
+    if (completedOffline.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        PanelSectionLabel("已离线 · ${completedOffline.size}")
+        PanelCard {
+            completedOffline.forEach { task ->
+                PanelRadioRow(
+                    title = task.title,
+                    meta = task.playlistGroup.ifBlank { null },
+                    selected = task.title == currentTitle,
+                    onClick = { onPlayLocal(task.outputPath, task.title) },
+                )
+            }
+        }
+    }
+}

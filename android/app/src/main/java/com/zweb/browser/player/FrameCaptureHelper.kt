@@ -10,24 +10,43 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.view.PixelCopy
 import android.view.SurfaceView
+import android.view.TextureView
+import android.view.View
 import java.io.File
 import java.io.FileOutputStream
 
 object FrameCaptureHelper {
     fun captureAndSave(
         context: Context,
-        surfaceView: SurfaceView?,
+        surfaceView: View?,
         onResult: (Boolean, String) -> Unit,
     ) {
         if (surfaceView == null || surfaceView.width <= 0 || surfaceView.height <= 0) {
             onResult(false, "当前画面不可截图")
             return
         }
-        val bitmap = Bitmap.createBitmap(surfaceView.width, surfaceView.height, Bitmap.Config.ARGB_8888)
+        if (surfaceView is TextureView) {
+            val bitmap = runCatching { surfaceView.bitmap }.getOrNull()
+            if (bitmap == null) {
+                onResult(false, "当前画面不可截图")
+                return
+            }
+            val saved = saveBitmapToPictures(context, bitmap)
+            bitmap.recycle()
+            if (saved != null) onResult(true, "截图已保存")
+            else onResult(false, "截图保存失败")
+            return
+        }
+        val targetSurface = surfaceView as? SurfaceView
+        if (targetSurface == null) {
+            onResult(false, "当前画面不可截图")
+            return
+        }
+        val bitmap = Bitmap.createBitmap(targetSurface.width, targetSurface.height, Bitmap.Config.ARGB_8888)
         val handler = Handler(Looper.getMainLooper())
         try {
             PixelCopy.request(
-                surfaceView,
+                targetSurface,
                 bitmap,
                 { copyResult ->
                     if (copyResult == PixelCopy.SUCCESS) {

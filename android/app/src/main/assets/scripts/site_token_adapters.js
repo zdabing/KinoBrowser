@@ -6,11 +6,16 @@
     const leaseApi = window.ZBrowserTokenLease;
     if (!leaseApi) return;
 
-    // 1. Generic Query-Expiry Observer (watches expires= or exp= on sniffed stream URLs)
+    // 1. Generic Query-Expiry Observer (watches expires=/exp=/hdnts on sniffed stream URLs)
     function extractExpiryMs(rawUrl) {
         try {
             const u = new URL(rawUrl, window.location.href);
-            const raw = u.searchParams.get('expires') || u.searchParams.get('exp');
+            let raw = u.searchParams.get('expires') || u.searchParams.get('exp');
+            if (!raw) {
+                const hdnts = u.searchParams.get('hdnts') || '';
+                const m = hdnts.match(/(?:^|~)exp=(\d+)/i);
+                if (m) raw = m[1];
+            }
             if (!raw) return 0;
             const n = Number(raw);
             if (!Number.isFinite(n) || n <= 0) return 0;
@@ -20,20 +25,7 @@
         }
     }
 
-    let lastObservedUrl = '';
-    leaseApi.registerAdapter({
-        matches: function () { return Boolean(lastObservedUrl); },
-        refresh: async function () {
-            if (!lastObservedUrl) return null;
-            return {
-                streamUrl: lastObservedUrl,
-                expiresAtMs: extractExpiryMs(lastObservedUrl),
-                pageUrl: window.location.href
-            };
-        }
-    });
-
-    // Hook fetch to notice signed playlist responses carrying expires/exp
+    // Hook fetch to notice signed playlist responses carrying expires/exp/hdnts
     try {
         const origFetch = window.fetch;
         if (typeof origFetch === 'function') {
@@ -43,7 +35,6 @@
                     if (url && /\.(m3u8|mpd)(\?|$)/i.test(url)) {
                         const expMs = extractExpiryMs(url);
                         if (expMs > Date.now()) {
-                            lastObservedUrl = url;
                             leaseApi.reportLease(url, expMs);
                         }
                     }
@@ -122,6 +113,7 @@
     }
 
     leaseApi.registerAdapter({
+        priority: 100,
         matches: function () { return Boolean(playerCfg && playerCfg.apiSecret); },
         refresh: refreshSignedPlayerToken
     });
@@ -129,33 +121,44 @@
     try {
         const existing = Object.getOwnPropertyDescriptor(window, 'createPlayer');
         if (!existing || existing.configurable) {
-            let originalCreatePlayer = window.createPlayer;
+            const prevGetter = existing && existing.get;
+            const prevSetter = existing && existing.set;
+            let originalCreatePlayer = prevGetter ? undefined : window.createPlayer;
+            function wrapForLease(fn) {
+                if (typeof fn !== 'function' || fn.__zbLeaseWrapped) return fn;
+                const wrapped = function (options) {
+                    if (options && typeof options === 'object') {
+                        playerCfg = options;
+                        const initialUrl = options.initialSignedUrl || options.signedUrl || options.m3u8Url;
+                        if (initialUrl && options.initialToken && options.initialExpires) {
+                            const full = leaseApi.applyTokenParams(initialUrl, {
+                                token: options.initialToken,
+                                expires: options.initialExpires,
+                                tokenPath: options.initialTokenPath
+                            });
+                            activeSignedUrl = full;
+                            leaseApi.reportLease(full, Number(options.initialExpires) * 1000);
+                        } else if (initialUrl) {
+                            activeSignedUrl = new URL(initialUrl, window.location.href).href;
+                            leaseApi.reportLease(activeSignedUrl, extractExpiryMs(activeSignedUrl));
+                        }
+                    }
+                    return fn.apply(this, arguments);
+                };
+                try { Object.defineProperty(wrapped, '__zbLeaseWrapped', { value: true, configurable: true }); } catch (_) {}
+                return wrapped;
+            }
             Object.defineProperty(window, 'createPlayer', {
                 configurable: true,
+                enumerable: true,
                 get: function () {
-                    if (typeof originalCreatePlayer !== 'function') return originalCreatePlayer;
-                    return function (options) {
-                        if (options && typeof options === 'object') {
-                            playerCfg = options;
-                            const initialUrl = options.initialSignedUrl || options.signedUrl || options.m3u8Url;
-                            if (initialUrl && options.initialToken && options.initialExpires) {
-                                const full = leaseApi.applyTokenParams(initialUrl, {
-                                    token: options.initialToken,
-                                    expires: options.initialExpires,
-                                    tokenPath: options.initialTokenPath
-                                });
-                                activeSignedUrl = full;
-                                leaseApi.reportLease(full, Number(options.initialExpires) * 1000);
-                            } else if (initialUrl) {
-                                activeSignedUrl = new URL(initialUrl, window.location.href).href;
-                                leaseApi.reportLease(activeSignedUrl, extractExpiryMs(activeSignedUrl));
-                            }
-                        }
-                        return originalCreatePlayer.apply(this, arguments);
-                    };
+                    const base = prevGetter ? prevGetter.call(window) : originalCreatePlayer;
+                    return typeof base === 'function' ? wrapForLease(base) : base;
                 },
                 set: function (fn) {
-                    originalCreatePlayer = fn;
+                    const next = typeof fn === 'function' ? wrapForLease(fn) : fn;
+                    if (prevSetter) prevSetter.call(window, next);
+                    else originalCreatePlayer = next;
                 }
             });
         }

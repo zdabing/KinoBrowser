@@ -3,25 +3,41 @@ package com.zweb.browser.data
 import android.content.Context
 import com.zweb.browser.bridge.CoreBridge
 import com.zweb.browser.model.BookmarkItem
+import com.zweb.browser.model.BrowserTab
 import com.zweb.browser.model.HistoryEntry
 import com.zweb.browser.model.OmniboxSuggestion
 import com.zweb.browser.model.PrivacyShieldConfig
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import uniffi.zbrowser_core.BookmarkRecord
 
 @Serializable
-data class ZBackupBundle(
-    val version: Int = 1,
-    val bookmarks: List<BookmarkItem> = emptyList(),
-    val privacy: PrivacyShieldConfig = PrivacyShieldConfig(),
-    val customSearchEngines: List<Pair<String, String>> = emptyList(),
+data class PersistedTab(
+    val id: String,
+    val url: String,
+    val title: String,
+)
+
+@Serializable
+data class PersistedTabSession(
+    val tabs: List<PersistedTab> = emptyList(),
+    val activeIndex: Int = 0,
 )
 
 class BrowserRepository(context: Context) {
@@ -34,6 +50,7 @@ class BrowserRepository(context: Context) {
     private val bookmarksFile = File(appContext.filesDir, "bookmarks.json")
     private val historyFile = File(appContext.filesDir, "history.json")
     private val privacyFile = File(appContext.filesDir, "privacy_config.json")
+    private val tabsSessionFile = File(appContext.filesDir, "tabs_session.json")
 
     private val _bookmarks = MutableStateFlow<List<BookmarkItem>>(emptyList())
     val bookmarks: StateFlow<List<BookmarkItem>> = _bookmarks.asStateFlow()
@@ -44,16 +61,90 @@ class BrowserRepository(context: Context) {
     private val _privacyConfig = MutableStateFlow(PrivacyShieldConfig())
     val privacyConfig: StateFlow<PrivacyShieldConfig> = _privacyConfig.asStateFlow()
 
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val initialLoadDeferred = CompletableDeferred<Unit>()
+    private val pendingBlockedAds = AtomicInteger(0)
+    private val pendingBlockedPopups = AtomicInteger(0)
+    private val pendingBlockedTrackers = AtomicInteger(0)
+    @Volatile
+    private var counterBatchJob: Job? = null
+    @Volatile
+    private var privacyFlushJob: Job? = null
+    @Volatile
+    private var historyFlushJob: Job? = null
+    @Volatile
+    private var bookmarksFlushJob: Job? = null
+    @Volatile
+    private var tabsFlushJob: Job? = null
+
+    @Volatile
+    private var bookmarksDirty = false
+    @Volatile
+    private var historyDirty = false
+    @Volatile
+    private var privacyDirty = false
+    @Volatile
+    private var pendingTabSession: PersistedTabSession? = null
+    @Volatile
+    var restoredTabSession: PersistedTabSession? = null
+        private set
+    private val fileWriteLock = Any()
+
     init {
-        loadAll()
+        ioScope.launch {
+            try {
+                loadAll()
+            } finally {
+                initialLoadDeferred.complete(Unit)
+            }
+        }
+    }
+
+    suspend fun awaitInitialLoad() {
+        initialLoadDeferred.await()
+    }
+
+    private fun writeFileAtomic(target: File, content: String) {
+        synchronized(fileWriteLock) {
+            val tmp = File(target.parentFile, "${target.name}.${System.nanoTime()}.tmp")
+            tmp.writeText(content)
+            if (!tmp.renameTo(target)) {
+                target.writeText(content)
+                tmp.delete()
+            }
+        }
+    }
+
+    fun flushNow() {
+        flushCounterIncrements()
+        bookmarksFlushJob?.cancel()
+        historyFlushJob?.cancel()
+        privacyFlushJob?.cancel()
+        tabsFlushJob?.cancel()
+        val flushBookmarks = bookmarksDirty
+        val flushHistory = historyDirty
+        val flushPrivacy = privacyDirty
+        val flushTabs = pendingTabSession
+        if (!flushBookmarks && !flushHistory && !flushPrivacy && flushTabs == null) return
+        bookmarksDirty = false
+        historyDirty = false
+        privacyDirty = false
+        pendingTabSession = null
+        ioScope.launch {
+            if (flushBookmarks) runCatching { writeFileAtomic(bookmarksFile, json.encodeToString(_bookmarks.value)) }
+            if (flushHistory) runCatching { writeFileAtomic(historyFile, json.encodeToString(_history.value)) }
+            if (flushPrivacy) runCatching { writeFileAtomic(privacyFile, json.encodeToString(_privacyConfig.value)) }
+            if (flushTabs != null) runCatching { writeFileAtomic(tabsSessionFile, json.encodeToString(flushTabs)) }
+        }
     }
 
     private fun loadAll() {
-        _bookmarks.value = if (bookmarksFile.exists()) {
+        val loadedBookmarks = if (bookmarksFile.exists()) {
             runCatching { json.decodeFromString<List<BookmarkItem>>(bookmarksFile.readText()) }.getOrNull()
         } else {
             null
-        } ?: defaultBookmarks().also { saveBookmarks(it) }
+        }
+        _bookmarks.value = loadedBookmarks ?: emptyList()
 
         _history.value = if (historyFile.exists()) {
             runCatching { json.decodeFromString<List<HistoryEntry>>(historyFile.readText()) }.getOrDefault(emptyList())
@@ -66,39 +157,86 @@ class BrowserRepository(context: Context) {
         } else {
             PrivacyShieldConfig()
         }
+
+        restoredTabSession = if (tabsSessionFile.exists()) {
+            runCatching { json.decodeFromString<PersistedTabSession>(tabsSessionFile.readText()) }.getOrNull()
+        } else {
+            null
+        }
     }
 
-    private fun defaultBookmarks(): List<BookmarkItem> = listOf(
-        BookmarkItem("bm_yt", "YouTube", "https://m.youtube.com", "视频", pinnedToHome = true),
-        BookmarkItem("bm_bili", "Bilibili", "https://m.bilibili.com", "视频", pinnedToHome = true),
-        BookmarkItem("bm_gh", "GitHub", "https://github.com", "开发", pinnedToHome = true),
-        BookmarkItem("bm_amo", "Firefox 扩展商店", "https://addons.mozilla.org/zh-CN/android/", "扩展", pinnedToHome = true),
-    )
+    fun saveTabSession(tabs: List<BrowserTab>, activeIndex: Int) {
+        val activeId = tabs.getOrNull(activeIndex)?.id
+        val normalTabs = tabs.filter { !it.isIncognito }.map { tab ->
+            PersistedTab(
+                id = tab.id,
+                url = tab.url,
+                title = tab.title,
+            )
+        }
+        val mappedActiveIdx = if (normalTabs.isEmpty()) {
+            0
+        } else {
+            normalTabs.indexOfFirst { it.id == activeId }.let { idx ->
+                if (idx >= 0) idx else activeIndex.coerceIn(0, normalTabs.lastIndex)
+            }
+        }
+        val snapshot = PersistedTabSession(tabs = normalTabs, activeIndex = mappedActiveIdx)
+        pendingTabSession = snapshot
+        tabsFlushJob?.cancel()
+        tabsFlushJob = ioScope.launch {
+            delay(350L)
+            val toWrite = pendingTabSession ?: return@launch
+            pendingTabSession = null
+            runCatching { writeFileAtomic(tabsSessionFile, json.encodeToString(toWrite)) }
+        }
+    }
 
-    @Synchronized
     private fun saveBookmarks(list: List<BookmarkItem>) {
         _bookmarks.value = list
-        runCatching { bookmarksFile.writeText(json.encodeToString(list)) }
+        bookmarksDirty = true
+        bookmarksFlushJob?.cancel()
+        bookmarksFlushJob = ioScope.launch {
+            delay(250L)
+            bookmarksDirty = false
+            runCatching { writeFileAtomic(bookmarksFile, json.encodeToString(_bookmarks.value)) }
+        }
     }
 
-    @Synchronized
     private fun saveHistory(list: List<HistoryEntry>) {
         _history.value = list
-        runCatching { historyFile.writeText(json.encodeToString(list)) }
+        historyDirty = true
+        historyFlushJob?.cancel()
+        historyFlushJob = ioScope.launch {
+            delay(500L)
+            historyDirty = false
+            runCatching { writeFileAtomic(historyFile, json.encodeToString(_history.value)) }
+        }
     }
 
-    @Synchronized
     private fun savePrivacy(cfg: PrivacyShieldConfig) {
         _privacyConfig.value = cfg
-        runCatching { privacyFile.writeText(json.encodeToString(cfg)) }
+        privacyDirty = true
+        schedulePrivacyFlush()
+    }
+
+    private fun schedulePrivacyFlush() {
+        privacyDirty = true
+        if (privacyFlushJob?.isActive == true) return
+        privacyFlushJob = ioScope.launch {
+            delay(600L)
+            privacyDirty = false
+            runCatching { writeFileAtomic(privacyFile, json.encodeToString(_privacyConfig.value)) }
+        }
     }
 
     fun isBookmarked(url: String): Boolean =
-        url.isNotBlank() && url != "about:blank" && _bookmarks.value.any { it.url == url }
+        isUrlBookmarked(url, _bookmarks.value)
 
     fun toggleBookmark(title: String, url: String, folder: String = "默认书签"): Boolean {
-        if (url.isBlank() || url == "about:blank") return false
-        val existing = _bookmarks.value.firstOrNull { it.url == url }
+        val key = normalizeBookmarkUrl(url)
+        if (key.isEmpty()) return false
+        val existing = _bookmarks.value.firstOrNull { normalizeBookmarkUrl(it.url) == key }
         return if (existing != null) {
             saveBookmarks(_bookmarks.value.filterNot { it.id == existing.id })
             false
@@ -118,6 +256,11 @@ class BrowserRepository(context: Context) {
         saveBookmarks(_bookmarks.value.map { if (it.id == id) it.copy(pinnedToHome = !it.pinnedToHome) else it })
     }
 
+    fun updateBookmarkFolder(id: String, folder: String) {
+        val clean = folder.trim().ifBlank { "默认书签" }
+        saveBookmarks(_bookmarks.value.map { if (it.id == id) it.copy(folder = clean) else it })
+    }
+
     fun deleteBookmark(id: String) {
         saveBookmarks(_bookmarks.value.filterNot { it.id == id })
     }
@@ -125,7 +268,7 @@ class BrowserRepository(context: Context) {
     fun addCustomShortcut(title: String, rawUrl: String) {
         val trimmedUrl = rawUrl.trim()
         if (trimmedUrl.isEmpty()) return
-        val normalized = if (trimmedUrl.startsWith("http://") || trimmedUrl.startsWith("https://")) trimmedUrl else "https://$trimmedUrl"
+        val normalized = com.zweb.browser.browser.MediaSniffRules.normalizeShortcutUrl(trimmedUrl)
         val hostTitle = runCatching { android.net.Uri.parse(normalized).host.orEmpty().removePrefix("www.") }.getOrDefault("")
         val item = BookmarkItem(
             id = UUID.randomUUID().toString(),
@@ -140,8 +283,8 @@ class BrowserRepository(context: Context) {
     fun importNetscapeHtml(html: String): Int {
         val parsed = CoreBridge.parseBookmarksHtml(html)
         if (parsed.isEmpty()) return 0
-        val existingUrls = _bookmarks.value.map { it.url }.toHashSet()
-        val added = parsed.filterNot { existingUrls.contains(it.url) }.map { rec ->
+        val existingUrls = _bookmarks.value.map { normalizeBookmarkUrl(it.url) }.toHashSet()
+        val added = parsed.filterNot { normalizeBookmarkUrl(it.url) in existingUrls }.map { rec ->
             BookmarkItem(
                 id = UUID.randomUUID().toString(),
                 title = rec.title,
@@ -170,7 +313,7 @@ class BrowserRepository(context: Context) {
     }
 
     fun recordHistory(title: String, url: String, isIncognito: Boolean) {
-        if (isIncognito || url.isBlank() || url == "about:blank" || url.startsWith("moz-extension:")) return
+        if (isIncognito || url.isBlank() || url == "about:blank") return
         val now = System.currentTimeMillis()
         val current = _history.value
         val latest = current.firstOrNull()
@@ -193,24 +336,58 @@ class BrowserRepository(context: Context) {
         saveHistory(_history.value.filterNot { it.id == id })
     }
 
+    fun deleteHistoryEntries(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        saveHistory(_history.value.filterNot { it.id in ids })
+    }
+
     fun clearHistory() {
         saveHistory(emptyList())
     }
 
     fun updatePrivacy(transform: (PrivacyShieldConfig) -> PrivacyShieldConfig): PrivacyShieldConfig {
-        val next = transform(_privacyConfig.value)
-        savePrivacy(next)
+        flushCounterIncrements()
+        val next = _privacyConfig.updateAndGet(transform)
+        schedulePrivacyFlush()
         return next
     }
 
     fun incrementBlockedAd() {
-        val cur = _privacyConfig.value
-        savePrivacy(cur.copy(blockedAdsCount = cur.blockedAdsCount + 1))
+        pendingBlockedAds.incrementAndGet()
+        scheduleCounterBatchFlush()
     }
 
     fun incrementBlockedPopup() {
-        val cur = _privacyConfig.value
-        savePrivacy(cur.copy(blockedPopupsCount = cur.blockedPopupsCount + 1))
+        pendingBlockedPopups.incrementAndGet()
+        scheduleCounterBatchFlush()
+    }
+
+    fun incrementBlockedTracker() {
+        pendingBlockedTrackers.incrementAndGet()
+        scheduleCounterBatchFlush()
+    }
+
+    private fun scheduleCounterBatchFlush() {
+        if (counterBatchJob?.isActive == true) return
+        counterBatchJob = ioScope.launch {
+            delay(350L)
+            flushCounterIncrements()
+        }
+    }
+
+    private fun flushCounterIncrements() {
+        val ads = pendingBlockedAds.getAndSet(0)
+        val popups = pendingBlockedPopups.getAndSet(0)
+        val trackers = pendingBlockedTrackers.getAndSet(0)
+        if (ads == 0 && popups == 0 && trackers == 0) return
+        _privacyConfig.update { cur ->
+            cur.copy(
+                blockedAdsCount = cur.blockedAdsCount + ads,
+                blockedPopupsCount = cur.blockedPopupsCount + popups,
+                blockedTrackersCount = cur.blockedTrackersCount + trackers,
+            )
+        }
+        schedulePrivacyFlush()
     }
 
     fun suggestOmnibox(query: String): List<OmniboxSuggestion> {
@@ -229,22 +406,35 @@ class BrowserRepository(context: Context) {
         return bmHits + histHits
     }
 
-    fun exportEncryptedBackup(passphrase: String): ByteArray {
-        val bundle = ZBackupBundle(
-            bookmarks = _bookmarks.value,
-            privacy = _privacyConfig.value,
-        )
-        val rawJson = json.encodeToString(bundle)
-        return CoreBridge.encryptBackup(rawJson, passphrase)
-    }
+    companion object {
+        fun normalizeBookmarkUrl(raw: String): String {
+            val trimmed = raw.trim().substringBefore('#')
+            if (trimmed.isEmpty() || trimmed.equals("about:blank", ignoreCase = true)) return ""
+            return runCatching {
+                val uri = java.net.URI(trimmed)
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                val host = uri.host?.lowercase().orEmpty()
+                if (scheme.isEmpty() || host.isEmpty()) {
+                    trimmed.lowercase().trimEnd('/')
+                } else {
+                    val portPart = when {
+                        uri.port <= 0 -> ""
+                        scheme == "http" && uri.port == 80 -> ""
+                        scheme == "https" && uri.port == 443 -> ""
+                        else -> ":${uri.port}"
+                    }
+                    val path = uri.rawPath.orEmpty().trimEnd('/')
+                    val query = uri.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+                    "$scheme://$host$portPart$path$query"
+                }
+            }.getOrElse {
+                trimmed.lowercase().trimEnd('/')
+            }
+        }
 
-    fun restoreEncryptedBackup(encryptedBytes: ByteArray, passphrase: String): Int {
-        val rawJson = CoreBridge.decryptBackup(encryptedBytes, passphrase)
-        val bundle = json.decodeFromString<ZBackupBundle>(rawJson)
-        val existingUrls = _bookmarks.value.map { it.url }.toHashSet()
-        val merged = _bookmarks.value + bundle.bookmarks.filterNot { existingUrls.contains(it.url) }
-        saveBookmarks(merged)
-        savePrivacy(bundle.privacy)
-        return bundle.bookmarks.size
+        fun isUrlBookmarked(url: String, list: List<BookmarkItem>): Boolean {
+            val key = normalizeBookmarkUrl(url)
+            return key.isNotEmpty() && list.any { normalizeBookmarkUrl(it.url) == key }
+        }
     }
 }

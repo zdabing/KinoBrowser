@@ -1,41 +1,59 @@
 package com.zweb.browser.ui
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.net.TrafficStats
 import android.net.Uri
+import android.os.Process
+import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.view.ViewGroup
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -46,107 +64,125 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.placeCursorAtEnd
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.ArrowForward
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmark
-import androidx.compose.material.icons.rounded.Bookmarks
-import androidx.compose.material.icons.rounded.DeleteSweep
-import androidx.compose.material.icons.rounded.DesktopWindows
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Extension
-import androidx.compose.material.icons.rounded.FindInPage
-import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.NorthWest
-import androidx.compose.material.icons.rounded.PictureInPictureAlt
-import androidx.compose.material.icons.rounded.Public
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Star
-import androidx.compose.material.icons.rounded.StarBorder
-import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
+import com.zweb.browser.BuildConfig
 import com.zweb.browser.browser.AdBlockFilter
+import com.zweb.browser.data.BrowserRepository
+import com.zweb.browser.model.AddressBarPosition
 import com.zweb.browser.model.AppRoute
+import com.zweb.browser.model.AspectRatioMode
 import com.zweb.browser.model.BookmarkItem
 import com.zweb.browser.model.BrowserTab
+import com.zweb.browser.model.HistoryEntry
+import com.zweb.browser.model.MediaKind
 import com.zweb.browser.model.MediaPanelPosition
 import com.zweb.browser.model.OmniboxSuggestion
 import com.zweb.browser.model.PendingRedirectPrompt
-import com.zweb.browser.model.PrivacyShieldConfig
-import com.zweb.browser.ui.theme.miuixSuccessColor
-import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.CardDefaults
-import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.LinearProgressIndicator
-import top.yukonga.miuix.kmp.basic.ProgressIndicatorDefaults
-import top.yukonga.miuix.kmp.basic.Surface
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.extra.SuperArrow
-import top.yukonga.miuix.kmp.extra.SuperBottomSheet
-import top.yukonga.miuix.kmp.extra.SuperDialog
-import top.yukonga.miuix.kmp.extra.SuperSwitch
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.icons.basic.Search
-import top.yukonga.miuix.kmp.icon.icons.useful.Cancel
-import top.yukonga.miuix.kmp.icon.icons.useful.Copy
-import top.yukonga.miuix.kmp.icon.icons.useful.Edit
-import top.yukonga.miuix.kmp.icon.icons.useful.Paste
-import top.yukonga.miuix.kmp.icon.icons.useful.Refresh
-import top.yukonga.miuix.kmp.icon.icons.useful.Settings
-import top.yukonga.miuix.kmp.icon.icons.useful.Share
-import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.utils.PressFeedbackType
+import com.zweb.browser.model.QualityOption
+import com.zweb.browser.player.CinemaPlayerController
+import com.zweb.browser.service.MediaDownloadService
+import com.zweb.browser.ui.components.KinoBrandIcon
+import com.zweb.browser.ui.components.KinoCard
+import com.zweb.browser.ui.components.KinoDivider
+import com.zweb.browser.ui.components.KinoIconButton
+import com.zweb.browser.ui.components.KinoIcons
+import com.zweb.browser.ui.components.KinoModalBottomSheet
+import com.zweb.browser.ui.components.KinoPrimaryPillButton
+import com.zweb.browser.ui.components.KinoSettingRow
+import com.zweb.browser.ui.components.KinoSiteFavicon
+import com.zweb.browser.ui.components.KinoTextField
+import com.zweb.browser.ui.theme.KinoMotion
+import com.zweb.browser.ui.theme.KinoTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.withContext
+import uniffi.zbrowser_core.DownloadTaskState
 
+private fun Modifier.collapseWithoutDisposal(collapsed: Boolean): Modifier =
+    this.layout { measurable, constraints ->
+        if (collapsed) {
+            layout(0, 0) {}
+        } else {
+            val placeable = measurable.measure(constraints)
+            layout(placeable.width, placeable.height) {
+                placeable.placeRelative(0, 0)
+            }
+        }
+    }
+
+@Stable
+private class PullRefreshState {
+    var progress by mutableFloatStateOf(0f)
+    var active by mutableStateOf(false)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BrowserScreen(
     viewModel: BrowserViewModel,
@@ -154,23 +190,48 @@ fun BrowserScreen(
     onOpenTabsSheet: () -> Unit,
 ) {
     val context = LocalContext.current
-    val colorScheme = MiuixTheme.colorScheme
-    val successColor = miuixSuccessColor()
+    val colors = KinoTheme.colors
+
     val tabs by viewModel.tabs.collectAsState()
     val activeIdx by viewModel.activeTabIndex.collectAsState()
+    val activeTab = tabs.getOrElse(activeIdx) { tabs.first() }
     val desktopMode by viewModel.desktopMode.collectAsState()
-    val bookmarks by viewModel.bookmarks.collectAsState()
-    val history by viewModel.history.collectAsState()
-    val privacy by viewModel.privacyConfig.collectAsState()
+    val searchEngine by viewModel.searchEngine.collectAsState()
+    val customSearchEngines by viewModel.customSearchEngines.collectAsState()
     val uiToast by viewModel.uiToast.collectAsState()
     val isWebFullscreen by viewModel.isWebFullscreen.collectAsState()
     val isSeamlessFullscreen by viewModel.isSeamlessFullscreen.collectAsState()
-    val liveVideoState by viewModel.liveVideoState.collectAsState()
+    val isInPipMode by viewModel.isInPipMode.collectAsState()
     val enableMediaPanel by viewModel.enableMediaPanel.collectAsState()
     val mediaPanelPosition by viewModel.mediaPanelPosition.collectAsState()
-    val blockedPopupUrl by viewModel.lastBlockedPopupUrl.collectAsState()
+    val addressBarPosition by viewModel.addressBarPosition.collectAsState()
+    val swipeGestures by viewModel.swipeGesturesEnabled.collectAsState()
+    val longPressSpeed by viewModel.longPressSpeed.collectAsState()
+    val lastBlockedPopupUrl by viewModel.lastBlockedPopupUrl.collectAsState()
     val pendingRedirect by viewModel.pendingRedirect.collectAsState()
-    val anyFullscreen = isWebFullscreen || isSeamlessFullscreen
+    val hasActiveDownloads by MediaDownloadService.hasActiveDownloads.collectAsState()
+    val findState by viewModel.findInPageState.collectAsState()
+    val webTextZoom by viewModel.webTextZoom.collectAsState()
+
+    var omniboxOpen by remember { mutableStateOf(false) }
+    var quickMenuOpen by remember { mutableStateOf(false) }
+    var addShortcutOpen by remember { mutableStateOf(false) }
+    var findInPageOpen by remember { mutableStateOf(false) }
+    val findFieldState = rememberTextFieldState(initialText = "")
+    val findScrollState = rememberScrollState()
+
+    LaunchedEffect(findFieldState, findInPageOpen) {
+        if (!findInPageOpen) return@LaunchedEffect
+        snapshotFlow { findFieldState.text.toString() }.collect { q ->
+            if (q.isBlank()) viewModel.clearFindInPage() else viewModel.findInPage(q)
+        }
+    }
+
+    val isHomePage = activeTab.url == "about:blank" || activeTab.url.isBlank()
+    val hasDetectedMedia = activeTab.detectedMedia.isNotEmpty() || activeTab.activeVideoState.hasVideo
+    val immersive = isWebFullscreen || isSeamlessFullscreen
+    val hideBrowserChrome = isSeamlessFullscreen
+    val isTopAddressBar = addressBarPosition == AddressBarPosition.TOP
 
     LaunchedEffect(uiToast) {
         uiToast?.let { msg ->
@@ -179,137 +240,159 @@ fun BrowserScreen(
         }
     }
 
-    var scrollTick by remember { mutableIntStateOf(0) }
-    var isPageScrolling by remember { mutableStateOf(false) }
-    LaunchedEffect(scrollTick) {
-        if (scrollTick > 0) {
-            isPageScrolling = true
-            kotlinx.coroutines.delay(220L)
-            isPageScrolling = false
-        }
-    }
-
-    val tab = tabs.getOrElse(activeIdx) { tabs.first() }
-    val currentHost = remember(tab.url) { AdBlockFilter.extractHost(tab.url) }
-
-    var pullProgress by remember { mutableFloatStateOf(0f) }
-    var isPullDragging by remember { mutableStateOf(false) }
-    var isPullRefreshing by remember { mutableStateOf(false) }
-    LaunchedEffect(tab.id, anyFullscreen) {
-        pullProgress = 0f
-        isPullDragging = false
-        if (anyFullscreen) isPullRefreshing = false
-    }
-    LaunchedEffect(isPullRefreshing, tab.isLoading) {
-        if (isPullRefreshing) {
-            kotlinx.coroutines.delay(450L)
-            if (!tab.isLoading) {
-                isPullRefreshing = false
-            } else {
-                kotlinx.coroutines.delay(2050L)
-                isPullRefreshing = false
-            }
-        }
-    }
-
-    val hasSniffedVideo = tab.detectedMedia.isNotEmpty() || liveVideoState.hasVideo || tab.activeVideoState.hasVideo
-    val pinnedBookmarks = remember(bookmarks) {
-        bookmarks.filter { it.pinnedToHome }.ifEmpty { bookmarks.take(7) }
-    }
-
-    var omniboxOpen by remember { mutableStateOf(false) }
-    val showMenuSheet = remember { mutableStateOf(false) }
-    val showShieldSheet = remember { mutableStateOf(false) }
-    val showAddShortcutDialog = remember { mutableStateOf(false) }
-    val showRedirectDialog = remember { mutableStateOf(false) }
-    var latestRedirectPrompt by remember { mutableStateOf<PendingRedirectPrompt?>(null) }
-
-    LaunchedEffect(pendingRedirect) {
-        if (pendingRedirect != null) {
-            latestRedirectPrompt = pendingRedirect
-            showRedirectDialog.value = true
-        } else {
-            showRedirectDialog.value = false
-        }
-    }
-
-    var findBarOpen by remember { mutableStateOf(false) }
-    var findQuery by remember { mutableStateOf("") }
-
-    BackHandler(
-        enabled = (omniboxOpen || findBarOpen) &&
-            !showMenuSheet.value &&
-            !showShieldSheet.value &&
-            !showAddShortcutDialog.value &&
-            !showRedirectDialog.value,
-    ) {
+    BackHandler(enabled = omniboxOpen || findInPageOpen || quickMenuOpen) {
         when {
+            quickMenuOpen -> quickMenuOpen = false
             omniboxOpen -> omniboxOpen = false
-            findBarOpen -> {
-                findBarOpen = false
-                findQuery = ""
+            findInPageOpen -> {
+                findInPageOpen = false
+                findFieldState.clearText()
                 viewModel.clearFindInPage()
             }
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(colorScheme.surface)) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (immersive) Color.Black else colors.background),
+    ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // 1. Top Address Bar on web pages
-            if (!anyFullscreen && tab.url != "about:blank") {
-                val isSiteShieldActive = privacy.adBlockEnabled && !AdBlockFilter.isHostInExemptList(currentHost, privacy.adExemptHosts)
-                CocCocTopAddressBar(
-                    url = tab.url,
-                    isLoading = tab.isLoading,
-                    blockedCount = tab.pageBlockedAdsCount,
-                    shieldActive = isSiteShieldActive,
-                    onOpenShield = { showShieldSheet.value = true },
-                    onOpenOmnibox = { omniboxOpen = true },
-                    onReload = { viewModel.reloadCurrentTab() },
-                )
+            // Find-in-page compact top bar
+            AnimatedVisibility(visible = findInPageOpen && !isHomePage && !hideBrowserChrome) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.surfaceCard)
+                        .statusBarsPadding()
+                        .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(KinoIcons.FindInPage, contentDescription = null, tint = colors.primary, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    BasicTextField(
+                        state = findFieldState,
+                        lineLimits = TextFieldLineLimits.SingleLine,
+                        scrollState = findScrollState,
+                        textStyle = TextStyle(color = colors.textPrimary, fontSize = 14.sp),
+                        cursorBrush = SolidColor(colors.primary),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        onKeyboardAction = { viewModel.findNextInPage(true) },
+                        modifier = Modifier.weight(1f),
+                        decorator = { inner ->
+                            Box(contentAlignment = Alignment.CenterStart) {
+                                if (findFieldState.text.isEmpty()) Text("在当前网页中查找…", color = colors.textMuted, fontSize = 14.sp)
+                                inner()
+                            }
+                        },
+                    )
+                    if (findFieldState.text.isNotBlank()) {
+                        val matchText = if (findState.numberOfMatches > 0) {
+                            "${findState.activeMatchOrdinal + 1}/${findState.numberOfMatches}"
+                        } else if (findState.isDoneCounting) {
+                            "0/0"
+                        } else {
+                            "…"
+                        }
+                        Text(
+                            text = matchText,
+                            color = if (findState.isDoneCounting && findState.numberOfMatches == 0) colors.error else colors.textMuted,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                        )
+                    }
+                    KinoIconButton(
+                        icon = Icons.Rounded.KeyboardArrowUp,
+                        contentDescription = "上一个",
+                        enabled = findState.numberOfMatches > 0,
+                        tint = colors.textPrimary,
+                        visualSize = 32.dp,
+                        iconSize = 20.dp,
+                        onClick = { viewModel.findNextInPage(false) },
+                    )
+                    KinoIconButton(
+                        icon = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = "下一个",
+                        enabled = findState.numberOfMatches > 0,
+                        tint = colors.textPrimary,
+                        visualSize = 32.dp,
+                        iconSize = 20.dp,
+                        onClick = { viewModel.findNextInPage(true) },
+                    )
+                    KinoIconButton(
+                        icon = KinoIcons.Close,
+                        contentDescription = "关闭查找",
+                        tint = colors.textSecondary,
+                        visualSize = 32.dp,
+                        iconSize = 18.dp,
+                        onClick = {
+                            findInPageOpen = false
+                            findFieldState.clearText()
+                            viewModel.clearFindInPage()
+                        },
+                    )
+                }
             }
 
-            // 2. Main Web Content or Start Home Page
-            BoxWithConstraints(
+            // Top Address Bar (when user chooses TOP address bar position)
+            if (isTopAddressBar) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .collapseWithoutDisposal(hideBrowserChrome || findInPageOpen),
+                ) {
+                    TopAddressBar(
+                        activeTab = activeTab,
+                        isHomePage = isHomePage,
+                        searchEngine = searchEngine,
+                        onOpenOmnibox = { omniboxOpen = true },
+                        onOpenSiteInfo = { viewModel.openSiteInfo() },
+                        onReloadOrStop = { viewModel.reloadOrStopCurrentTab() },
+                    )
+                }
+            }
+
+            // Persistent status-bar spacer (keeps WebView layout and chrome tree alive without disposal)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .collapseWithoutDisposal(hideBrowserChrome || findInPageOpen || isTopAddressBar)
+                    .windowInsetsPadding(WindowInsets.statusBarsIgnoringVisibility),
+            )
+
+            // Main Stage: Stable Box (zero BoxWithConstraints subcomposition jank on rotation)
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
             ) {
-                val contentHeightDp = maxHeight
-
-                if (tab.url == "about:blank") {
-                    StartHomePage(
-                        pinnedBookmarks = pinnedBookmarks,
-                        privacy = privacy,
-                        onSearchClick = { omniboxOpen = true },
-                        onOpenUrl = { viewModel.navigateTo(it) },
-                        onOpenPrivacy = { viewModel.navigateRoute(AppRoute.PRIVACY) },
-                        onOpenSettings = { viewModel.navigateRoute(AppRoute.SETTINGS) },
-                        onAddShortcut = { showAddShortcutDialog.value = true },
+                if (isHomePage) {
+                    StartPageHost(
+                        viewModel = viewModel,
+                        isTabLoading = activeTab.isLoading,
+                        onAddShortcut = { addShortcutOpen = true },
                     )
                 } else {
+                    val pullState = remember(activeTab.id) { PullRefreshState() }
+
+                    // Live Browser Engine View + Seamless Fullscreen Overlay
                     Box(modifier = Modifier.fillMaxSize()) {
-                        key(tab.id) {
+                        key(activeTab.id, activeTab.surfaceGeneration) {
                             AndroidView(
                                 modifier = Modifier.fillMaxSize(),
                                 factory = { ctx ->
                                     viewModel.createBrowserSurfaceView(
                                         context = ctx,
-                                        tab = tab,
-                                        onScrollDelta = { scrollTick++ },
-                                        onPullProgress = { prog, dragging ->
-                                            if (!anyFullscreen && !isPullRefreshing && tab.url != "about:blank") {
-                                                pullProgress = prog
-                                                isPullDragging = dragging
-                                            }
+                                        tab = activeTab,
+                                        onScrollDelta = {},
+                                        onPullProgress = { progress, active ->
+                                            pullState.progress = progress
+                                            pullState.active = active
                                         },
                                         onPullRefreshTriggered = {
-                                            if (!anyFullscreen && !isPullRefreshing && tab.url != "about:blank") {
-                                                pullProgress = 0f
-                                                isPullDragging = false
-                                                isPullRefreshing = true
-                                                viewModel.reloadCurrentTab()
-                                            }
+                                            viewModel.reloadCurrentTab()
                                         },
                                     ).apply {
                                         layoutParams = ViewGroup.LayoutParams(
@@ -321,1497 +404,995 @@ fun BrowserScreen(
                             )
                         }
 
-                        // Pull-to-refresh circular indicator
-                        val showPullIndicator = !anyFullscreen && (pullProgress > 0.04f || isPullRefreshing)
-                        val pullIndicatorY by animateDpAsState(
-                            targetValue = when {
-                                isPullRefreshing -> 20.dp
-                                isPullDragging -> (-36f + pullProgress.coerceIn(0f, 1.32f) * 76f).dp
-                                else -> (-48).dp
-                            },
-                            label = "pull_refresh_y",
-                        )
-                        if (showPullIndicator) {
-                            val readyToRelease = pullProgress >= 1.0f
-                            Surface(
-                                shape = CircleShape,
-                                color = colorScheme.surfaceContainer,
-                                shadowElevation = 6.dp,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (!isPullRefreshing && readyToRelease) colorScheme.primary else colorScheme.dividerLine,
-                                ),
-                                modifier = Modifier
-                                    .align(Alignment.TopCenter)
-                                    .offset(y = pullIndicatorY)
-                                    .size(42.dp)
-                                    .scale(if (!isPullRefreshing && readyToRelease) 1.1f else 1f)
-                                    .alpha(if (isPullRefreshing) 1f else (pullProgress * 1.4f).coerceIn(0f, 1f)),
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    if (isPullRefreshing) {
-                                        CircularProgressIndicator(
-                                            size = 20.dp,
-                                            strokeWidth = 2.4.dp,
-                                            colors = ProgressIndicatorDefaults.progressIndicatorColors(
-                                                foregroundColor = colorScheme.primary,
-                                            ),
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = MiuixIcons.Useful.Refresh,
-                                            contentDescription = "下拉刷新",
-                                            tint = if (readyToRelease) colorScheme.primary else colorScheme.onSurfaceVariantActions,
-                                            modifier = Modifier
-                                                .size(20.dp)
-                                                .rotate(pullProgress * 270f),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        if (tab.isLoading && tab.progress in 1..99) {
-                            LinearProgressIndicator(
-                                progress = tab.progress / 100f,
-                                height = 2.5.dp,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .align(Alignment.TopCenter),
+                        activeTab.pageError?.let { pageErr ->
+                            BrowserPageErrorOverlay(
+                                error = pageErr,
+                                onRetry = { viewModel.reloadCurrentTab() },
+                                onGoHome = { viewModel.goHome() },
                             )
                         }
 
-                        // Find-in-page bar
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = findBarOpen,
+                        if (isSeamlessFullscreen) {
+                            val preferredVideoTitle = remember(activeTab.title, activeTab.detectedMedia) {
+                                activeTab.detectedMedia
+                                    .lastOrNull { it.title.isNotBlank() && it.title != "网页视频" && it.title != "新标签页" }
+                                    ?.title
+                                    ?: activeTab.title
+                            }
+                            SeamlessFullscreenHost(
+                                viewModel = viewModel,
+                                fallbackTitle = preferredVideoTitle,
+                                swipeGestureEnabled = swipeGestures,
+                                longPressSpeed = longPressSpeed,
+                                overrideCutoutStart = null,
+                                onRequestPip = onRequestPip,
+                            )
+                        }
+                    }
+
+                    // Pull-to-Refresh Top Indicator Capsule (isolated leaf recomposition scope)
+                    PullRefreshIndicatorOverlay(
+                        state = pullState,
+                        hidden = immersive,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                    )
+
+                    // Isolated recomposition scope for live video sniffer floating bar (kept alive across fullscreen)
+                    if (enableMediaPanel) {
+                        FloatingVideoSnifferOverlay(
+                            viewModel = viewModel,
+                            activeTab = activeTab,
+                            mediaPanelPosition = mediaPanelPosition,
+                            hidden = immersive,
+                            onDownload = { viewModel.openDownloaderSheet() },
+                            onPip = {
+                                if (viewModel.enterSeamlessFullscreen(immediate = true)) {
+                                    onRequestPip()
+                                }
+                            },
+                            onCinemaFullscreen = { viewModel.enterSeamlessFullscreen() },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
+                    // MSE Live Caching / Recording Status Pill (isolated scope)
+                    if (!immersive) {
+                        MseRecordingBannerOverlay(
+                            viewModel = viewModel,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
-                                .padding(10.dp),
-                            enter = fadeIn(),
-                            exit = fadeOut(),
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+
+                    // Blocked Popup Toast Pill
+                    lastBlockedPopupUrl?.let { blocked ->
+                        Surface(
+                            shape = CircleShape,
+                            color = colors.surfaceCard,
+                            shadowElevation = 6.dp,
+                            border = BorderStroke(1.dp, colors.borderHairline),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
                         ) {
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = colorScheme.surfaceContainer,
-                                shadowElevation = 6.dp,
-                                border = BorderStroke(0.6.dp, colorScheme.dividerLine),
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                Icon(KinoIcons.Shield, contentDescription = null, tint = colors.shield, modifier = Modifier.size(16.dp))
+                                val blockedLabel = if (
+                                    blocked.startsWith("http://", ignoreCase = true) ||
+                                    blocked.startsWith("https://", ignoreCase = true)
                                 ) {
-                                    TextField(
-                                        value = findQuery,
-                                        onValueChange = {
-                                            findQuery = it
-                                            viewModel.findInPage(it)
-                                        },
-                                        label = "页内查找关键词",
-                                        useLabelAsPlaceholder = true,
-                                        singleLine = true,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    IconButton(onClick = {
-                                        findBarOpen = false
-                                        findQuery = ""
-                                        viewModel.clearFindInPage()
-                                    }) {
-                                        Icon(
-                                            imageVector = MiuixIcons.Useful.Cancel,
-                                            contentDescription = "关闭查找",
-                                            tint = colorScheme.onSurface,
-                                        )
-                                    }
+                                    "已拦截弹窗：${AdBlockFilter.extractHost(blocked).ifBlank { blocked }}"
+                                } else {
+                                    val scheme = blocked.substringBefore(':').lowercase().ifBlank { "app" }
+                                    "已拦截拉起外部应用：$scheme://"
                                 }
+                                Text(
+                                    text = blockedLabel,
+                                    color = colors.textPrimary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Text(
+                                    text = "放行",
+                                    color = colors.primaryDeep,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.clickable { viewModel.allowBlockedPopup() },
+                                )
+                                Icon(
+                                    imageVector = KinoIcons.Close,
+                                    contentDescription = "关闭",
+                                    tint = colors.textMuted,
+                                    modifier = Modifier
+                                        .size(15.dp)
+                                        .clickable { viewModel.dismissBlockedPopup() },
+                                )
                             }
                         }
+                    }
 
-                        // Compact Video Floating Capsule
-                        val videoBottomDp = if (liveVideoState.rectBottom != 0) liveVideoState.rectBottom else tab.activeVideoState.rectBottom
-                        val canAnchorBelowVideo = mediaPanelPosition == MediaPanelPosition.VIDEO_BOTTOM_RIGHT &&
-                            videoBottomDp > 40 &&
-                            (videoBottomDp + 52) < contentHeightDp.value
-                        val pillMod = if (canAnchorBelowVideo) {
-                            val targetY = (videoBottomDp.dp + 6.dp)
-                                .coerceIn(8.dp, (contentHeightDp - 48.dp).coerceAtLeast(8.dp))
-                            Modifier
-                                .align(Alignment.TopEnd)
-                                .offset(y = targetY)
-                                .padding(end = 10.dp)
-                        } else {
-                            Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(end = 12.dp, bottom = 12.dp)
-                        }
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = !anyFullscreen && enableMediaPanel && hasSniffedVideo && (!isPageScrolling || !canAnchorBelowVideo),
-                            modifier = pillMod,
-                            enter = fadeIn(tween(140)),
-                            exit = fadeOut(tween(80)),
-                        ) {
-                            CompactVideoFloatingPill(
-                                onDownload = { viewModel.openDownloaderSheet() },
-                                onPip = {
-                                    if (viewModel.openCinemaPlayer()) {
-                                        onRequestPip()
-                                    }
-                                },
-                                onFullscreenTakeover = { viewModel.enterSeamlessFullscreen() },
-                            )
-                        }
-
-                        // Blocked popup/redirect notice banner
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = !anyFullscreen && blockedPopupUrl != null,
+                    // External Redirect Confirmation Card
+                    pendingRedirect?.let { prompt ->
+                        RedirectPromptBanner(
+                            prompt = prompt,
+                            onDismiss = { viewModel.dismissPendingRedirect() },
+                            onAllowOnce = { viewModel.allowPendingRedirectOnce() },
+                            onAlwaysAllow = { viewModel.alwaysAllowSiteRedirects() },
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            enter = fadeIn(),
-                            exit = fadeOut(),
+                                .padding(12.dp),
+                        )
+                    }
+                }
+            }
+
+            // Bottom Bar: Kept mounted across fullscreen to eliminate 30ms exit relayout spikes
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .collapseWithoutDisposal(hideBrowserChrome),
+            ) {
+                if (isTopAddressBar) {
+                    TopModeBottomNavBar(
+                        activeTab = activeTab,
+                        tabCount = tabs.size,
+                        isHomePage = isHomePage,
+                        hasActiveDownloads = hasActiveDownloads,
+                        hasDetectedMedia = hasDetectedMedia,
+                        onBack = {
+                            if (!viewModel.goBack() && !isHomePage) {
+                                viewModel.goHome()
+                            }
+                        },
+                        onForward = { viewModel.goForward() },
+                        onGoHome = { viewModel.goHome() },
+                        onOpenTabs = {
+                            viewModel.captureActiveTabThumbnail()
+                            onOpenTabsSheet()
+                        },
+                        onOpenMenu = { quickMenuOpen = true },
+                    )
+                } else {
+                    OneHandedBottomDock(
+                        activeTab = activeTab,
+                        tabCount = tabs.size,
+                        isHomePage = isHomePage,
+                        hasActiveDownloads = hasActiveDownloads,
+                        hasDetectedMedia = hasDetectedMedia,
+                        onOpenOmnibox = { omniboxOpen = true },
+                        onReloadOrStop = { viewModel.reloadOrStopCurrentTab() },
+                        onBack = {
+                            if (!viewModel.goBack() && !isHomePage) {
+                                viewModel.goHome()
+                            }
+                        },
+                        onGoHome = { viewModel.goHome() },
+                        onOpenTabs = {
+                            viewModel.captureActiveTabThumbnail()
+                            onOpenTabsSheet()
+                        },
+                        onOpenMenu = { quickMenuOpen = true },
+                    )
+                }
+            }
+        }
+
+        // Full-Screen Focused Omnibox Overlay (mirrored for TOP / BOTTOM address bar)
+        AnimatedVisibility(
+            visible = omniboxOpen,
+            enter = fadeIn(tween(KinoMotion.Standard, easing = KinoMotion.Easing)),
+            exit = fadeOut(tween(KinoMotion.Fast, easing = KinoMotion.Easing)),
+        ) {
+            FocusedOmniboxHost(
+                viewModel = viewModel,
+                activeTab = activeTab,
+                addressBarPosition = addressBarPosition,
+                searchEngine = searchEngine,
+                customSearchEngines = customSearchEngines,
+                onDismiss = { omniboxOpen = false },
+                onSubmit = { query ->
+                    omniboxOpen = false
+                    viewModel.navigateTo(query)
+                },
+            )
+        }
+
+        UndoClosedTabBanner(
+            viewModel = viewModel,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 72.dp),
+        )
+
+        WebPageDialogsCoordinator(viewModel = viewModel)
+    }
+
+        // Quick Menu Modal Bottom Sheet
+        if (quickMenuOpen) {
+            QuickMenuSheetHost(
+                viewModel = viewModel,
+                activeTab = activeTab,
+                isHomePage = isHomePage,
+                desktopMode = desktopMode,
+                webTextZoom = webTextZoom,
+                hasActiveDownloads = hasActiveDownloads,
+                onOpenFindInPage = { findInPageOpen = true },
+                onDismiss = { quickMenuOpen = false },
+            )
+        }
+
+    // Add Custom Speed-Dial Shortcut Sheet
+    if (addShortcutOpen) {
+        var titleInput by remember { mutableStateOf("") }
+        var urlInput by remember { mutableStateOf("") }
+        KinoModalBottomSheet(
+            onDismiss = { addShortcutOpen = false },
+            title = "添加快捷方式",
+        ) { hide ->
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                KinoTextField(
+                    value = titleInput,
+                    onValueChange = { titleInput = it },
+                    placeholder = "网站名称（可选，如 Bilibili）",
+                )
+                KinoTextField(
+                    value = urlInput,
+                    onValueChange = { urlInput = it },
+                    placeholder = "网址（如 https://m.bilibili.com）",
+                )
+                KinoPrimaryPillButton(
+                    text = "添加到主页",
+                    enabled = urlInput.isNotBlank(),
+                    onClick = {
+                        viewModel.addCustomShortcut(titleInput, urlInput)
+                        hide()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StartPageHost(
+    viewModel: BrowserViewModel,
+    isTabLoading: Boolean,
+    onAddShortcut: () -> Unit,
+) {
+    val bookmarks by viewModel.bookmarks.collectAsState()
+    val history by viewModel.history.collectAsState()
+    val resumeHistory = remember(history) {
+        history.firstOrNull { entry ->
+            val t = entry.title.trim()
+            entry.url.startsWith("http") &&
+                !t.contains("网页无法打开") &&
+                !t.contains("Webpage not available", ignoreCase = true) &&
+                !entry.url.startsWith("chrome-error://")
+        }
+    }
+    KinoStartPage(
+        bookmarks = bookmarks,
+        latestHistory = resumeHistory,
+        isTabLoading = isTabLoading,
+        onOpenUrl = { viewModel.navigateTo(it) },
+        onAddShortcut = onAddShortcut,
+    )
+}
+
+@Composable
+private fun FocusedOmniboxHost(
+    viewModel: BrowserViewModel,
+    activeTab: BrowserTab,
+    addressBarPosition: AddressBarPosition,
+    searchEngine: String,
+    customSearchEngines: List<Pair<String, String>>,
+    onDismiss: () -> Unit,
+    onSubmit: (String) -> Unit,
+) {
+    val bookmarks by viewModel.bookmarks.collectAsState()
+    FocusedOmniboxOverlay(
+        activeTab = activeTab,
+        addressBarPosition = addressBarPosition,
+        bookmarks = bookmarks,
+        searchEngine = searchEngine,
+        customSearchEngines = customSearchEngines,
+        onSelectSearchEngine = { viewModel.setSearchEngine(it) },
+        suggest = { viewModel.suggestOmnibox(it) },
+        onDismiss = onDismiss,
+        onSubmit = onSubmit,
+    )
+}
+
+@Composable
+private fun QuickMenuSheetHost(
+    viewModel: BrowserViewModel,
+    activeTab: BrowserTab,
+    isHomePage: Boolean,
+    desktopMode: Boolean,
+    webTextZoom: Int,
+    hasActiveDownloads: Boolean,
+    onOpenFindInPage: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val colors = KinoTheme.colors
+    val privacy by viewModel.privacyConfig.collectAsState()
+    val bookmarks by viewModel.bookmarks.collectAsState()
+    val currentHost = remember(activeTab.url, isHomePage) {
+        if (isHomePage) "" else AdBlockFilter.extractHost(activeTab.url)
+    }
+    val siteShieldActive = currentHost.isNotBlank() &&
+        currentHost !in privacy.adExemptHosts &&
+        currentHost !in privacy.exemptHosts
+    val isBookmarked = remember(activeTab.url, bookmarks) {
+        BrowserRepository.isUrlBookmarked(activeTab.url, bookmarks)
+    }
+
+    KinoModalBottomSheet(
+        onDismiss = onDismiss,
+    ) { hide ->
+        Spacer(modifier = Modifier.height(6.dp))
+        val tileNeutralBg = colors.surfaceSubtle
+        val tileNeutralTint = colors.textPrimary
+        val menuActions = listOf(
+            QuickMenuItem(
+                label = if (isBookmarked) "已收藏" else "收藏本页",
+                icon = if (isBookmarked) KinoIcons.StarFilled else KinoIcons.Star,
+                iconTint = if (isBookmarked) colors.warning else tileNeutralTint,
+                iconBg = if (isBookmarked) colors.warningSoft else tileNeutralBg,
+                active = isBookmarked,
+            ) {
+                if (isHomePage) {
+                    Toast.makeText(context, "当前为空白起始页，无法收藏", Toast.LENGTH_SHORT).show()
+                } else {
+                    val added = viewModel.toggleCurrentBookmark()
+                    Toast.makeText(context, if (added) "已加入书签" else "已取消收藏", Toast.LENGTH_SHORT).show()
+                }
+                hide()
+            },
+            QuickMenuItem(
+                label = "书签与历史",
+                icon = KinoIcons.Bookmarks,
+                iconTint = colors.primaryDeep,
+                iconBg = colors.primarySoft,
+            ) {
+                hide()
+                viewModel.navigateRoute(AppRoute.BOOKMARKS)
+            },
+            QuickMenuItem(
+                label = "媒体与下载",
+                icon = KinoIcons.Download,
+                iconTint = colors.mediaAccent,
+                iconBg = colors.mediaAccentSoft,
+                active = hasActiveDownloads,
+                showBadgeDot = hasActiveDownloads,
+            ) {
+                hide()
+                viewModel.navigateRoute(AppRoute.DOWNLOADS)
+            },
+            QuickMenuItem(
+                label = "隐私护盾",
+                icon = KinoIcons.Shield,
+                iconTint = if (privacy.adBlockEnabled) colors.shield else colors.textSecondary,
+                iconBg = if (privacy.adBlockEnabled) colors.shieldSoft else tileNeutralBg,
+                active = privacy.adBlockEnabled,
+            ) {
+                hide()
+                viewModel.navigateRoute(AppRoute.PRIVACY)
+            },
+            QuickMenuItem(
+                label = "页内查找",
+                icon = KinoIcons.FindInPage,
+                iconTint = tileNeutralTint,
+                iconBg = tileNeutralBg,
+            ) {
+                hide()
+                if (!isHomePage) onOpenFindInPage()
+            },
+            QuickMenuItem(
+                label = "桌面版网页",
+                icon = KinoIcons.Desktop,
+                iconTint = if (desktopMode) colors.primaryDeep else tileNeutralTint,
+                iconBg = if (desktopMode) colors.primarySoft else tileNeutralBg,
+                active = desktopMode,
+            ) {
+                viewModel.toggleDesktopMode()
+                hide()
+            },
+            QuickMenuItem(
+                label = "无痕标签",
+                icon = KinoIcons.Incognito,
+                iconTint = tileNeutralTint,
+                iconBg = tileNeutralBg,
+            ) {
+                hide()
+                viewModel.addTab(isIncognito = true)
+            },
+            QuickMenuItem(
+                label = "系统设置",
+                icon = KinoIcons.Settings,
+                iconTint = tileNeutralTint,
+                iconBg = tileNeutralBg,
+            ) {
+                hide()
+                viewModel.navigateRoute(AppRoute.SETTINGS)
+            },
+        )
+
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            menuActions.chunked(4).forEach { rowItems ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    rowItems.forEach { item ->
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable(onClick = item.onClick)
+                                .padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(7.dp),
                         ) {
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = colorScheme.surfaceContainer,
-                                shadowElevation = 6.dp,
-                                border = BorderStroke(0.6.dp, colorScheme.dividerLine),
+                            Box(
+                                modifier = Modifier
+                                    .size(52.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(item.iconBg)
+                                    .then(
+                                        if (item.active) {
+                                            Modifier.border(1.dp, item.iconTint.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Icon(Icons.Rounded.Shield, contentDescription = null, tint = successColor, modifier = Modifier.size(16.dp))
-                                    val blockedHost = AdBlockFilter.extractHost(blockedPopupUrl).ifBlank { "外部页面" }
-                                    Text(
-                                        text = "已拦截跳转 · $blockedHost",
-                                        color = colorScheme.onSurface,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false),
-                                    )
-                                    Text(
-                                        text = "仍要访问",
-                                        color = colorScheme.primary,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.clickable { viewModel.allowBlockedPopup() },
-                                    )
-                                    Icon(
-                                        imageVector = MiuixIcons.Useful.Cancel,
-                                        contentDescription = "关闭提示",
-                                        tint = colorScheme.onSurfaceVariantActions,
+                                Icon(
+                                    imageVector = item.icon,
+                                    contentDescription = item.label,
+                                    tint = item.iconTint,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                                if (item.showBadgeDot) {
+                                    Box(
                                         modifier = Modifier
-                                            .size(16.dp)
-                                            .clickable { viewModel.dismissBlockedPopup() },
+                                            .align(Alignment.TopEnd)
+                                            .padding(7.dp)
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(item.iconTint),
                                     )
                                 }
+                            }
+                            Text(
+                                text = item.label,
+                                color = colors.textPrimary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (activeTab.canGoForward || currentHost.isNotBlank()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            KinoCard(modifier = Modifier.fillMaxWidth()) {
+                if (activeTab.canGoForward) {
+                    KinoSettingRow(
+                        title = "前进",
+                        icon = KinoIcons.ArrowForward,
+                        iconTint = colors.primary,
+                        iconBg = colors.primarySoft,
+                        showChevron = true,
+                        onClick = {
+                            hide()
+                            viewModel.goForward()
+                        },
+                    )
+                    if (currentHost.isNotBlank()) {
+                        KinoDivider()
+                    }
+                }
+                if (currentHost.isNotBlank()) {
+                    KinoSettingRow(
+                        title = "站点安全与存储管理",
+                        subtitle = if (activeTab.url.startsWith("https://", ignoreCase = true)) {
+                            "HTTPS 安全连接 · 点击管理 Cookie 与权限"
+                        } else {
+                            "非加密连接 · 点击管理 Cookie 与权限"
+                        },
+                        icon = if (activeTab.url.startsWith("https://", ignoreCase = true)) KinoIcons.Lock else KinoIcons.LockOpen,
+                        iconTint = if (activeTab.url.startsWith("https://", ignoreCase = true)) colors.shield else colors.warning,
+                        iconBg = if (activeTab.url.startsWith("https://", ignoreCase = true)) colors.shieldSoft else colors.warningSoft,
+                        showChevron = true,
+                        onClick = {
+                            hide()
+                            viewModel.openSiteInfo()
+                        },
+                    )
+                    KinoDivider()
+                    KinoSettingRow(
+                        title = "返回主页",
+                        icon = KinoIcons.Home,
+                        iconTint = colors.primary,
+                        iconBg = colors.primarySoft,
+                        showChevron = true,
+                        onClick = {
+                            hide()
+                            viewModel.goHome()
+                        },
+                    )
+                    KinoDivider()
+                    KinoSettingRow(
+                        title = "本站点隐私与广告护盾",
+                        subtitle = if (siteShieldActive) "已拦截本页 ${activeTab.pageBlockedAdsCount} 次请求 · 反指纹保护中" else "当前站点已暂停广告拦截与反指纹",
+                        icon = KinoIcons.Shield,
+                        iconTint = colors.shield,
+                        iconBg = colors.shieldSoft,
+                        checked = siteShieldActive,
+                        onCheckedChange = { enabled -> viewModel.setSiteShieldEnabled(currentHost, enabled) },
+                    )
+                    KinoDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "网页字体缩放",
+                                color = colors.textPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "点击百分比可快速恢复默认",
+                                color = colors.textMuted,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Surface(
+                                onClick = { viewModel.setWebTextZoom((webTextZoom - 10).coerceAtLeast(85)) },
+                                enabled = webTextZoom > 85,
+                                shape = CircleShape,
+                                color = colors.surfaceTrack,
+                            ) {
+                                Text(
+                                    text = "A-",
+                                    color = if (webTextZoom > 85) colors.textPrimary else colors.textMuted,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                )
+                            }
+                            Text(
+                                text = "$webTextZoom%",
+                                color = if (webTextZoom == 100) colors.textSecondary else colors.primaryDeep,
+                                fontSize = 12.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable { viewModel.setWebTextZoom(100) }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                            )
+                            Surface(
+                                onClick = { viewModel.setWebTextZoom((webTextZoom + 10).coerceAtMost(150)) },
+                                enabled = webTextZoom < 150,
+                                shape = CircleShape,
+                                color = colors.surfaceTrack,
+                            ) {
+                                Text(
+                                    text = "A+",
+                                    color = if (webTextZoom < 150) colors.textPrimary else colors.textMuted,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                )
                             }
                         }
                     }
                 }
             }
-
-            // 3. Bottom Navigation Bar
-            if (!anyFullscreen) {
-                CocCocBottomNavBar(
-                    tab = tab,
-                    tabCount = tabs.size,
-                    onBack = {
-                        if (tab.canGoBack) viewModel.goBack() else if (tab.url != "about:blank") viewModel.goHome()
-                    },
-                    onForward = { viewModel.goForward() },
-                    onCenterClick = {
-                        if (tab.url == "about:blank") omniboxOpen = true else viewModel.goHome()
-                    },
-                    onOpenTabs = onOpenTabsSheet,
-                    onOpenMenu = { showMenuSheet.value = true },
-                )
-            }
         }
 
-        // Seamless Cinema HUD Overlay
-        if (isSeamlessFullscreen) {
-            SeamlessFullscreenHost(
-                viewModel = viewModel,
-                fallbackTitle = tab.title,
-                onRequestPip = onRequestPip,
-            )
-        }
-
-        // Full-screen Omnibox (Cốc Cốc layout + Miuix tokens)
-        if (omniboxOpen) {
-            val clipboardText = remember(omniboxOpen) {
-                runCatching {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
-                }.getOrDefault("")
-            }
-            FullScreenOmnibox(
-                initialUrl = if (tab.url == "about:blank") "" else tab.url,
-                initialTitle = if (tab.url == "about:blank") "" else tab.title,
-                pinnedBookmarks = pinnedBookmarks,
-                clipboardText = clipboardText,
-                recentHistory = history.take(6),
-                suggestProvider = { q -> viewModel.suggestOmnibox(q) },
-                onCopyCurrent = {
-                    if (tab.url.isNotBlank() && tab.url != "about:blank") {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("url", tab.url))
-                        Toast.makeText(context, "已复制链接", Toast.LENGTH_SHORT).show()
+        Spacer(modifier = Modifier.height(12.dp))
+        KinoDivider(horizontalInset = 0.dp)
+        Spacer(modifier = Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "KinoBrowser v${BuildConfig.VERSION_NAME}",
+                color = colors.textMuted,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        hide()
+                        viewModel.navigateRoute(AppRoute.SETTINGS)
                     }
-                    omniboxOpen = false
-                },
-                onShareCurrent = {
-                    if (tab.url.isNotBlank() && tab.url != "about:blank") {
-                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, tab.title)
-                            putExtra(Intent.EXTRA_TEXT, tab.url)
-                        }
-                        context.startActivity(Intent.createChooser(shareIntent, "分享网页"))
-                    }
-                    omniboxOpen = false
-                },
-                onDismiss = { omniboxOpen = false },
-                onNavigate = { target ->
-                    omniboxOpen = false
-                    viewModel.navigateTo(target)
-                },
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
             )
-        }
-    }
-
-    // Miuix Bottom Sheets & Dialogs (always composed so MiuixPopupHost animates smoothly)
-    SiteShieldSheet(
-        show = showShieldSheet,
-        host = currentHost.ifBlank { tab.url },
-        pageBlockedCount = tab.pageBlockedAdsCount,
-        totalBlockedAds = privacy.blockedAdsCount,
-        totalBlockedPopups = privacy.blockedPopupsCount,
-        adEnabledForSite = privacy.adBlockEnabled && !AdBlockFilter.isHostInExemptList(currentHost, privacy.adExemptHosts),
-        popupEnabledForSite = privacy.popupBlockerEnabled && !AdBlockFilter.isHostInExemptList(currentHost, privacy.popupExemptHosts),
-        onDismiss = { showShieldSheet.value = false },
-        onToggleSiteAdBlock = {
-            if (currentHost.isNotBlank()) viewModel.toggleAdExemptHost(currentHost)
-        },
-        onToggleSitePopupBlock = {
-            if (currentHost.isNotBlank()) viewModel.togglePopupExemptHost(currentHost)
-        },
-        onOpenAdblockSettings = {
-            showShieldSheet.value = false
-            viewModel.navigateRoute(AppRoute.SETTINGS)
-        },
-    )
-
-    CocCocMenuSheet(
-        show = showMenuSheet,
-        tab = tab,
-        desktopMode = desktopMode,
-        isBookmarked = viewModel.isCurrentUrlBookmarked(),
-        onDismiss = { showMenuSheet.value = false },
-        onOpenHistory = {
-            showMenuSheet.value = false
-            viewModel.navigateRoute(AppRoute.HISTORY)
-        },
-        onOpenDownloads = {
-            showMenuSheet.value = false
-            viewModel.navigateRoute(AppRoute.DOWNLOADS)
-        },
-        onOpenBookmarks = {
-            showMenuSheet.value = false
-            viewModel.navigateRoute(AppRoute.BOOKMARKS)
-        },
-        onClearHistory = {
-            showMenuSheet.value = false
-            viewModel.clearBrowsingData(clearHistory = true, clearCookies = false, clearCache = false)
-            Toast.makeText(context, "已清除浏览历史", Toast.LENGTH_SHORT).show()
-        },
-        onOpenPrivacy = {
-            showMenuSheet.value = false
-            viewModel.navigateRoute(AppRoute.PRIVACY)
-        },
-        onNewTab = {
-            showMenuSheet.value = false
-            viewModel.addTab(isIncognito = false)
-        },
-        onNewIncognitoTab = {
-            showMenuSheet.value = false
-            viewModel.addTab(isIncognito = true)
-        },
-        onToggleBookmark = {
-            showMenuSheet.value = false
-            val added = viewModel.toggleCurrentBookmark()
-            Toast.makeText(context, if (added) "已加入书签" else "已移出书签", Toast.LENGTH_SHORT).show()
-        },
-        onOpenExtensions = {
-            showMenuSheet.value = false
-            viewModel.navigateRoute(AppRoute.EXTENSIONS)
-        },
-        onToggleDesktop = {
-            showMenuSheet.value = false
-            viewModel.toggleDesktopMode()
-        },
-        onFindInPage = {
-            showMenuSheet.value = false
-            findBarOpen = true
-        },
-        onCopyUrl = {
-            showMenuSheet.value = false
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("url", tab.url))
-            Toast.makeText(context, "已复制链接", Toast.LENGTH_SHORT).show()
-        },
-        onShareUrl = {
-            showMenuSheet.value = false
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, tab.title)
-                putExtra(Intent.EXTRA_TEXT, tab.url)
+            Spacer(modifier = Modifier.width(8.dp))
+            Surface(
+                onClick = {
+                    hide()
+                    viewModel.prepareForExit()
+                    (context as? Activity)?.finishAndRemoveTask()
+                },
+                shape = CircleShape,
+                color = colors.errorSoft,
+                modifier = Modifier.height(44.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = KinoIcons.Power,
+                        contentDescription = null,
+                        tint = colors.error,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "退出浏览器",
+                        color = colors.error,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
             }
-            context.startActivity(Intent.createChooser(shareIntent, "分享网页"))
-        },
-        onOpenSettings = {
-            showMenuSheet.value = false
-            viewModel.navigateRoute(AppRoute.SETTINGS)
-        },
-    )
-
-    AddShortcutDialog(
-        show = showAddShortcutDialog,
-        onDismiss = { showAddShortcutDialog.value = false },
-        onAdd = { title, url ->
-            showAddShortcutDialog.value = false
-            viewModel.addCustomShortcut(title, url)
-        },
-    )
-
-    latestRedirectPrompt?.let { prompt ->
-        ExternalRedirectConfirmDialog(
-            show = showRedirectDialog,
-            prompt = prompt,
-            onStay = {
-                showRedirectDialog.value = false
-                viewModel.dismissPendingRedirect()
-            },
-            onAllowOnce = {
-                showRedirectDialog.value = false
-                viewModel.allowPendingRedirectOnce()
-            },
-            onAlwaysAllowSite = {
-                showRedirectDialog.value = false
-                viewModel.alwaysAllowSiteRedirects()
-            },
-        )
+        }
     }
 }
 
 @Composable
-private fun SeamlessFullscreenHost(
-    viewModel: BrowserViewModel,
-    fallbackTitle: String,
-    onRequestPip: () -> Unit,
+private fun PullRefreshIndicatorOverlay(
+    state: PullRefreshState,
+    hidden: Boolean,
+    modifier: Modifier = Modifier,
 ) {
-    val liveVideo by viewModel.liveVideoState.collectAsState()
-    val swipeEnabled by viewModel.swipeGesturesEnabled.collectAsState()
-    val longPressSpd by viewModel.longPressSpeed.collectAsState()
-    SeamlessVideoOverlay(
-        videoState = liveVideo,
-        fallbackTitle = fallbackTitle,
-        swipeGestureEnabled = swipeEnabled,
-        longPressSpeed = longPressSpd,
-        onExit = { viewModel.exitSeamlessFullscreen() },
-        onTogglePlay = { viewModel.seamlessTogglePlay() },
-        onSeekTo = { viewModel.seamlessSeekTo(it) },
-        onSeekBy = { viewModel.seamlessSeekBy(it) },
-        onSetSpeed = { viewModel.seamlessSetSpeed(it) },
-        onSetAspect = { viewModel.seamlessSetAspect(it) },
-        onSetLoop = { viewModel.seamlessSetLoop(it) },
-        onDownload = { viewModel.openDownloaderSheet() },
-        onBackgroundAudio = {
-            viewModel.exitSeamlessFullscreen()
-            viewModel.openCinemaPlayer(backgroundAudioOnly = true)
-        },
-        onPip = {
-            viewModel.exitSeamlessFullscreen()
-            if (viewModel.openCinemaPlayer()) {
-                onRequestPip()
-            }
-        },
-        onSwitchToExoPlayer = { viewModel.switchSeamlessToExoPlayer() },
-    )
-}
-
-@Composable
-private fun CocCocTopAddressBar(
-    url: String,
-    isLoading: Boolean,
-    blockedCount: Int,
-    shieldActive: Boolean,
-    onOpenShield: () -> Unit,
-    onOpenOmnibox: () -> Unit,
-    onReload: () -> Unit,
-) {
-    val colorScheme = MiuixTheme.colorScheme
-    val successColor = miuixSuccessColor()
-    val hostText = remember(url) { Uri.parse(url).host?.removePrefix("www.") ?: url }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(colorScheme.surface)
-            .statusBarsPadding(),
+    val pullActive = state.active
+    val pullProgress = state.progress
+    if (!pullActive || pullProgress <= 0.05f || hidden) return
+    val colors = KinoTheme.colors
+    val ready = pullProgress >= 1.0f
+    Surface(
+        shape = CircleShape,
+        color = if (ready) colors.primary else colors.surfaceCard,
+        shadowElevation = 4.dp,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (ready) colors.primary else colors.borderHairline,
+        ),
+        modifier = modifier
+            .padding(top = (10f + pullProgress.coerceIn(0f, 1.3f) * 38f).dp),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp)
-                .padding(horizontal = 8.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            // Left Adblock Shield badge
-            Row(
+            Icon(
+                imageVector = KinoIcons.Refresh,
+                contentDescription = null,
+                tint = if (ready) Color.White else colors.primary,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(14.dp))
-                    .clickable(onClick = onOpenShield)
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Shield,
-                    contentDescription = "广告拦截状态",
-                    tint = if (shieldActive) successColor else colorScheme.onSurfaceVariantActions,
-                    modifier = Modifier.size(20.dp),
-                )
-                if (blockedCount > 0) {
-                    Spacer(modifier = Modifier.width(3.dp))
-                    Text(
-                        text = blockedCount.toString(),
-                        color = successColor,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
-
-            // Address capsule
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(38.dp)
-                    .clip(RoundedCornerShape(19.dp))
-                    .background(colorScheme.surfaceContainer)
-                    .border(0.6.dp, colorScheme.dividerLine, RoundedCornerShape(19.dp))
-                    .clickable(onClick = onOpenOmnibox)
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Lock,
-                    contentDescription = null,
-                    tint = if (url.startsWith("https://")) successColor else colorScheme.onSurfaceVariantActions,
-                    modifier = Modifier.size(14.dp),
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = hostText,
-                    color = colorScheme.onSurface,
-                    fontSize = 14.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            IconButton(
-                onClick = onReload,
-                minWidth = 38.dp,
-                minHeight = 38.dp,
-            ) {
-                Icon(
-                    imageVector = if (isLoading) MiuixIcons.Useful.Cancel else MiuixIcons.Useful.Refresh,
-                    contentDescription = "刷新",
-                    tint = colorScheme.onSurface,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-        }
-        HorizontalDivider(thickness = 0.5.dp, color = colorScheme.dividerLine)
-    }
-}
-
-@Composable
-private fun CocCocBottomNavBar(
-    tab: BrowserTab,
-    tabCount: Int,
-    onBack: () -> Unit,
-    onForward: () -> Unit,
-    onCenterClick: () -> Unit,
-    onOpenTabs: () -> Unit,
-    onOpenMenu: () -> Unit,
-) {
-    val colorScheme = MiuixTheme.colorScheme
-    val canBack = tab.canGoBack || tab.url != "about:blank"
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(colorScheme.surface)
-            .navigationBarsPadding(),
-    ) {
-        HorizontalDivider(thickness = 0.5.dp, color = colorScheme.dividerLine)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp)
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceAround,
-        ) {
-            IconButton(onClick = onBack, enabled = canBack) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "后退",
-                    tint = if (canBack) colorScheme.onSurface else colorScheme.onSurfaceVariantActions.copy(alpha = 0.35f),
-                )
-            }
-
-            IconButton(onClick = onForward, enabled = tab.canGoForward) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                    contentDescription = "前进",
-                    tint = if (tab.canGoForward) colorScheme.onSurface else colorScheme.onSurfaceVariantActions.copy(alpha = 0.35f),
-                )
-            }
-
-            Box(
-                modifier = Modifier
-                    .width(58.dp)
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(colorScheme.secondaryContainer)
-                    .clickable(onClick = onCenterClick),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (tab.url == "about:blank") MiuixIcons.Basic.Search else Icons.Rounded.Home,
-                    contentDescription = if (tab.url == "about:blank") "搜索" else "主页",
-                    tint = colorScheme.onSurface,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-
-            IconButton(onClick = onOpenTabs) {
-                Box(
-                    modifier = Modifier
-                        .size(23.dp)
-                        .border(1.8.dp, colorScheme.onSurface, RoundedCornerShape(6.dp)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = tabCount.toString(),
-                        color = colorScheme.onSurface,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
-
-            IconButton(onClick = onOpenMenu) {
-                Icon(Icons.Rounded.Menu, contentDescription = "菜单", tint = colorScheme.onSurface)
-            }
+                    .size(16.dp)
+                    .graphicsLayer { rotationZ = pullProgress * 220f },
+            )
+            Text(
+                text = if (ready) "松手刷新" else "下拉刷新",
+                color = if (ready) Color.White else colors.textPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
         }
     }
 }
 
+private data class QuickMenuItem(
+    val label: String,
+    val icon: ImageVector,
+    val iconTint: Color,
+    val iconBg: Color,
+    val active: Boolean = false,
+    val showBadgeDot: Boolean = false,
+    val onClick: () -> Unit,
+)
+
 @Composable
-private fun StartHomePage(
-    pinnedBookmarks: List<BookmarkItem>,
-    privacy: PrivacyShieldConfig,
-    onSearchClick: () -> Unit,
+private fun KinoStartPage(
+    bookmarks: List<BookmarkItem>,
+    latestHistory: HistoryEntry?,
+    isTabLoading: Boolean,
     onOpenUrl: (String) -> Unit,
-    onOpenPrivacy: () -> Unit,
-    onOpenSettings: () -> Unit,
     onAddShortcut: () -> Unit,
 ) {
-    val colorScheme = MiuixTheme.colorScheme
-    val successColor = miuixSuccessColor()
-    val totalBlocked = privacy.blockedAdsCount + privacy.blockedPopupsCount
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colorScheme.surface)
-            .statusBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = colorScheme.surfaceContainer,
-                border = BorderStroke(0.6.dp, colorScheme.dividerLine),
-                onClick = onOpenPrivacy,
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(Icons.Rounded.Shield, contentDescription = null, tint = successColor, modifier = Modifier.size(16.dp))
-                    Text("已拦截 $totalBlocked", color = colorScheme.onSurface, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                }
-            }
-            IconButton(onClick = onOpenSettings) {
-                Icon(MiuixIcons.Useful.Settings, contentDescription = "设置", tint = colorScheme.onSurfaceVariantActions)
-            }
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-
-        Text(
-            text = "KinoBrowser",
-            color = colorScheme.onSurface,
-            style = MiuixTheme.textStyles.title1,
-            fontSize = 32.sp,
-            fontWeight = FontWeight.Bold,
-        )
-
-        // Prominent HyperOS search pill
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            cornerRadius = 26.dp,
-            insideMargin = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
-            pressFeedbackType = PressFeedbackType.Sink,
-            onClick = onSearchClick,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Icon(MiuixIcons.Basic.Search, contentDescription = null, tint = colorScheme.primary, modifier = Modifier.size(20.dp))
-                Text(
-                    text = "搜索或输入网址",
-                    color = colorScheme.onSurfaceVariantSummary,
-                    fontSize = 15.sp,
-                )
-            }
-        }
-
-        // 4-Column Speed Dial Grid
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(4),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            contentPadding = PaddingValues(top = 6.dp),
-        ) {
-            items(pinnedBookmarks, key = { it.id }) { site ->
-                Column(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { onOpenUrl(site.url) }
-                        .padding(vertical = 6.dp, horizontal = 4.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Card(
-                        cornerRadius = 16.dp,
-                        insideMargin = PaddingValues(0.dp),
-                        modifier = Modifier.size(54.dp),
-                    ) {
-                        SiteFavicon(
-                            url = site.url,
-                            title = site.title,
-                            size = 54.dp,
-                            cornerRadius = 16.dp,
-                            iconPadding = 10.dp,
-                            showContainer = false,
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = site.title,
-                        color = colorScheme.onSurface,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                    )
-                }
-            }
-
-            item {
-                Column(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable(onClick = onAddShortcut)
-                        .padding(vertical = 6.dp, horizontal = 4.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Card(
-                        cornerRadius = 16.dp,
-                        insideMargin = PaddingValues(0.dp),
-                        modifier = Modifier.size(54.dp),
-                    ) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Icon(Icons.Rounded.Add, contentDescription = "添加捷径", tint = colorScheme.onSurfaceVariantActions)
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text("添加", color = colorScheme.onSurfaceVariantSummary, fontSize = 12.sp, maxLines = 1)
-                }
-            }
-        }
+    val colors = KinoTheme.colors
+    val speedDials = remember(bookmarks) {
+        val pinned = bookmarks.filter { it.pinnedToHome }
+        (if (pinned.isNotEmpty()) pinned else bookmarks).take(7)
     }
-}
-
-@Composable
-private fun CompactVideoFloatingPill(
-    modifier: Modifier = Modifier,
-    onDownload: () -> Unit,
-    onPip: () -> Unit,
-    onFullscreenTakeover: () -> Unit,
-) {
-    val colorScheme = MiuixTheme.colorScheme
-    Surface(
-        modifier = modifier.height(38.dp),
-        shape = RoundedCornerShape(19.dp),
-        color = colorScheme.primary,
-        shadowElevation = 6.dp,
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            IconButton(onClick = onDownload, minWidth = 34.dp, minHeight = 34.dp) {
-                Icon(Icons.Rounded.Download, contentDescription = "下载视频", tint = colorScheme.onPrimary, modifier = Modifier.size(18.dp))
-            }
-            IconButton(onClick = onPip, minWidth = 34.dp, minHeight = 34.dp) {
-                Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = "画中画", tint = colorScheme.onPrimary, modifier = Modifier.size(17.dp))
-            }
-            IconButton(onClick = onFullscreenTakeover, minWidth = 34.dp, minHeight = 34.dp) {
-                Icon(Icons.Rounded.Fullscreen, contentDescription = "影院全屏", tint = colorScheme.onPrimary, modifier = Modifier.size(19.dp))
-            }
-        }
-    }
-}
-
-@Composable
-private fun SiteShieldSheet(
-    show: MutableState<Boolean>,
-    host: String,
-    pageBlockedCount: Int,
-    totalBlockedAds: Long,
-    totalBlockedPopups: Long,
-    adEnabledForSite: Boolean,
-    popupEnabledForSite: Boolean,
-    onDismiss: () -> Unit,
-    onToggleSiteAdBlock: () -> Unit,
-    onToggleSitePopupBlock: () -> Unit,
-    onOpenAdblockSettings: () -> Unit,
-) {
-    val colorScheme = MiuixTheme.colorScheme
-    val successColor = miuixSuccessColor()
-
-    SuperBottomSheet(
-        show = show,
-        title = "站点防护盾",
-        onDismissRequest = onDismiss,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(bottom = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                insideMargin = PaddingValues(14.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Shield,
-                        contentDescription = null,
-                        tint = if (adEnabledForSite) successColor else colorScheme.onSurfaceVariantActions,
-                        modifier = Modifier.size(28.dp),
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = host.ifBlank { "当前网页" },
-                            color = colorScheme.onSurface,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "本页已拦截 $pageBlockedCount 项 · 累计拦截广告 $totalBlockedAds / 弹窗 $totalBlockedPopups",
-                            color = colorScheme.onSurfaceVariantSummary,
-                            fontSize = 12.sp,
-                        )
-                    }
-                }
-            }
-
-            Card(modifier = Modifier.fillMaxWidth()) {
-                SuperSwitch(
-                    checked = adEnabledForSite,
-                    onCheckedChange = { onToggleSiteAdBlock() },
-                    title = "本站点广告拦截",
-                    summary = if (adEnabledForSite) "已开启（隐藏横幅与跟踪器，保护视频流）" else "已为该网站加入白名单",
-                )
-                HorizontalDivider(color = colorScheme.dividerLine, modifier = Modifier.padding(horizontal = 16.dp))
-                SuperSwitch(
-                    checked = popupEnabledForSite,
-                    onCheckedChange = { onToggleSitePopupBlock() },
-                    title = "本站点弹窗与恶意跳转拦截",
-                    summary = "阻止非预期跳转、下载引导及新窗口广告",
-                )
-                HorizontalDivider(color = colorScheme.dividerLine, modifier = Modifier.padding(horizontal = 16.dp))
-                SuperArrow(
-                    title = "全局广告过滤与订阅规则设置",
-                    onClick = onOpenAdblockSettings,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun CocCocMenuSheet(
-    show: MutableState<Boolean>,
-    tab: BrowserTab,
-    desktopMode: Boolean,
-    isBookmarked: Boolean,
-    onDismiss: () -> Unit,
-    onOpenHistory: () -> Unit,
-    onOpenDownloads: () -> Unit,
-    onOpenBookmarks: () -> Unit,
-    onClearHistory: () -> Unit,
-    onOpenPrivacy: () -> Unit,
-    onNewTab: () -> Unit,
-    onNewIncognitoTab: () -> Unit,
-    onToggleBookmark: () -> Unit,
-    onOpenExtensions: () -> Unit,
-    onToggleDesktop: () -> Unit,
-    onFindInPage: () -> Unit,
-    onCopyUrl: () -> Unit,
-    onShareUrl: () -> Unit,
-    onOpenSettings: () -> Unit,
-) {
-    val colorScheme = MiuixTheme.colorScheme
-    val successColor = miuixSuccessColor()
-
-    SuperBottomSheet(
-        show = show,
-        title = "浏览器菜单",
-        onDismissRequest = onDismiss,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(bottom = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            // Quick utility icon strip
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                insideMargin = PaddingValues(vertical = 8.dp, horizontal = 6.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    MenuQuickTile(Icons.Rounded.History, "历史", colorScheme.onSurface, onOpenHistory, Modifier.weight(1f))
-                    MenuQuickTile(Icons.Rounded.Download, "下载", colorScheme.primary, onOpenDownloads, Modifier.weight(1f))
-                    MenuQuickTile(Icons.Rounded.Bookmarks, "书签", colorScheme.primary, onOpenBookmarks, Modifier.weight(1f))
-                    MenuQuickTile(Icons.Rounded.DeleteSweep, "清记录", colorScheme.onSurface, onClearHistory, Modifier.weight(1f))
-                    MenuQuickTile(Icons.Rounded.Shield, "隐私盾", successColor, onOpenPrivacy, Modifier.weight(1f))
-                }
-            }
-
-            // 2x2 quick action cards
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Card(
-                    modifier = Modifier.weight(1f),
-                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                    pressFeedbackType = PressFeedbackType.Sink,
-                    onClick = onNewTab,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Rounded.Add, null, tint = colorScheme.onSurface, modifier = Modifier.size(18.dp))
-                        Text("新标签页", color = colorScheme.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
-                Card(
-                    modifier = Modifier.weight(1f),
-                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                    pressFeedbackType = PressFeedbackType.Sink,
-                    onClick = onNewIncognitoTab,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Rounded.VisibilityOff, null, tint = colorScheme.onSurface, modifier = Modifier.size(18.dp))
-                        Text("无痕标签", color = colorScheme.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
-            }
-
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Card(
-                    modifier = Modifier.weight(1f),
-                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                    pressFeedbackType = PressFeedbackType.Sink,
-                    onClick = onToggleBookmark,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(
-                            imageVector = if (isBookmarked) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                            contentDescription = null,
-                            tint = colorScheme.primary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(if (isBookmarked) "已收藏" else "收藏本页", color = colorScheme.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
-                Card(
-                    modifier = Modifier.weight(1f),
-                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                    pressFeedbackType = PressFeedbackType.Sink,
-                    onClick = onOpenExtensions,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Rounded.Extension, null, tint = colorScheme.primary, modifier = Modifier.size(18.dp))
-                        Text("扩展插件", color = colorScheme.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
-            }
-
-            // Grouped page tools + settings
-            Card(modifier = Modifier.fillMaxWidth()) {
-                if (tab.url != "about:blank") {
-                    SuperSwitch(
-                        checked = desktopMode,
-                        onCheckedChange = { onToggleDesktop() },
-                        title = "电脑版网页",
-                        leftAction = {
-                            Icon(
-                                imageVector = Icons.Rounded.DesktopWindows,
-                                contentDescription = null,
-                                tint = colorScheme.onSurface,
-                                modifier = Modifier.padding(end = 12.dp).size(20.dp),
-                            )
-                        },
-                    )
-                    HorizontalDivider(color = colorScheme.dividerLine, modifier = Modifier.padding(horizontal = 16.dp))
-                    SuperArrow(
-                        title = "页内查找",
-                        leftAction = {
-                            Icon(
-                                imageVector = Icons.Rounded.FindInPage,
-                                contentDescription = null,
-                                tint = colorScheme.onSurface,
-                                modifier = Modifier.padding(end = 12.dp).size(20.dp),
-                            )
-                        },
-                        onClick = onFindInPage,
-                    )
-                    HorizontalDivider(color = colorScheme.dividerLine, modifier = Modifier.padding(horizontal = 16.dp))
-                    SuperArrow(
-                        title = "复制链接",
-                        leftAction = {
-                            Icon(
-                                imageVector = MiuixIcons.Useful.Copy,
-                                contentDescription = null,
-                                tint = colorScheme.onSurface,
-                                modifier = Modifier.padding(end = 12.dp).size(20.dp),
-                            )
-                        },
-                        onClick = onCopyUrl,
-                    )
-                    HorizontalDivider(color = colorScheme.dividerLine, modifier = Modifier.padding(horizontal = 16.dp))
-                    SuperArrow(
-                        title = "分享网页",
-                        leftAction = {
-                            Icon(
-                                imageVector = MiuixIcons.Useful.Share,
-                                contentDescription = null,
-                                tint = colorScheme.onSurface,
-                                modifier = Modifier.padding(end = 12.dp).size(20.dp),
-                            )
-                        },
-                        onClick = onShareUrl,
-                    )
-                    HorizontalDivider(color = colorScheme.dividerLine, modifier = Modifier.padding(horizontal = 16.dp))
-                }
-                SuperArrow(
-                    title = "设置",
-                    leftAction = {
-                        Icon(
-                            imageVector = MiuixIcons.Useful.Settings,
-                            contentDescription = null,
-                            tint = colorScheme.onSurface,
-                            modifier = Modifier.padding(end = 12.dp).size(20.dp),
-                        )
-                    },
-                    onClick = onOpenSettings,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun MenuQuickTile(
-    icon: ImageVector,
-    label: String,
-    tint: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colorScheme = MiuixTheme.colorScheme
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
-            .padding(vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(label, color = colorScheme.onSurface, fontSize = 11.sp, maxLines = 1)
-    }
-}
-
-@Composable
-internal fun SiteFavicon(
-    url: String,
-    title: String,
-    size: Dp,
-    cornerRadius: Dp,
-    iconPadding: Dp = 8.dp,
-    showContainer: Boolean = true,
-) {
-    val colorScheme = MiuixTheme.colorScheme
-    val context = LocalContext.current
-    val uri = remember(url) { runCatching { Uri.parse(url) }.getOrNull() }
-    val host = uri?.host.orEmpty()
-    val scheme = uri?.scheme?.takeIf { it == "http" || it == "https" } ?: "https"
-    val faviconUrl = remember(host, scheme) {
-        if (host.isNotBlank()) "$scheme://$host/favicon.ico" else null
-    }
-    val initial = remember(title, host) {
-        title.trim().firstOrNull()?.uppercaseChar()?.toString()
-            ?: host.removePrefix("www.").firstOrNull()?.uppercaseChar()?.toString()
-            ?: "W"
-    }
-    var loaded by remember(faviconUrl) { mutableStateOf(false) }
-    var loadFailed by remember(faviconUrl) { mutableStateOf(false) }
-
-    val shape = RoundedCornerShape(cornerRadius)
-    val baseModifier = Modifier
-        .size(size)
-        .clip(shape)
-        .then(
-            if (showContainer) {
-                Modifier
-                    .background(colorScheme.surfaceContainer)
-                    .border(0.6.dp, colorScheme.dividerLine, shape)
-            } else {
-                Modifier
-            }
-        )
 
     Box(
-        modifier = baseModifier,
-        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        colors.primary.copy(alpha = if (colors.isDark) 0.08f else 0.05f),
+                        Color.Transparent,
+                        Color.Transparent,
+                    ),
+                ),
+            ),
     ) {
-        if (!loaded || loadFailed || faviconUrl == null) {
-            Text(
-                text = initial,
-                color = colorScheme.primary,
-                fontSize = (size.value * 0.4f).sp,
-                fontWeight = FontWeight.Bold,
-            )
-        }
-        if (faviconUrl != null && !loadFailed) {
-            AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(faviconUrl)
-                    .crossfade(true)
-                    .build(),
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                onSuccess = { loaded = true },
-                onError = { loadFailed = true },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(iconPadding),
-            )
-        }
-    }
-}
-
-@Composable
-private fun FullScreenOmnibox(
-    initialUrl: String,
-    initialTitle: String,
-    pinnedBookmarks: List<BookmarkItem>,
-    clipboardText: String,
-    recentHistory: List<com.zweb.browser.model.HistoryEntry>,
-    suggestProvider: (String) -> List<OmniboxSuggestion>,
-    onCopyCurrent: () -> Unit,
-    onShareCurrent: () -> Unit,
-    onDismiss: () -> Unit,
-    onNavigate: (String) -> Unit,
-) {
-    val colorScheme = MiuixTheme.colorScheme
-    val successColor = miuixSuccessColor()
-    val focusRequester = remember { FocusRequester() }
-    val keyboardController = LocalSoftwareKeyboardController.current
-    val textFieldState = rememberTextFieldState(initialText = "")
-    val urlScrollState = rememberScrollState()
-    var editScrollNonce by remember { mutableIntStateOf(0) }
-    val query = textFieldState.text.toString()
-    val suggestions = remember(query) { if (query.isBlank()) emptyList() else suggestProvider(query) }
-    val currentHost = remember(initialUrl) {
-        runCatching { Uri.parse(initialUrl).host?.removePrefix("www.") }.getOrNull()
-            ?.takeIf { it.isNotBlank() }
-            ?: initialUrl
-    }
-
-    LaunchedEffect(Unit) {
-        kotlinx.coroutines.delay(60L)
-        focusRequester.requestFocus()
-        keyboardController?.show()
-    }
-
-    LaunchedEffect(editScrollNonce) {
-        if (editScrollNonce > 0) {
-            kotlinx.coroutines.delay(40L)
-            textFieldState.edit { placeCursorAtEnd() }
-            urlScrollState.scrollTo(urlScrollState.maxValue)
-            focusRequester.requestFocus()
-            keyboardController?.show()
-        }
-    }
-
-    val fillUrlForEdit: (String) -> Unit = { targetUrl ->
-        textFieldState.edit {
-            replace(0, length, targetUrl)
-            placeCursorAtEnd()
-        }
-        editScrollNonce++
-        focusRequester.requestFocus()
-        keyboardController?.show()
-    }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(colorScheme.surface)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        // Section 1: Top Pill Search Bar (Miuix Card + single-line BasicTextField)
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .border(0.6.dp, colorScheme.dividerLine, RoundedCornerShape(26.dp)),
-            cornerRadius = 26.dp,
-            insideMargin = PaddingValues(0.dp),
+        // Minimal Brand Wordmark
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(top = 24.dp, bottom = 4.dp),
         ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+            ) {
+                KinoBrandIcon(size = 36.dp, cornerRadius = 11.dp)
+                Text(
+                    text = "Kino",
+                    color = colors.textPrimary,
+                    fontSize = 30.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.8).sp,
+                )
+                Box(
+                    modifier = Modifier
+                        .padding(top = 12.dp)
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(colors.primary),
+                )
+            }
+        }
+
+        // 3. Resume Last Browsing Card (with subtle bottom progress bar)
+        if (latestHistory != null) {
+            val host = remember(latestHistory.url) {
+                runCatching { Uri.parse(latestHistory.url).host.orEmpty().removePrefix("www.") }
+                    .getOrDefault(latestHistory.url)
+            }
+            KinoCard(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = { onOpenUrl(latestHistory.url) },
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(KinoIcons.History, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(14.dp))
+                            Text("继续上次浏览", color = colors.textMuted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                        Text("最近访问", color = colors.textMuted, fontSize = 11.sp)
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        KinoSiteFavicon(
+                            url = latestHistory.url,
+                            title = latestHistory.title,
+                            containerSize = 40.dp,
+                            iconSize = 24.dp,
+                            cornerRadius = 12.dp,
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = latestHistory.title,
+                                color = colors.textPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = host,
+                                color = colors.textMuted,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Surface(
+                            onClick = { onOpenUrl(latestHistory.url) },
+                            shape = CircleShape,
+                            color = colors.primary,
+                        ) {
+                            Text(
+                                text = "恢复",
+                                color = colors.onPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. 4-Column Frameless Speed-Dial Grid
+        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
-                    .padding(start = 16.dp, end = 8.dp),
+                    .padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.Start,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    imageVector = MiuixIcons.Basic.Search,
-                    contentDescription = null,
-                    tint = colorScheme.primary,
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                BasicTextField(
-                    state = textFieldState,
-                    lineLimits = TextFieldLineLimits.SingleLine,
-                    scrollState = urlScrollState,
-                    textStyle = TextStyle(
-                        color = colorScheme.onSurface,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Normal,
-                    ),
-                    cursorBrush = SolidColor(colorScheme.primary),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                    onKeyboardAction = {
-                        val trimmed = textFieldState.text.toString().trim()
-                        if (trimmed.isNotEmpty()) {
-                            keyboardController?.hide()
-                            onNavigate(trimmed)
-                        }
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .focusRequester(focusRequester),
-                    decorator = { innerTextField ->
-                        Box(contentAlignment = Alignment.CenterStart) {
-                            if (query.isEmpty()) {
-                                Text(
-                                    text = "在 KinoBrowser 中搜索或输入网址",
-                                    color = colorScheme.onSurfaceVariantSummary,
-                                    fontSize = 15.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            innerTextField()
-                        }
-                    },
-                )
-                if (query.isNotEmpty()) {
-                    IconButton(
-                        onClick = {
-                            textFieldState.clearText()
-                            focusRequester.requestFocus()
-                            keyboardController?.show()
-                        },
-                        minWidth = 36.dp,
-                        minHeight = 36.dp,
+                Text("常用站点", color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+
+            if (speedDials.isEmpty()) {
+                KinoCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = 20.dp,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                    onClick = onAddShortcut,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(colors.primarySoft),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = KinoIcons.Plus,
+                                contentDescription = "添加站点",
+                                tint = colors.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "添加常用站点",
+                                color = colors.textPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "把常逛的网站固定到起始页，一键直达",
+                                color = colors.textMuted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         Icon(
-                            imageVector = MiuixIcons.Useful.Cancel,
-                            contentDescription = "清空",
-                            tint = colorScheme.onSurfaceVariantActions,
+                            imageVector = KinoIcons.ChevronRight,
+                            contentDescription = null,
+                            tint = colors.textMuted,
                             modifier = Modifier.size(18.dp),
                         )
                     }
-                } else {
-                    Spacer(modifier = Modifier.width(8.dp))
                 }
-            }
-        }
-
-        // Section 2: Current Page Action Card (favicon + title + domain + Share/Copy/Edit)
-        if (initialUrl.isNotBlank() && query.isEmpty()) {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(0.6.dp, colorScheme.dividerLine, RoundedCornerShape(22.dp)),
-                cornerRadius = 22.dp,
-                insideMargin = PaddingValues(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
-            ) {
-                Row(
+            } else {
+                val rows = (speedDials + listOf(null)).chunked(4)
+                KinoCard(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable {
-                                keyboardController?.hide()
-                                onDismiss()
-                            }
-                            .padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        SiteFavicon(
-                            url = initialUrl,
-                            title = initialTitle,
-                            size = 38.dp,
-                            cornerRadius = 10.dp,
-                            iconPadding = 5.dp,
-                            showContainer = false,
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = initialTitle.ifBlank { currentHost },
-                                color = colorScheme.onSurface,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = currentHost,
-                                color = successColor,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-
-                    IconButton(
-                        onClick = {
-                            keyboardController?.hide()
-                            onShareCurrent()
-                        },
-                        minWidth = 38.dp,
-                        minHeight = 38.dp,
-                    ) {
-                        Icon(
-                            imageVector = MiuixIcons.Useful.Share,
-                            contentDescription = "分享链接",
-                            tint = colorScheme.onSurface,
-                            modifier = Modifier.size(19.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            keyboardController?.hide()
-                            onCopyCurrent()
-                        },
-                        minWidth = 38.dp,
-                        minHeight = 38.dp,
-                    ) {
-                        Icon(
-                            imageVector = MiuixIcons.Useful.Copy,
-                            contentDescription = "复制链接",
-                            tint = colorScheme.onSurface,
-                            modifier = Modifier.size(19.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = { fillUrlForEdit(initialUrl) },
-                        minWidth = 38.dp,
-                        minHeight = 38.dp,
-                    ) {
-                        Icon(
-                            imageVector = MiuixIcons.Useful.Edit,
-                            contentDescription = "编辑网址",
-                            tint = colorScheme.onSurface,
-                            modifier = Modifier.size(19.dp),
-                        )
-                    }
-                }
-            }
-        }
-
-        // Section 3: Clipboard Quick-Visit Card
-        if (query.isEmpty() && clipboardText.isNotBlank() && clipboardText != initialUrl) {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(0.6.dp, colorScheme.dividerLine, RoundedCornerShape(18.dp)),
-                cornerRadius = 18.dp,
-                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                pressFeedbackType = PressFeedbackType.Sink,
-                onClick = {
-                    keyboardController?.hide()
-                    onNavigate(clipboardText)
-                },
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(
-                        imageVector = MiuixIcons.Useful.Paste,
-                        contentDescription = null,
-                        tint = colorScheme.primary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("访问剪贴板内容", color = colorScheme.onSurfaceVariantSummary, fontSize = 11.sp)
-                        Text(
-                            text = clipboardText,
-                            color = colorScheme.onSurface,
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
-
-        // Section 4A / 4B: Quick Shortcuts Grid or Live Suggestions
-        if (query.isEmpty()) {
-            if (pinnedBookmarks.isNotEmpty()) {
-                val shortcutRows = remember(pinnedBookmarks) { pinnedBookmarks.take(12).chunked(4) }
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .clickable(
-                            indication = null,
-                            interactionSource = remember { MutableInteractionSource() },
-                        ) {
-                            keyboardController?.hide()
-                            onDismiss()
-                        },
+                    cornerRadius = 20.dp,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
                 ) {
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .verticalScroll(rememberScrollState())
-                            .padding(top = 6.dp, bottom = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        shortcutRows.forEach { rowItems ->
+                        rows.forEach { rowItems ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                rowItems.forEach { site ->
-                                    Column(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .clickable {
-                                                keyboardController?.hide()
-                                                onNavigate(site.url)
-                                            }
-                                            .padding(vertical = 4.dp, horizontal = 2.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                    ) {
-                                        Card(
-                                            cornerRadius = 16.dp,
-                                            insideMargin = PaddingValues(0.dp),
+                                rowItems.forEach { item ->
+                                    if (item != null) {
+                                        SpeedDialTile(
+                                            bookmark = item,
+                                            onClick = { onOpenUrl(item.url) },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    } else {
+                                        Column(
                                             modifier = Modifier
-                                                .size(54.dp)
-                                                .border(0.5.dp, colorScheme.dividerLine, RoundedCornerShape(16.dp)),
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .clickable(onClick = onAddShortcut)
+                                                .padding(vertical = 4.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
-                                            SiteFavicon(
-                                                url = site.url,
-                                                title = site.title,
-                                                size = 54.dp,
-                                                cornerRadius = 16.dp,
-                                                iconPadding = 10.dp,
-                                                showContainer = false,
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(52.dp)
+                                                    .clip(RoundedCornerShape(16.dp))
+                                                    .background(colors.surfaceSubtle)
+                                                    .border(0.6.dp, colors.borderHairline, RoundedCornerShape(16.dp)),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = KinoIcons.Plus,
+                                                    contentDescription = "添加站点",
+                                                    tint = colors.textMuted,
+                                                    modifier = Modifier.size(22.dp),
+                                                )
+                                            }
+                                            Text(
+                                                text = "添加",
+                                                color = colors.textMuted,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
                                             )
                                         }
-                                        Spacer(modifier = Modifier.height(7.dp))
-                                        Text(
-                                            text = site.title,
-                                            color = colorScheme.onSurfaceSecondary,
-                                            fontSize = 12.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            textAlign = TextAlign.Center,
-                                        )
                                     }
                                 }
                                 repeat(4 - rowItems.size) {
@@ -1821,245 +1402,1865 @@ private fun FullScreenOmnibox(
                         }
                     }
                 }
-            } else {
-                LazyColumn(
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+    }
+    }
+}
+
+@Composable
+private fun SpeedDialTile(
+    bookmark: BookmarkItem,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = KinoTheme.colors
+    val host = remember(bookmark.url) {
+        runCatching { Uri.parse(bookmark.url).host.orEmpty() }.getOrDefault("")
+    }
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        KinoSiteFavicon(
+            url = bookmark.url,
+            title = bookmark.title,
+            containerSize = 52.dp,
+            iconSize = 28.dp,
+            cornerRadius = 16.dp,
+        )
+        Text(
+            text = bookmark.title,
+            color = colors.textPrimary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TopAddressBar(
+    activeTab: BrowserTab,
+    isHomePage: Boolean,
+    searchEngine: String,
+    onOpenOmnibox: () -> Unit,
+    onOpenSiteInfo: () -> Unit,
+    onReloadOrStop: () -> Unit,
+) {
+    val colors = KinoTheme.colors
+    val displayLabel = remember(activeTab.url, isHomePage) {
+        if (isHomePage) {
+            "搜索或输入网址"
+        } else {
+            activeTab.url
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .removePrefix("www.")
+                .trimEnd('/')
+                .ifBlank { activeTab.url }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surfaceCard)
+            .windowInsetsPadding(WindowInsets.statusBarsIgnoringVisibility),
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .padding(horizontal = if (isHomePage) 12.dp else 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (!isHomePage) {
+                    KinoIconButton(
+                        icon = if (activeTab.isIncognito) KinoIcons.Incognito else KinoIcons.Shield,
+                        contentDescription = "站点安全与护盾",
+                        onClick = onOpenSiteInfo,
+                        tint = if (activeTab.isIncognito) colors.mediaAccent else colors.shield,
+                        visualSize = 36.dp,
+                        iconSize = 19.dp,
+                    )
+                }
+
+                Row(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                        .height(38.dp)
+                        .clip(CircleShape)
+                        .background(colors.surfaceSubtle)
+                        .border(0.6.dp, colors.borderHairline, CircleShape)
+                        .clickable(onClick = onOpenOmnibox)
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(recentHistory) { item ->
-                        OmniboxRow(
-                            icon = Icons.Rounded.History,
-                            iconTint = colorScheme.onSurfaceVariantActions,
-                            title = item.title,
-                            subtitle = item.url,
-                            onOpen = {
-                                keyboardController?.hide()
-                                onNavigate(item.url)
-                            },
-                            onFill = { fillUrlForEdit(item.url) },
+                    if (isHomePage && !activeTab.isIncognito) {
+                        SearchEngineBadge(template = searchEngine, size = 18.dp)
+                    } else if (isHomePage && activeTab.isIncognito) {
+                        Icon(
+                            imageVector = KinoIcons.Incognito,
+                            contentDescription = "无痕浏览",
+                            tint = colors.mediaAccent,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    } else {
+                        val isHttps = activeTab.url.startsWith("https://", ignoreCase = true)
+                        Icon(
+                            imageVector = if (isHttps) KinoIcons.Lock else Icons.Rounded.Warning,
+                            contentDescription = if (isHttps) "HTTPS 安全连接" else "非加密连接",
+                            tint = if (isHttps) colors.shield else colors.textSecondary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                    Text(
+                        text = displayLabel,
+                        color = if (isHomePage) colors.textMuted else colors.textPrimary,
+                        fontSize = 13.5.sp,
+                        fontWeight = if (isHomePage) FontWeight.Normal else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                if (!isHomePage) {
+                    KinoIconButton(
+                        icon = if (activeTab.isLoading) KinoIcons.Close else KinoIcons.Refresh,
+                        contentDescription = if (activeTab.isLoading) "停止加载" else "刷新",
+                        onClick = onReloadOrStop,
+                        tint = colors.textPrimary,
+                        visualSize = 36.dp,
+                        iconSize = 20.dp,
+                    )
+                } else {
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+            }
+
+            if (!isHomePage && activeTab.isLoading && activeTab.progress in 1..99) {
+                LinearProgressIndicator(
+                    progress = { (activeTab.progress / 100f).coerceIn(0.05f, 1f) },
+                    color = colors.primary,
+                    trackColor = colors.borderHairline.copy(alpha = 0.35f),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(2.dp),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(0.6.dp)
+                        .background(colors.borderHairline),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TopModeBottomNavBar(
+    activeTab: BrowserTab,
+    tabCount: Int,
+    isHomePage: Boolean,
+    hasActiveDownloads: Boolean,
+    hasDetectedMedia: Boolean,
+    onBack: () -> Unit,
+    onForward: () -> Unit,
+    onGoHome: () -> Unit,
+    onOpenTabs: () -> Unit,
+    onOpenMenu: () -> Unit,
+) {
+    val colors = KinoTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surfaceCard)
+            .windowInsetsPadding(WindowInsets.navigationBarsIgnoringVisibility),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(0.6.dp)
+                .background(colors.borderHairline),
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceEvenly,
+        ) {
+            DockIconButton(
+                icon = KinoIcons.ArrowBack,
+                contentDescription = "后退",
+                enabled = activeTab.canGoBack || !isHomePage,
+                onClick = onBack,
+            )
+            DockIconButton(
+                icon = KinoIcons.ArrowForward,
+                contentDescription = "前进",
+                enabled = activeTab.canGoForward,
+                onClick = onForward,
+            )
+            KinoIconButton(
+                icon = KinoIcons.Home,
+                contentDescription = "主页",
+                onClick = onGoHome,
+                tint = if (isHomePage) colors.primary else colors.textPrimary,
+                containerColor = if (isHomePage) colors.primarySoft else colors.surfaceSubtle,
+                visualSize = 40.dp,
+                iconSize = 20.dp,
+            )
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenTabs),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .border(1.7.dp, colors.textPrimary, RoundedCornerShape(6.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = tabCount.coerceAtMost(99).toString(),
+                        color = colors.textPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenMenu),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = KinoIcons.MoreVert,
+                        contentDescription = "快捷菜单",
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    if (hasActiveDownloads || hasDetectedMedia) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .offset(x = 3.dp, y = (-3).dp)
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(colors.primary),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OneHandedBottomDock(
+    activeTab: BrowserTab,
+    tabCount: Int,
+    isHomePage: Boolean,
+    hasActiveDownloads: Boolean,
+    hasDetectedMedia: Boolean,
+    onOpenOmnibox: () -> Unit,
+    onReloadOrStop: () -> Unit,
+    onBack: () -> Unit,
+    onGoHome: () -> Unit,
+    onOpenTabs: () -> Unit,
+    onOpenMenu: () -> Unit,
+) {
+    val colors = KinoTheme.colors
+    val displayLabel = remember(activeTab.url, isHomePage) {
+        if (isHomePage) "搜索或输入网址"
+        else runCatching { Uri.parse(activeTab.url).host.orEmpty().removePrefix("www.") }
+            .getOrDefault(activeTab.url)
+            .ifBlank { activeTab.url }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surfaceCard)
+            .windowInsetsPadding(WindowInsets.navigationBarsIgnoringVisibility),
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            // Crisp 2dp loading progress overlaid on top edge without shifting bar height
+            if (!isHomePage && activeTab.isLoading && activeTab.progress in 1..99) {
+                LinearProgressIndicator(
+                    progress = { (activeTab.progress / 100f).coerceIn(0.05f, 1f) },
+                    color = colors.primary,
+                    trackColor = colors.borderHairline.copy(alpha = 0.35f),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(2.dp),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(0.6.dp)
+                        .background(colors.borderHairline),
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (!isHomePage) {
+                    DockIconButton(
+                        icon = KinoIcons.ArrowBack,
+                        contentDescription = "后退",
+                        enabled = true,
+                        onClick = onBack,
+                    )
+                    DockIconButton(
+                        icon = KinoIcons.Home,
+                        contentDescription = "回到首页",
+                        enabled = true,
+                        onClick = onGoHome,
+                    )
+                }
+
+                // Center Flexible Search / URL Capsule
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 4.dp)
+                        .height(40.dp)
+                        .clip(CircleShape)
+                        .background(colors.surfaceSubtle)
+                        .clickable(onClick = onOpenOmnibox)
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (isHomePage) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(if (activeTab.isIncognito) colors.mediaAccentSoft else colors.primarySoft),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (activeTab.isIncognito) KinoIcons.Incognito else KinoIcons.Search,
+                                contentDescription = if (activeTab.isIncognito) "无痕浏览" else "搜索",
+                                tint = if (activeTab.isIncognito) colors.mediaAccent else colors.primary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    } else if (activeTab.isIncognito) {
+                        // Keep the incognito cue compact so the Home button and the domain both fit.
+                        Icon(
+                            imageVector = KinoIcons.Incognito,
+                            contentDescription = "无痕浏览",
+                            tint = colors.mediaAccent,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+
+                    Text(
+                        text = displayLabel,
+                        color = if (isHomePage) colors.textMuted else colors.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = if (isHomePage) FontWeight.Normal else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 4.dp),
+                    )
+
+                    if (!isHomePage) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onReloadOrStop),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (activeTab.isLoading) KinoIcons.Close else KinoIcons.Refresh,
+                                contentDescription = if (activeTab.isLoading) "停止加载" else "刷新",
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Outlined Rounded-Square Tab Counter (48x48 hit target)
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenTabs),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .border(2.dp, colors.textPrimary, RoundedCornerShape(6.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = tabCount.coerceAtMost(99).toString(),
+                            color = colors.textPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
+                        )
+                    }
+                }
+
+                // Vertical Three-Dots Menu (48x48 hit target)
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenMenu),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = KinoIcons.MoreVert,
+                            contentDescription = "快捷菜单",
+                            tint = colors.textPrimary,
+                            modifier = Modifier.size(21.dp),
+                        )
+                        if (hasActiveDownloads || hasDetectedMedia) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .offset(x = 2.dp, y = (-2).dp)
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.primary),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DockIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = KinoTheme.colors
+    Box(
+        modifier = modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (enabled) colors.textPrimary else colors.textMuted.copy(alpha = 0.34f),
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+@Composable
+private fun FloatingVideoSnifferOverlay(
+    viewModel: BrowserViewModel,
+    activeTab: BrowserTab,
+    mediaPanelPosition: MediaPanelPosition,
+    hidden: Boolean = false,
+    onDownload: () -> Unit,
+    onPip: () -> Unit,
+    onCinemaFullscreen: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    // Only the live state of the active tab: the per-tab cached state can be stale after navigation and
+    // used to make the bar appear on pages without any video.
+    val liveVideoState by viewModel.liveVideoState.collectAsState()
+    val v = liveVideoState
+    val density = LocalDensity.current
+    var containerW by remember { mutableIntStateOf(0) }
+    var containerH by remember { mutableIntStateOf(0) }
+    var barW by remember { mutableIntStateOf(0) }
+    var barH by remember { mutableIntStateOf(0) }
+
+    val marginPx = with(density) { 8.dp.roundToPx() }
+    val belowGapPx = with(density) { 6.dp.roundToPx() }
+    val estBarW = if (barW > 0) barW else with(density) { 142.dp.roundToPx() }
+    val estBarH = if (barH > 0) barH else with(density) { 46.dp.roundToPx() }
+
+    val rectW = v.rectRight - v.rectLeft
+    val rectH = v.rectBottom - v.rectTop
+    // A real, rendered video (the page script already ignores tiny/hidden/ad placeholders).
+    val isRealVideo = activeTab.url != "about:blank" &&
+        v.hasVideo && rectW >= 120 && rectH >= 68 &&
+        v.viewportHeight > 0 && containerW > 0 && containerH > 0
+
+    // CSS px -> overlay px. The overlay shares the WebView's bounds.
+    val scaleY = if (v.viewportHeight > 0) containerH.toFloat() / v.viewportHeight else 1f
+    val scaleX = if (v.viewportWidth > 0) containerW.toFloat() / v.viewportWidth else scaleY
+    val vpW = if (v.viewportWidth > 0) v.viewportWidth else (containerW / scaleX).toInt()
+    // Part of the video that is currently on screen.
+    val visTop = (v.rectTop.coerceAtLeast(0) * scaleY).toInt()
+    val visBottom = (v.rectBottom.coerceAtMost(v.viewportHeight) * scaleY).toInt()
+    val visLeft = (v.rectLeft.coerceAtLeast(0) * scaleX).toInt()
+    val visRight = (v.rectRight.coerceAtMost(vpW) * scaleX).toInt()
+    val visibleOnScreen = visBottom - visTop > 0 && visRight - visLeft > 0
+    val videoBottomPx = (v.rectBottom * scaleY).toInt()
+
+    val anchoredToVideo = mediaPanelPosition == MediaPanelPosition.VIDEO_BOTTOM_RIGHT
+    val hasVisibleVideoArea = visBottom - visTop >= with(density) { 48.dp.roundToPx() } &&
+        visRight - visLeft >= estBarW
+    val showVideoToolbar = !hidden && isRealVideo && visibleOnScreen && (!anchoredToVideo || hasVisibleVideoArea)
+
+    // Anchored below the video's bottom-right edge so it never obscures the video or web controls.
+    val maxBarX = (containerW - marginPx - estBarW).coerceAtLeast(marginPx)
+    val maxBarY = (containerH - marginPx - estBarH).coerceAtLeast(marginPx)
+    val barX = (visRight - marginPx - estBarW).coerceIn(marginPx, maxBarX)
+    val barY = (videoBottomPx + belowGapPx).coerceIn(marginPx, maxBarY)
+
+    Box(
+        modifier = modifier.onSizeChanged { size ->
+            containerW = size.width
+            containerH = size.height
+        },
+    ) {
+        AnimatedVisibility(
+            visible = showVideoToolbar,
+            enter = fadeIn(tween(140)),
+            exit = fadeOut(tween(140)),
+            modifier = if (anchoredToVideo) {
+                Modifier
+                    .align(Alignment.TopStart)
+                    .offset { IntOffset(barX, barY) }
+                    .onSizeChanged { size ->
+                        if (size.width > 0) barW = size.width
+                        if (size.height > 0) barH = size.height
+                    }
+            } else {
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 12.dp, bottom = 12.dp)
+                    .onSizeChanged { size ->
+                        if (size.width > 0) barW = size.width
+                        if (size.height > 0) barH = size.height
+                    }
+            },
+        ) {
+            FloatingVideoSnifferBar(
+                onDownload = onDownload,
+                onPip = onPip,
+                onCinemaFullscreen = onCinemaFullscreen,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SeamlessFullscreenHost(
+    viewModel: BrowserViewModel,
+    fallbackTitle: String,
+    swipeGestureEnabled: Boolean,
+    longPressSpeed: Float,
+    overrideCutoutStart: Dp? = null,
+    onRequestPip: () -> Unit,
+) {
+    val hostContext = LocalContext.current
+    val liveVideoState by viewModel.liveVideoState.collectAsState()
+    val tabs by viewModel.tabs.collectAsState()
+    val activeIdx by viewModel.activeTabIndex.collectAsState()
+    val activeTab = tabs.getOrElse(activeIdx) { tabs.first() }
+    val playerState by viewModel.playerController.state.collectAsState()
+    val webSelectedSub by viewModel.playerController.webSelectedSubtitleUrl.collectAsState()
+    val webSubLoading by viewModel.playerController.webSubtitleLoadingUrl.collectAsState()
+    val webSubUserDismissed by viewModel.playerController.webSubtitleUserDismissed.collectAsState()
+    val webTimedCues by viewModel.playerController.webTimedCues.collectAsState()
+    val webLocalSubtitles by viewModel.playerController.webLocalSubtitles.collectAsState()
+    val isInPipMode by viewModel.isInPipMode.collectAsState()
+    val webSleepMinutes by viewModel.webSleepTimerMinutes.collectAsState()
+    val webLocalSubtitleLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                hostContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val displayName = viewModel.resolveUriDisplayName(uri, "本地字幕")
+            viewModel.attachLocalWebSubtitle(uri, displayName)
+        }
+    }
+
+    var aspectMode by remember { mutableStateOf(AspectRatioMode.FIT) }
+    var loopEnabled by remember { mutableStateOf(false) }
+    var liveBytesPerSec by remember { mutableLongStateOf(0L) }
+    var anchorPosMs by remember { mutableLongStateOf((liveVideoState.currentTimeSec * 1000.0).toLong().coerceAtLeast(0L)) }
+    var anchorRealtimeMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var activeWebSubtitleLines by remember { mutableStateOf<List<String>>(emptyList()) }
+    var lastObservedTimeSec by remember { mutableDoubleStateOf(liveVideoState.currentTimeSec) }
+    var lastTimeAdvanceAtMs by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(liveVideoState.currentTimeSec, liveVideoState.playing, liveVideoState.isBuffering) {
+        anchorPosMs = (liveVideoState.currentTimeSec * 1000.0).toLong().coerceAtLeast(0L)
+        anchorRealtimeMs = SystemClock.elapsedRealtime()
+        if (liveVideoState.playing && kotlin.math.abs(liveVideoState.currentTimeSec - lastObservedTimeSec) > 0.03) {
+            lastObservedTimeSec = liveVideoState.currentTimeSec
+            lastTimeAdvanceAtMs = anchorRealtimeMs
+        } else if (!liveVideoState.playing) {
+            lastObservedTimeSec = liveVideoState.currentTimeSec
+        }
+    }
+    val recentlyAdvanced = liveVideoState.playing &&
+        lastTimeAdvanceAtMs > 0L &&
+        (SystemClock.elapsedRealtime() - lastTimeAdvanceAtMs) < 1200L &&
+        kotlin.math.abs(liveVideoState.currentTimeSec - lastObservedTimeSec) < 1.5
+
+    val latestLiveVideo by rememberUpdatedState(liveVideoState)
+    LaunchedEffect(webTimedCues, liveVideoState.playing, liveVideoState.isBuffering, liveVideoState.playbackRate, anchorPosMs) {
+        if (webTimedCues.isEmpty()) {
+            activeWebSubtitleLines = emptyList()
+            return@LaunchedEffect
+        }
+        fun computeLines(): List<String> {
+            val lv = latestLiveVideo
+            val rate = lv.playbackRate.takeIf { it > 0f } ?: 1f
+            val elapsed = if (lv.playing && !lv.isBuffering) {
+                ((SystemClock.elapsedRealtime() - anchorRealtimeMs) * rate).toLong().coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            val nowUs = (anchorPosMs + elapsed).coerceAtLeast(0L) * 1000L
+            return webTimedCues
+                .asSequence()
+                .filter { nowUs >= it.startUs && nowUs < it.endUs }
+                .flatMap { it.cues.asSequence() }
+                .mapNotNull { it.text?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+                .distinct()
+                .toList()
+        }
+        activeWebSubtitleLines = computeLines()
+        while (latestLiveVideo.playing && !latestLiveVideo.isBuffering) {
+            kotlinx.coroutines.delay(100L)
+            val next = computeLines()
+            if (next != activeWebSubtitleLines) {
+                activeWebSubtitleLines = next
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val uid = Process.myUid()
+        kotlinx.coroutines.delay(1000L)
+        var lastRx = withContext(Dispatchers.IO) { TrafficStats.getUidRxBytes(uid) }
+        var lastTs = System.currentTimeMillis()
+        while (true) {
+            kotlinx.coroutines.delay(1000L)
+            val nowRx = withContext(Dispatchers.IO) { TrafficStats.getUidRxBytes(uid) }
+            val nowTs = System.currentTimeMillis()
+            val dtMs = (nowTs - lastTs).coerceAtLeast(1L)
+            liveBytesPerSec = if (lastRx >= 0L && nowRx >= lastRx) {
+                ((nowRx - lastRx) * 1000L) / dtMs
+            } else 0L
+            lastRx = nowRx
+            lastTs = nowTs
+        }
+    }
+
+    val bestMedia = remember(activeTab.detectedMedia, liveVideoState.currentSrc) {
+        val srcUrl = liveVideoState.currentSrc
+        activeTab.detectedMedia.firstOrNull { srcUrl.isNotBlank() && it.url == srcUrl }
+            ?: activeTab.detectedMedia.lastOrNull { it.variants.isNotEmpty() || it.kind == MediaKind.HLS }
+            ?: activeTab.detectedMedia.lastOrNull()
+    }
+    val allSubtitles = remember(activeTab.detectedSubtitles, bestMedia, webLocalSubtitles) {
+        (activeTab.detectedSubtitles + (bestMedia?.subtitles ?: emptyList()) + webLocalSubtitles).distinctBy { it.url }
+    }
+    LaunchedEffect(allSubtitles, webSelectedSub, webSubLoading, webSubUserDismissed, activeTab.url) {
+        if (allSubtitles.isNotEmpty() && webSelectedSub == null && webSubLoading == null && !webSubUserDismissed) {
+            val preferred = CinemaPlayerController.pickPreferredSubtitle(allSubtitles) ?: return@LaunchedEffect
+            val ref = bestMedia?.referer?.ifBlank { activeTab.url } ?: activeTab.url
+            viewModel.selectWebSubtitle(
+                subUrl = preferred.url,
+                label = preferred.label,
+                referer = ref,
+                userAgent = bestMedia?.userAgent.orEmpty(),
+                cookie = bestMedia?.cookie.orEmpty(),
+                announce = false,
+            )
+        }
+    }
+
+    val posMs = (liveVideoState.currentTimeSec * 1000.0).toLong().coerceAtLeast(0L)
+    val durMs = (liveVideoState.durationSec * 1000.0).toLong().coerceAtLeast(0L)
+    val bufferedMs = (liveVideoState.bufferedSec * 1000.0).toLong().coerceAtLeast(posMs)
+    val resText = if (liveVideoState.videoWidth > 0 && liveVideoState.videoHeight > 0) {
+        "${liveVideoState.videoWidth} × ${liveVideoState.videoHeight}"
+    } else ""
+    val qualityOptions: List<QualityOption> = bestMedia?.variants.orEmpty()
+    val selectedQualityId = qualityOptions.firstOrNull {
+        it.height > 0 && it.height == liveVideoState.videoHeight
+    }?.id ?: if (qualityOptions.size == 1) qualityOptions.first().id else ""
+    val qualityLabel = resolveDisplayQualityLabel(
+        qualityOptions.firstOrNull { it.id == selectedQualityId }?.label.orEmpty(),
+        resText,
+    )
+    val resolvedTitle = fallbackTitle
+        .takeIf { it.isNotBlank() && it != "新标签页" && it != "about:blank" }
+        ?: liveVideoState.title.ifBlank { "网页视频" }
+    val techLines = buildList {
+        add("播放内核：网页直通（Chromium WebView）")
+        if (resText.isNotBlank()) add("分辨率：$resText")
+        if (bestMedia != null) add("流格式：${bestMedia.kind.name}")
+        if (allSubtitles.isNotEmpty()) add("字幕：${allSubtitles.size} 轨（外挂直渲染，零缓冲）")
+    }
+    val webHost = remember(activeTab.url) { hostOf(activeTab.url) }
+
+    UnifiedCinemaFullscreenOverlay(
+        title = resolvedTitle,
+        modeBadgeText = "网页直通",
+        sourceLine = listOf(webHost, "网页直通").filter { it.isNotBlank() }.joinToString(" · "),
+        kernelLabel = "网页直通（WebView）",
+        switchKernelLabel = "切换为原生硬解",
+        onNextSource = if (activeTab.detectedMedia.size > 1) {
+            { viewModel.playNextDetectedSource() }
+        } else null,
+        playing = liveVideoState.playing,
+        isBuffering = liveVideoState.isBuffering && !recentlyAdvanced,
+        positionMs = posMs,
+        bufferedMs = bufferedMs,
+        durationMs = durMs,
+        liveBytesPerSec = liveBytesPerSec,
+        resolutionText = resText,
+        qualityLabel = qualityLabel,
+        playbackRate = liveVideoState.playbackRate,
+        aspectMode = aspectMode,
+        supportedAspects = listOf(AspectRatioMode.FIT, AspectRatioMode.FILL, AspectRatioMode.STRETCH),
+        loopEnabled = loopEnabled,
+        sleepTimerMinutes = webSleepMinutes,
+        swipeGestureEnabled = swipeGestureEnabled,
+        longPressSpeed = longPressSpeed,
+        isInPipMode = isInPipMode,
+        qualityOptions = qualityOptions,
+        selectedQualityId = selectedQualityId,
+        subtitleOptions = allSubtitles,
+        selectedSubtitleUrl = webSelectedSub,
+        subtitleLoadingUrl = webSubLoading,
+        subtitleFontSizeSp = playerState.settings.subtitleStyle.fontSizeSp,
+        subtitleBgAlpha = playerState.settings.subtitleStyle.bgAlpha,
+        subtitleBottomFraction = playerState.settings.subtitleStyle.bottomPaddingFraction,
+        overlaySubtitleLines = activeWebSubtitleLines,
+        onPickLocalSubtitle = { webLocalSubtitleLauncher.launch(arrayOf("*/*")) },
+        dlnaDevices = playerState.dlnaDevices,
+        isScanningDlna = playerState.isScanningDlna,
+        techLines = techLines,
+        onBack = { viewModel.exitSeamlessFullscreen() },
+        onExitFullscreenToQueue = null,
+        onTogglePlay = { viewModel.seamlessTogglePlay() },
+        onSeekTo = { target ->
+            anchorPosMs = target
+            anchorRealtimeMs = SystemClock.elapsedRealtime()
+            viewModel.seamlessSeekTo(target)
+        },
+        onSeekBy = { delta ->
+            val curEst = anchorPosMs + if (latestLiveVideo.playing && !latestLiveVideo.isBuffering) {
+                val r = latestLiveVideo.playbackRate.takeIf { it > 0f } ?: 1f
+                ((SystemClock.elapsedRealtime() - anchorRealtimeMs) * r).toLong().coerceAtLeast(0L)
+            } else 0L
+            anchorPosMs = (curEst + delta).coerceAtLeast(0L)
+            anchorRealtimeMs = SystemClock.elapsedRealtime()
+            viewModel.seamlessSeekBy(delta)
+        },
+        onSetSpeed = { viewModel.seamlessSetSpeed(it) },
+        onSetAspect = { mode ->
+            aspectMode = mode
+            viewModel.seamlessSetAspect(mode)
+        },
+        onSetLoop = { enabled ->
+            loopEnabled = enabled
+            viewModel.seamlessSetLoop(enabled)
+        },
+        onSelectQuality = if (qualityOptions.size > 1) {
+            { q -> viewModel.switchSeamlessToExoPlayer(preferredQualityId = q.id) }
+        } else null,
+        onSelectSubtitle = { subUrl ->
+            val opt = allSubtitles.firstOrNull { it.url == subUrl }
+            val ref = bestMedia?.referer?.ifBlank { activeTab.url } ?: activeTab.url
+            viewModel.selectWebSubtitle(
+                subUrl = subUrl,
+                label = opt?.label.orEmpty(),
+                referer = ref,
+                userAgent = bestMedia?.userAgent.orEmpty(),
+                cookie = bestMedia?.cookie.orEmpty(),
+            )
+        },
+        onChangeSubtitleFontSize = { sz -> viewModel.playerController.updateSubtitleStyle { it.copy(fontSizeSp = sz) } },
+        onChangeSubtitleBgAlpha = { a -> viewModel.playerController.updateSubtitleStyle { it.copy(bgAlpha = a) } },
+        onChangeSubtitleBottomFraction = { f -> viewModel.playerController.updateSubtitleStyle { it.copy(bottomPaddingFraction = f) } },
+        onSetSleepTimer = { mins -> viewModel.setWebSleepTimer(mins) },
+        onDownload = { viewModel.openDownloaderSheet() },
+        onBackgroundAudio = { viewModel.switchSeamlessToExoPlayer(backgroundAudioOnly = true) },
+        onRequestPip = onRequestPip,
+        onCaptureScreenshot = null,
+        onScanDlna = { viewModel.playerController.scanDlnaDevices() },
+        onCastDlna = { device -> viewModel.castActiveWebVideoToDlna(device, resolvedTitle) },
+        onSwitchNativeDecoder = if (bestMedia != null && !bestMedia.url.startsWith("mse-record://")) {
+            { viewModel.switchSeamlessToExoPlayer() }
+        } else null,
+        videoBackgroundContent = null,
+        initialHudDelayMs = 120L,
+        overrideCutoutStart = overrideCutoutStart,
+    )
+}
+
+@Composable
+private fun FloatingVideoSnifferBar(
+    onDownload: () -> Unit,
+    onPip: () -> Unit,
+    onCinemaFullscreen: () -> Unit,
+) {
+    val colors = KinoTheme.colors
+    // Compact icon-only brand capsule anchored cleanly below the video player
+    Surface(
+        modifier = Modifier
+            .wrapContentSize(unbounded = false)
+            .requiredHeight(46.dp),
+        shape = CircleShape,
+        color = Color.Transparent,
+        shadowElevation = 6.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .requiredHeight(46.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(colors.primary, colors.primaryDeep),
+                    ),
+                    shape = CircleShape,
+                )
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onDownload),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = KinoIcons.Download,
+                    contentDescription = "下载视频",
+                    tint = colors.onPrimary,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onPip),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = KinoIcons.Pip,
+                    contentDescription = "画中画",
+                    tint = colors.onPrimary,
+                    modifier = Modifier.size(21.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onCinemaFullscreen),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = KinoIcons.Fullscreen,
+                    contentDescription = "影院全屏",
+                    tint = colors.onPrimary,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FocusedOmniboxOverlay(
+    activeTab: BrowserTab,
+    addressBarPosition: AddressBarPosition,
+    bookmarks: List<BookmarkItem>,
+    searchEngine: String,
+    customSearchEngines: List<Pair<String, String>>,
+    onSelectSearchEngine: (String) -> Unit,
+    suggest: (String) -> List<OmniboxSuggestion>,
+    onDismiss: () -> Unit,
+    onSubmit: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val colors = KinoTheme.colors
+    val isTop = addressBarPosition == AddressBarPosition.TOP
+    val focusRequester = remember { FocusRequester() }
+    val textFieldState = rememberTextFieldState(initialText = "")
+    val urlScrollState = rememberScrollState()
+    var editScrollNonce by remember { mutableIntStateOf(0) }
+    var engineStripVisible by remember { mutableStateOf(false) }
+    var prevQueryText by remember { mutableStateOf("") }
+    var suggestions by remember { mutableStateOf<List<OmniboxSuggestion>>(emptyList()) }
+    val isQueryEmpty by remember(textFieldState) {
+        derivedStateOf { textFieldState.text.isEmpty() }
+    }
+
+    LaunchedEffect(textFieldState) {
+        snapshotFlow { textFieldState.text.toString() }.collect { raw ->
+            if (raw.contains('\n') || raw.contains('\r')) {
+                val noNewlines = raw.replace("\r", "").replace("\n", "")
+                val isSingleEnter = noNewlines == prevQueryText && (raw.length - prevQueryText.length) in 1..2
+                if (isSingleEnter) {
+                    textFieldState.edit {
+                        replace(0, length, prevQueryText)
+                        placeCursorAtEnd()
+                    }
+                    val trimmed = prevQueryText.trim()
+                    if (trimmed.isNotEmpty()) {
+                        onSubmit(trimmed)
+                    }
+                } else {
+                    val cleaned = if (noNewlines.trimStart().startsWith("http://", ignoreCase = true) ||
+                        noNewlines.trimStart().startsWith("https://", ignoreCase = true)
+                    ) {
+                        noNewlines.trim()
+                    } else {
+                        raw.replace(Regex("[\\r\\n]+"), " ").trim()
+                    }
+                    prevQueryText = cleaned
+                    textFieldState.edit {
+                        replace(0, length, cleaned)
+                        placeCursorAtEnd()
+                    }
+                }
+            } else {
+                prevQueryText = raw
+            }
+        }
+    }
+
+    LaunchedEffect(textFieldState) {
+        snapshotFlow { textFieldState.text.toString() }.collectLatest { q ->
+            if (q.isBlank()) {
+                suggestions = emptyList()
+            } else {
+                delay(90L)
+                suggestions = withContext(Dispatchers.Default) { suggest(q) }
+            }
+        }
+    }
+    val hasActivePage = activeTab.url.isNotBlank() && activeTab.url != "about:blank"
+    val quickShortcuts = remember(bookmarks) {
+        val pinned = bookmarks.filter { it.pinnedToHome }
+        (if (pinned.isNotEmpty()) pinned else bookmarks).take(8)
+    }
+    val allEngines = remember(customSearchEngines) {
+        listOf(
+            "百度" to "https://www.baidu.com/s?wd=%s",
+            "Bing" to "https://www.bing.com/search?q=%s",
+            "Google" to "https://www.google.com/search?q=%s",
+            "DuckDuckGo" to "https://duckduckgo.com/?q=%s",
+        ) + customSearchEngines
+    }
+
+    val clipboardText = remember {
+        runCatching {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+        }.getOrDefault("")
+    }
+
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+    }
+    LaunchedEffect(editScrollNonce) {
+        if (editScrollNonce > 0) {
+            kotlinx.coroutines.delay(40L)
+            textFieldState.edit { placeCursorAtEnd() }
+            urlScrollState.scrollTo(urlScrollState.maxValue)
+            focusRequester.requestFocus()
+        }
+    }
+
+    val fillTextForEdit: (String) -> Unit = { target ->
+        textFieldState.edit {
+            replace(0, length, target)
+            placeCursorAtEnd()
+        }
+        editScrollNonce++
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background)
+            .imePadding(),
+    ) {
+        if (isTop) {
+            OmniboxInputBar(
+                isTop = true,
+                textFieldState = textFieldState,
+                scrollState = urlScrollState,
+                searchEngine = searchEngine,
+                allEngines = allEngines,
+                engineStripVisible = engineStripVisible,
+                onToggleEngineStrip = { engineStripVisible = !engineStripVisible },
+                onSelectSearchEngine = onSelectSearchEngine,
+                focusRequester = focusRequester,
+                onDismiss = onDismiss,
+                onSubmit = onSubmit,
+            )
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (hasActivePage && isQueryEmpty) {
+                    item(key = "current_page") {
+                        OmniboxCurrentPageCard(
+                            activeTab = activeTab,
+                            onEditUrl = { fillTextForEdit(activeTab.url) },
+                        )
+                    }
+                }
+                if (clipboardText.isNotBlank() && isQueryEmpty) {
+                    item(key = "clipboard") {
+                        OmniboxClipboardCard(
+                            clipboardText = clipboardText,
+                            onClick = { onSubmit(clipboardText) },
+                        )
+                    }
+                }
+                if (isQueryEmpty && quickShortcuts.isNotEmpty()) {
+                    item(key = "shortcuts") {
+                        OmniboxShortcutsGrid(
+                            shortcuts = quickShortcuts,
+                            onOpen = onSubmit,
+                        )
+                    }
+                }
+                if (suggestions.isNotEmpty()) {
+                    item(key = "suggestions") {
+                        OmniboxSuggestionsCard(
+                            suggestions = suggestions,
+                            onSelect = onSubmit,
+                            onFill = { url -> fillTextForEdit(url) },
                         )
                     }
                 }
             }
         } else {
-            val trimmed = query.trim()
-            val isLikelyUrl = trimmed.startsWith("http://") ||
-                trimmed.startsWith("https://") ||
-                (trimmed.contains(".") && !trimmed.contains(" "))
-
-            Column(
+            LazyColumn(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .statusBarsPadding(),
+                reverseLayout = true,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .border(0.6.dp, colorScheme.dividerLine, RoundedCornerShape(20.dp)),
-                    cornerRadius = 20.dp,
-                    insideMargin = PaddingValues(vertical = 6.dp),
-                ) {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        item {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        keyboardController?.hide()
-                                        onNavigate(trimmed)
-                                    }
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                Icon(
-                                    imageVector = if (isLikelyUrl) Icons.Rounded.Public else MiuixIcons.Basic.Search,
-                                    contentDescription = null,
-                                    tint = colorScheme.primary,
-                                    modifier = Modifier.size(19.dp),
-                                )
-                                Text(
-                                    text = if (isLikelyUrl) "前往 $trimmed" else "搜索「$trimmed」",
-                                    color = colorScheme.onSurface,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        items(suggestions) { s ->
-                            OmniboxRow(
-                                icon = if (s.isBookmark) Icons.Rounded.Bookmark else Icons.Rounded.History,
-                                iconTint = if (s.isBookmark) colorScheme.primary else colorScheme.onSurfaceVariantActions,
-                                title = s.title,
-                                subtitle = s.url,
-                                onOpen = {
-                                    keyboardController?.hide()
-                                    onNavigate(s.url)
-                                },
-                                onFill = { fillUrlForEdit(s.url) },
-                            )
-                        }
+                if (suggestions.isNotEmpty()) {
+                    item(key = "suggestions") {
+                        OmniboxSuggestionsCard(
+                            suggestions = suggestions,
+                            onSelect = onSubmit,
+                            onFill = { url -> fillTextForEdit(url) },
+                        )
                     }
                 }
-                Spacer(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .clickable(
-                            indication = null,
-                            interactionSource = remember { MutableInteractionSource() },
-                        ) {
-                            keyboardController?.hide()
-                            onDismiss()
-                        },
-                )
+                if (hasActivePage && isQueryEmpty) {
+                    item(key = "current_page") {
+                        OmniboxCurrentPageCard(
+                            activeTab = activeTab,
+                            onEditUrl = { fillTextForEdit(activeTab.url) },
+                        )
+                    }
+                }
+                if (clipboardText.isNotBlank() && isQueryEmpty) {
+                    item(key = "clipboard") {
+                        OmniboxClipboardCard(
+                            clipboardText = clipboardText,
+                            onClick = { onSubmit(clipboardText) },
+                        )
+                    }
+                }
+                if (isQueryEmpty && quickShortcuts.isNotEmpty()) {
+                    item(key = "shortcuts") {
+                        OmniboxShortcutsGrid(
+                            shortcuts = quickShortcuts,
+                            onOpen = onSubmit,
+                        )
+                    }
+                }
             }
-        }
-    }
-}
-
-@Composable
-private fun ExternalRedirectConfirmDialog(
-    show: MutableState<Boolean>,
-    prompt: PendingRedirectPrompt,
-    onStay: () -> Unit,
-    onAllowOnce: () -> Unit,
-    onAlwaysAllowSite: () -> Unit,
-) {
-    val colorScheme = MiuixTheme.colorScheme
-    SuperDialog(
-        show = show,
-        title = if (prompt.isKnownAd) "已拦截广告页跳转" else "是否允许页面跳转？",
-        summary = "当前网页 (${prompt.sourceHost}) 试图跳转到第三方网站：",
-        onDismissRequest = onStay,
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.defaultColors(color = colorScheme.secondaryContainer),
-                insideMargin = PaddingValues(12.dp),
-            ) {
-                Text(prompt.targetHost, color = colorScheme.onSurface, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(prompt.targetUrl, color = colorScheme.onSurfaceVariantSummary, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TextButton(
-                    text = "允许本次",
-                    onClick = onAllowOnce,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    text = "留在当前页",
-                    onClick = onStay,
-                    colors = ButtonDefaults.textButtonColorsPrimary(),
-                    modifier = Modifier.weight(1f),
-                )
-            }
-
-            TextButton(
-                text = "始终允许 ${prompt.sourceHost} 跳转",
-                onClick = onAlwaysAllowSite,
-                modifier = Modifier.fillMaxWidth(),
+            OmniboxInputBar(
+                isTop = false,
+                textFieldState = textFieldState,
+                scrollState = urlScrollState,
+                searchEngine = searchEngine,
+                allEngines = allEngines,
+                engineStripVisible = engineStripVisible,
+                onToggleEngineStrip = { engineStripVisible = !engineStripVisible },
+                onSelectSearchEngine = onSelectSearchEngine,
+                focusRequester = focusRequester,
+                onDismiss = onDismiss,
+                onSubmit = onSubmit,
             )
         }
     }
 }
 
 @Composable
-private fun OmniboxRow(
-    icon: ImageVector,
-    iconTint: Color,
-    title: String,
-    subtitle: String,
-    onOpen: () -> Unit,
-    onFill: () -> Unit,
+private fun OmniboxCurrentPageCard(
+    activeTab: BrowserTab,
+    onEditUrl: () -> Unit,
 ) {
-    val colorScheme = MiuixTheme.colorScheme
+    val context = LocalContext.current
+    val colors = KinoTheme.colors
+    KinoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            KinoSiteFavicon(
+                url = activeTab.url,
+                title = activeTab.title,
+                containerSize = 32.dp,
+                iconSize = 20.dp,
+                cornerRadius = 9.dp,
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = activeTab.title,
+                    color = colors.textPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = activeTab.url,
+                    color = colors.textMuted,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = Icons.Rounded.Share,
+                contentDescription = "分享",
+                tint = colors.textSecondary,
+                modifier = Modifier
+                    .size(22.dp)
+                    .clickable {
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, activeTab.title)
+                            putExtra(Intent.EXTRA_TEXT, activeTab.url)
+                        }
+                        context.startActivity(Intent.createChooser(intent, "分享网页"))
+                    },
+            )
+            Icon(
+                imageVector = Icons.Rounded.ContentCopy,
+                contentDescription = "复制网址",
+                tint = colors.textSecondary,
+                modifier = Modifier
+                    .size(21.dp)
+                    .clickable {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("url", activeTab.url))
+                        Toast.makeText(context, "网址已复制", Toast.LENGTH_SHORT).show()
+                    },
+            )
+            Icon(
+                imageVector = Icons.Rounded.Edit,
+                contentDescription = "编辑长链接",
+                tint = colors.primary,
+                modifier = Modifier
+                    .size(21.dp)
+                    .clickable(onClick = onEditUrl),
+            )
+        }
+    }
+}
+
+@Composable
+private fun OmniboxClipboardCard(
+    clipboardText: String,
+    onClick: () -> Unit,
+) {
+    val colors = KinoTheme.colors
+    KinoCard(
+        modifier = Modifier.fillMaxWidth(),
+        onClick = onClick,
+    ) {
+        KinoSettingRow(
+            title = "粘贴并访问剪贴板内容",
+            subtitle = clipboardText,
+            icon = Icons.Rounded.ContentPaste,
+            iconTint = colors.primary,
+            iconBg = colors.primarySoft,
+            showChevron = true,
+        )
+    }
+}
+
+@Composable
+private fun OmniboxShortcutsGrid(
+    shortcuts: List<BookmarkItem>,
+    onOpen: (String) -> Unit,
+) {
+    val colors = KinoTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        shortcuts.chunked(4).forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                rowItems.forEach { bm ->
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { onOpen(bm.url) }
+                            .padding(vertical = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        KinoSiteFavicon(
+                            url = bm.url,
+                            title = bm.title,
+                            containerSize = 48.dp,
+                            iconSize = 26.dp,
+                            cornerRadius = 14.dp,
+                        )
+                        Text(
+                            text = bm.title,
+                            color = colors.textPrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+                repeat(4 - rowItems.size) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OmniboxSuggestionsCard(
+    suggestions: List<OmniboxSuggestion>,
+    onSelect: (String) -> Unit,
+    onFill: (String) -> Unit,
+) {
+    val colors = KinoTheme.colors
+    KinoCard(modifier = Modifier.fillMaxWidth()) {
+        suggestions.forEachIndexed { idx, sug ->
+            if (idx > 0) KinoDivider()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onSelect(sug.url) }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(
+                    imageVector = if (sug.isBookmark) Icons.Rounded.Bookmark else Icons.Rounded.History,
+                    contentDescription = null,
+                    tint = if (sug.isBookmark) colors.primary else colors.textMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = sug.title,
+                        color = colors.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = sug.url,
+                        color = colors.textMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                KinoIconButton(
+                    icon = Icons.Rounded.NorthWest,
+                    contentDescription = "填入",
+                    tint = colors.textMuted,
+                    iconSize = 18.dp,
+                    onClick = { onFill(sug.url) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OmniboxInputBar(
+    isTop: Boolean,
+    textFieldState: TextFieldState,
+    scrollState: ScrollState,
+    searchEngine: String,
+    allEngines: List<Pair<String, String>>,
+    engineStripVisible: Boolean,
+    onToggleEngineStrip: () -> Unit,
+    onSelectSearchEngine: (String) -> Unit,
+    focusRequester: FocusRequester,
+    onDismiss: () -> Unit,
+    onSubmit: (String) -> Unit,
+) {
+    val colors = KinoTheme.colors
+    Surface(
+        color = colors.surfaceCard,
+        shadowElevation = if (colors.isDark) 0.dp else 8.dp,
+        border = BorderStroke(0.6.dp, colors.borderHairline),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (isTop) Modifier.statusBarsPadding() else Modifier.navigationBarsPadding()),
+        ) {
+            if (isTop) {
+                OmniboxInputFieldRow(
+                    textFieldState = textFieldState,
+                    scrollState = scrollState,
+                    searchEngine = searchEngine,
+                    allEngines = allEngines,
+                    onToggleEngineStrip = onToggleEngineStrip,
+                    focusRequester = focusRequester,
+                    onDismiss = onDismiss,
+                    onSubmit = onSubmit,
+                )
+                OmniboxEngineSwitcherRow(
+                    visible = engineStripVisible,
+                    searchEngine = searchEngine,
+                    allEngines = allEngines,
+                    onSelectSearchEngine = onSelectSearchEngine,
+                    isTop = true,
+                )
+            } else {
+                OmniboxEngineSwitcherRow(
+                    visible = engineStripVisible,
+                    searchEngine = searchEngine,
+                    allEngines = allEngines,
+                    onSelectSearchEngine = onSelectSearchEngine,
+                    isTop = false,
+                )
+                OmniboxInputFieldRow(
+                    textFieldState = textFieldState,
+                    scrollState = scrollState,
+                    searchEngine = searchEngine,
+                    allEngines = allEngines,
+                    onToggleEngineStrip = onToggleEngineStrip,
+                    focusRequester = focusRequester,
+                    onDismiss = onDismiss,
+                    onSubmit = onSubmit,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OmniboxEngineSwitcherRow(
+    visible: Boolean,
+    searchEngine: String,
+    allEngines: List<Pair<String, String>>,
+    onSelectSearchEngine: (String) -> Unit,
+    isTop: Boolean,
+) {
+    val colors = KinoTheme.colors
+    AnimatedVisibility(visible = visible) {
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = if (isTop) 2.dp else 8.dp, bottom = if (isTop) 8.dp else 2.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(allEngines) { (name, template) ->
+                val selected = template == searchEngine
+                Surface(
+                    onClick = { onSelectSearchEngine(template) },
+                    shape = CircleShape,
+                    color = if (selected) colors.primarySoft else colors.surfaceSubtle,
+                    border = BorderStroke(
+                        width = if (selected) 1.2.dp else 0.8.dp,
+                        color = if (selected) colors.primary else colors.borderHairline,
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        SearchEngineBadge(template = template, size = 18.dp)
+                        Text(
+                            text = name,
+                            color = if (selected) colors.primaryDeep else colors.textPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OmniboxInputFieldRow(
+    textFieldState: TextFieldState,
+    scrollState: ScrollState,
+    searchEngine: String,
+    allEngines: List<Pair<String, String>>,
+    onToggleEngineStrip: () -> Unit,
+    focusRequester: FocusRequester,
+    onDismiss: () -> Unit,
+    onSubmit: (String) -> Unit,
+) {
+    val colors = KinoTheme.colors
+    val inputShape = RoundedCornerShape(24.dp)
+    val hasText = textFieldState.text.isNotEmpty()
+    val hasSubmittableText = textFieldState.text.toString().isNotBlank()
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onOpen)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(18.dp))
-        Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, color = colorScheme.onSurface, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(subtitle, color = colorScheme.onSurfaceVariantSummary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .defaultMinSize(minHeight = 46.dp)
+                .clip(inputShape)
+                .background(colors.surfaceSubtle)
+                .border(1.2.dp, colors.primary, inputShape)
+                .padding(
+                    start = if (hasText) 14.dp else 8.dp,
+                    end = if (hasText) 6.dp else 12.dp,
+                    top = 3.dp,
+                    bottom = 3.dp,
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (!hasText) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onToggleEngineStrip),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SearchEngineBadge(template = searchEngine, size = 22.dp)
+                }
+            }
+            BasicTextField(
+                state = textFieldState,
+                lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 6),
+                scrollState = scrollState,
+                textStyle = TextStyle(
+                    color = colors.textPrimary,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                ),
+                cursorBrush = SolidColor(colors.primary),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                onKeyboardAction = {
+                    val trimmed = textFieldState.text.toString().trim()
+                    if (trimmed.isNotEmpty()) onSubmit(trimmed)
+                },
+                decorator = { innerTextField ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp, bottom = 8.dp, end = 2.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (!hasText) {
+                            val engineName = allEngines.firstOrNull { it.second == searchEngine }?.first ?: "搜索"
+                            Text(
+                                text = "用 $engineName 搜索或输入网址",
+                                color = colors.textMuted,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        innerTextField()
+                    }
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .focusRequester(focusRequester),
+            )
+            if (hasText) {
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .clickable { textFieldState.clearText() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "清除",
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
         }
-        IconButton(onClick = onFill, minWidth = 32.dp, minHeight = 32.dp) {
-            Icon(Icons.Rounded.NorthWest, contentDescription = "填入", tint = colorScheme.onSurfaceVariantActions, modifier = Modifier.size(16.dp))
+        Text(
+            text = if (hasSubmittableText) "前往" else "取消",
+            color = if (hasSubmittableText) colors.primary else colors.primaryDeep,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable {
+                    if (hasSubmittableText) {
+                        onSubmit(textFieldState.text.toString().trim())
+                    } else {
+                        onDismiss()
+                    }
+                }
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+        )
+    }
+}
+
+@Composable
+private fun SearchEngineBadge(
+    template: String,
+    size: androidx.compose.ui.unit.Dp,
+) {
+    val colors = KinoTheme.colors
+    val lower = template.lowercase()
+    val (letter, accent) = when {
+        lower.contains("baidu.com") -> "百" to if (colors.isDark) Color(0xFF60A5FA) else Color(0xFF1D4ED8)
+        lower.contains("bing.com") -> "B" to if (colors.isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
+        lower.contains("google.com") -> "G" to if (colors.isDark) Color(0xFF60A5FA) else Color(0xFF2563EB)
+        lower.contains("duckduckgo.com") -> "D" to if (colors.isDark) Color(0xFFFB923C) else Color(0xFFEA580C)
+        else -> {
+            val host = runCatching { Uri.parse(template).host.orEmpty().removePrefix("www.") }.getOrDefault("")
+            (host.firstOrNull()?.uppercase() ?: "S") to colors.primary
+        }
+    }
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(accent.copy(alpha = if (colors.isDark) 0.22f else 0.13f))
+            .border(0.6.dp, accent.copy(alpha = if (colors.isDark) 0.36f else 0.24f), CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = letter,
+            color = accent,
+            fontSize = (size.value * 0.54f).sp,
+            fontWeight = FontWeight.SemiBold,
+            style = TextStyle(
+                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                lineHeight = (size.value * 0.60f).sp,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun MseRecordingBannerOverlay(
+    viewModel: BrowserViewModel,
+    modifier: Modifier = Modifier,
+) {
+    val rec by viewModel.mseRecording.collectAsState()
+    val colors = KinoTheme.colors
+    if (!rec.active && !rec.exporting) return
+
+    val mbText = remember(rec.totalBytes) {
+        String.format(java.util.Locale.US, "%.1f MB", rec.totalBytes / (1024.0 * 1024.0))
+    }
+    val pctText = if (rec.durationSec > 1.0) "${(rec.progressFraction * 100f).toInt().coerceIn(0, 100)}%" else ""
+
+    Surface(
+        modifier = modifier,
+        shape = CircleShape,
+        color = colors.surfaceCard.copy(alpha = 0.96f),
+        shadowElevation = 8.dp,
+        border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.4f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(if (rec.exporting) colors.shield else colors.error),
+            )
+            Text(
+                text = if (rec.exporting) {
+                    "正在封装 ${rec.containerHint.uppercase()}…"
+                } else {
+                    val mode = if (rec.fastMode) "极速缓存" else "边播边存"
+                    val gapHint = if (rec.hasDiscontinuity) "含跳段" else ""
+                    listOf(mode, pctText, mbText, gapHint).filter { it.isNotEmpty() }.joinToString(" · ")
+                },
+                color = colors.textPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (!rec.exporting) {
+                Surface(
+                    onClick = { viewModel.stopAndExportMseRecording() },
+                    shape = CircleShape,
+                    color = colors.primary,
+                ) {
+                    Text(
+                        text = "保存 ${rec.containerHint.uppercase()}",
+                        color = colors.onPrimary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(colors.surfaceSubtle)
+                        .clickable { viewModel.cancelMseRecording() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = KinoIcons.Close,
+                        contentDescription = "取消录制",
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun AddShortcutDialog(
-    show: MutableState<Boolean>,
+private fun RedirectPromptBanner(
+    prompt: PendingRedirectPrompt,
     onDismiss: () -> Unit,
-    onAdd: (String, String) -> Unit,
+    onAllowOnce: () -> Unit,
+    onAlwaysAllow: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    var title by remember { mutableStateOf("") }
-    var url by remember { mutableStateOf("") }
+    val colors = KinoTheme.colors
+    val badgeTint = if (prompt.isKnownAd) colors.error else colors.shield
+    val badgeBg = if (prompt.isKnownAd) colors.error.copy(alpha = 0.12f) else colors.shieldSoft
 
-    SuperDialog(
-        show = show,
-        title = "添加到主页捷径",
-        onDismissRequest = onDismiss,
+    LaunchedEffect(prompt.targetUrl, prompt.sourceHost) {
+        kotlinx.coroutines.delay(8000L)
+        onDismiss()
+    }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+        shape = RoundedCornerShape(20.dp),
+        color = colors.surfaceCard.copy(alpha = if (colors.isDark) 0.96f else 0.98f),
+        shadowElevation = if (colors.isDark) 6.dp else 12.dp,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (prompt.isKnownAd) colors.error.copy(alpha = 0.28f) else colors.borderHairline,
+        ),
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            TextField(
-                value = title,
-                onValueChange = { title = it },
-                label = "名称（可选）",
-                useLabelAsPlaceholder = true,
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            TextField(
-                value = url,
-                onValueChange = { url = it },
-                label = "网址（如 https://...）",
-                useLabelAsPlaceholder = true,
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(modifier = Modifier.height(4.dp))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                TextButton(
-                    text = "取消",
-                    onClick = onDismiss,
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(badgeBg),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = KinoIcons.Shield,
+                        contentDescription = null,
+                        tint = badgeTint,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+                Column(
                     modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    text = "添加",
-                    onClick = {
-                        onAdd(title, url)
-                        title = ""
-                        url = ""
-                    },
-                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
+                    Text(
+                        text = if (prompt.isKnownAd) "已拦截疑似广告跳转" else "已拦截外部网页跳转",
+                        color = colors.textPrimary,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = prompt.targetHost.ifBlank { prompt.targetUrl },
+                        color = colors.textMuted,
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(colors.surfaceSubtle)
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = KinoIcons.Close,
+                        contentDescription = "关闭",
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Surface(
+                    onClick = onAlwaysAllow,
+                    shape = CircleShape,
+                    color = colors.surfaceSubtle,
+                    border = BorderStroke(0.8.dp, colors.borderHairline),
                     modifier = Modifier.weight(1f),
-                )
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "始终信任此站",
+                            color = colors.textSecondary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                Surface(
+                    onClick = onAllowOnce,
+                    shape = CircleShape,
+                    color = if (prompt.isKnownAd) colors.primarySoft else colors.primary,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "放行一次",
+                            color = if (prompt.isKnownAd) colors.primaryDeep else colors.onPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
     }
