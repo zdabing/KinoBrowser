@@ -35,7 +35,7 @@ jobs:
 
       - uses: android-actions/setup-android@v3
         with:
-          packages: "platforms;android-37 platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+          packages: "platforms;android-37.0 platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -103,11 +103,11 @@ jobs:
           if [[ -n "${KINO_RELEASE_KEYSTORE_BASE64:-}" ]]; then
             echo "$KINO_RELEASE_KEYSTORE_BASE64" | base64 -d > /tmp/kino-release.jks
             export KINO_RELEASE_STORE_FILE=/tmp/kino-release.jks
-          elif [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" ]]; then
-            echo "::warning::KINO_RELEASE_KEYSTORE_BASE64 not configured; falling back to debug release signing for PR verification only."
+          elif [[ "${GITHUB_REF_TYPE:-}" != "tag" ]]; then
+            echo "::warning::KINO_RELEASE_KEYSTORE_BASE64 not configured; falling back to debug release signing for non-tag build."
             SIGNING_ARGS="-PallowDebugReleaseSigning=true"
           else
-            echo "::error::KINO_RELEASE_KEYSTORE_BASE64 is required for non-PR release builds."
+            echo "::error::KINO_RELEASE_KEYSTORE_BASE64 is required for tagged release builds."
             exit 1
           fi
           gradle -p android :app:assembleRelease --no-daemon $SIGNING_ARGS \

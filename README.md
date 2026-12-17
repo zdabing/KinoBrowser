@@ -64,7 +64,7 @@ An Android privacy and media browser built with **Kotlin + Jetpack Compose (Mate
 ### Prerequisites
 - **Rust**: stable toolchain + `cargo-ndk` + target `aarch64-linux-android` (`clippy` component for linting)
 - **Java & Gradle**: JDK 17 & Gradle `9.3.1`
-- **Android SDK**: `platforms;android-37`, `platforms;android-35`, `build-tools;35.0.0`, `ndk;27.2.12479018`
+- **Android SDK**: `platforms;android-37.0`, `platforms;android-35`, `build-tools;35.0.0`, `ndk;27.2.12479018`
 
 ### 1. Run Rust Tests & Clippy Lints
 ```bash
