@@ -3,6 +3,7 @@
 -keepclassmembers class * extends com.sun.jna.** { *; }
 -keep class uniffi.zbrowser_core.** { *; }
 -keepclassmembers class * extends uniffi.zbrowser_core.** { *; }
+-dontwarn uniffi.zbrowser_core.**
 -dontwarn com.sun.jna.**
 
 # FFmpegKit JNI callbacks
@@ -12,6 +13,7 @@
 # Bundled Chromium Cronet native callbacks
 -keep class org.chromium.net.** { *; }
 -dontwarn org.chromium.net.**
+-dontwarn org.chromium.base.**
 
 # WebView @JavascriptInterface bridges
 -keepattributes JavascriptInterface, *Annotation*, InnerClasses

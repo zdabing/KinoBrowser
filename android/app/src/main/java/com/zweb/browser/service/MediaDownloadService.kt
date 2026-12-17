@@ -401,10 +401,7 @@ class MediaDownloadService : Service() {
                 val dbTasks = CoreBridge.engine.listTasks()
                 val activeOrRetryableIds = dbTasks
                     .asSequence()
-                    .filter {
-                        it.state != DownloadTaskState.COMPLETED &&
-                            it.state != DownloadTaskState.CANCELLED
-                    }
+                    .filter { it.state != DownloadTaskState.COMPLETED }
                     .mapTo(HashSet()) { it.taskId }
                 val relayIterator = taskRelayContexts.keys.iterator()
                 while (relayIterator.hasNext()) {
