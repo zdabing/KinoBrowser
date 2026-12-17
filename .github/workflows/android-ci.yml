@@ -3,8 +3,18 @@ name: Android CI
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub Release with the built APK"
+        type: boolean
+        default: true
+      release_tag:
+        description: "Release tag (leave empty to use v<version_name>)"
+        type: string
+        default: ""
 
 jobs:
   rust-core-test:
@@ -25,6 +35,8 @@ jobs:
   android-apk:
     runs-on: ubuntu-latest
     needs: rust-core-test
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -76,24 +88,36 @@ jobs:
 
       - name: Compute release version
         id: ver
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-            BASE_VER="${GITHUB_REF_NAME#v}"
+            APP_VERSION_NAME="${GITHUB_REF_NAME#v}"
           else
             V_MAJ=$(grep -E '^VERSION_MAJOR=' android/version.properties | cut -d= -f2 | tr -d '[:space:]')
             V_MIN=$(grep -E '^VERSION_MINOR=' android/version.properties | cut -d= -f2 | tr -d '[:space:]')
             V_PAT=$(grep -E '^VERSION_PATCH=' android/version.properties | cut -d= -f2 | tr -d '[:space:]')
             BASE_VER="${V_MAJ:-0}.${V_MIN:-2}.${V_PAT:-0}"
+            APP_VERSION_NAME="${BASE_VER}.${GITHUB_RUN_NUMBER:-1}"
           fi
-          APP_VERSION_NAME="${BASE_VER}.${GITHUB_RUN_NUMBER:-1}"
           APP_VERSION_CODE=$(( $(date +%s) / 10 ))
+          CUSTOM_TAG=$(printf '%s' "${INPUT_RELEASE_TAG:-}" | xargs)
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${CUSTOM_TAG}" ]]; then
+            RELEASE_TAG="${CUSTOM_TAG}"
+          else
+            RELEASE_TAG="v${APP_VERSION_NAME}"
+          fi
           echo "version_name=${APP_VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "version_code=${APP_VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Run Android JVM unit tests
         run: gradle -p android :app:testDebugUnitTest --no-daemon
 
       - name: Assemble Release APK
+        id: assemble
         env:
           KINO_RELEASE_KEYSTORE_BASE64: ${{ secrets.KINO_RELEASE_KEYSTORE_BASE64 }}
           KINO_RELEASE_STORE_PASSWORD: ${{ secrets.KINO_RELEASE_STORE_PASSWORD }}
@@ -101,23 +125,48 @@ jobs:
           KINO_RELEASE_KEY_PASSWORD: ${{ secrets.KINO_RELEASE_KEY_PASSWORD }}
         run: |
           SIGNING_ARGS=""
+          SIGNING_MODE="release"
           if [[ -n "${KINO_RELEASE_KEYSTORE_BASE64:-}" ]]; then
             echo "$KINO_RELEASE_KEYSTORE_BASE64" | base64 -d > /tmp/kino-release.jks
             export KINO_RELEASE_STORE_FILE=/tmp/kino-release.jks
-          elif [[ "${GITHUB_REF_TYPE:-}" != "tag" ]]; then
-            echo "::warning::KINO_RELEASE_KEYSTORE_BASE64 not configured; falling back to debug release signing for non-tag build."
-            SIGNING_ARGS="-PallowDebugReleaseSigning=true"
           else
-            echo "::error::KINO_RELEASE_KEYSTORE_BASE64 is required for tagged release builds."
-            exit 1
+            echo "::warning::KINO_RELEASE_KEYSTORE_BASE64 not configured; falling back to debug release signing."
+            SIGNING_ARGS="-PallowDebugReleaseSigning=true"
+            SIGNING_MODE="debug"
           fi
           gradle -p android :app:assembleRelease --no-daemon $SIGNING_ARGS \
             -PappVersionName="${{ steps.ver.outputs.version_name }}" \
             -PappVersionCode="${{ steps.ver.outputs.version_code }}"
           BUILT_APK=$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)
-          cp "$BUILT_APK" "android/app/build/outputs/apk/release/KinoBrowser-v${{ steps.ver.outputs.version_name }}-arm64-v8a.apk"
+          APK_PATH="android/app/build/outputs/apk/release/KinoBrowser-v${{ steps.ver.outputs.version_name }}-arm64-v8a.apk"
+          cp "$BUILT_APK" "$APK_PATH"
+          echo "apk_path=${APK_PATH}" >> "$GITHUB_OUTPUT"
+          echo "signing_mode=${SIGNING_MODE}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
           name: KinoBrowser-v${{ steps.ver.outputs.version_name }}-arm64-v8a
-          path: android/app/build/outputs/apk/release/KinoBrowser-v${{ steps.ver.outputs.version_name }}-arm64-v8a.apk
+          path: ${{ steps.assemble.outputs.apk_path }}
+
+      - name: Publish GitHub Release
+        if: ${{ github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.release_tag }}
+          APK_PATH: ${{ steps.assemble.outputs.apk_path }}
+          SIGNING_MODE: ${{ steps.assemble.outputs.signing_mode }}
+        run: |
+          SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
+          NOTES=$(printf '%s\n' "- **ABI**: \`arm64-v8a\`" "- **APK SHA-256**: \`${SHA256}\`")
+          if [[ "${SIGNING_MODE}" == "debug" ]]; then
+            NOTES=$(printf '%s\n%s\n' "$NOTES" "- **Signing**: Debug fallback signing (\`KINO_RELEASE_KEYSTORE_BASE64\` not configured)")
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" --clobber
+          else
+            gh release create "$TAG" "$APK_PATH" \
+              --target "${GITHUB_SHA}" \
+              --title "KinoBrowser ${TAG}" \
+              --notes "$NOTES" \
+              --generate-notes
+          fi

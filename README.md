@@ -92,6 +92,11 @@ gradle -p android :app:testDebugUnitTest --no-daemon
 gradle -p android :app:assembleRelease --no-daemon -PallowDebugReleaseSigning=true
 ```
 
+### 4. GitHub Releases & Signing
+- Pushing a `v*` tag (e.g. `v0.2.0`) or manually triggering the **Android CI** workflow (`workflow_dispatch` with `publish_release=true`) publishes a GitHub Release with the built `arm64-v8a` APK attached.
+- Branch pushes and PRs run all checks and upload the APK as a workflow Artifact without creating a Release.
+- Configure repository secrets `KINO_RELEASE_KEYSTORE_BASE64`, `KINO_RELEASE_STORE_PASSWORD`, `KINO_RELEASE_KEY_ALIAS`, and `KINO_RELEASE_KEY_PASSWORD` for production keystore signing (falls back to debug signing when unset).
+
 ---
 
 ## Acknowledgements
