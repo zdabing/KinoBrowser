@@ -78,8 +78,9 @@ mkdir -p android/app/src/main/assets/scripts
 cp shared-scripts/*.js android/app/src/main/assets/scripts/
 
 (cd core/zbrowser-core && cargo ndk -t arm64-v8a -o ../../android/app/src/main/jniLibs build --release --lib)
-(cd core/zbrowser-core && cargo run --features bindgen --bin uniffi-bindgen -- \
-  generate --library ../../android/app/src/main/jniLibs/arm64-v8a/libzbrowser_core.so \
+# Generate Kotlin bindings from an unstripped host build (Linux .so / macOS .dylib):
+(cd core/zbrowser-core && cargo build --lib && cargo run --features bindgen --bin uniffi-bindgen -- \
+  generate --library target/debug/libzbrowser_core.so \
   --language kotlin --out-dir ../../android/app/build/generated/source/uniffi)
 ```
 

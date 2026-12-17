@@ -65,9 +65,10 @@ jobs:
 
       - name: Generate UniFFI Kotlin bindings
         run: |
-          (cd core/zbrowser-core && cargo run --features bindgen --bin uniffi-bindgen -- \
-            generate --library ../../android/app/src/main/jniLibs/arm64-v8a/libzbrowser_core.so \
+          (cd core/zbrowser-core && cargo build --lib && cargo run --features bindgen --bin uniffi-bindgen -- \
+            generate --library target/debug/libzbrowser_core.so \
             --language kotlin --out-dir ../../android/app/build/generated/source/uniffi)
+          test -s android/app/build/generated/source/uniffi/uniffi/zbrowser_core/zbrowser_core.kt
 
       - uses: gradle/actions/setup-gradle@v4
         with:

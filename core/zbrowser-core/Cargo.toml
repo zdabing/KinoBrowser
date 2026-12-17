@@ -37,5 +37,5 @@ adblock = { version = "0.13.7", default-features = false, features = ["embedded-
 opt-level = "z"
 lto = true
 codegen-units = 1
-strip = "symbols"
+strip = "debuginfo"
 panic = "abort"
