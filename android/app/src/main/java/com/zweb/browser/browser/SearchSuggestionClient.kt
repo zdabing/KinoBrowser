@@ -20,7 +20,12 @@ object SearchSuggestionClient {
         val clean = query.trim()
         if (clean.isEmpty() || clean.length > 120 || looksLikeUrlOrHost(clean)) return ""
         val enc = URLEncoder.encode(clean, "UTF-8")
-        val host = runCatching { URI(searchEngineTemplate).host?.lowercase().orEmpty() }.getOrDefault("")
+        val baseTemplate = searchEngineTemplate
+            .trim()
+            .substringBefore('?')
+            .substringBefore('#')
+            .replace("%s", "q")
+        val host = runCatching { URI(baseTemplate).host?.lowercase().orEmpty() }.getOrDefault("")
         return when {
             "google" in host -> "https://suggestqueries.google.com/complete/search?client=firefox&q=$enc"
             "baidu" in host -> "https://suggestion.baidu.com/su?wd=$enc&action=opensearch"
