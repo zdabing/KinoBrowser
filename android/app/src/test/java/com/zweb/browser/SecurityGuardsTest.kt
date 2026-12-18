@@ -157,4 +157,45 @@ class SecurityGuardsTest {
         assertTrue(ZWebViewController.shouldIgnoreMainFrameError("https://old.example.com", "net::ERR_TIMED_OUT", "https://new.example.org"))
         assertFalse(ZWebViewController.shouldIgnoreMainFrameError("https://www.google.com/search?q=test", "net::ERR_TIMED_OUT", "https://www.google.com/search?q=test"))
     }
+
+    @Test
+    fun iframeTokenSessionAndRemotePushHeaders_preservePlayerOrigin() {
+        assertTrue(
+            ZWebViewController.isAllowedTokenSessionForOrigin(
+                sourceOrigin = "https://player.embed.example",
+                playerUrl = "https://player.embed.example/embed/42",
+                claimedOrigin = "https://player.embed.example",
+            )
+        )
+        assertFalse(
+            ZWebViewController.isAllowedTokenSessionForOrigin(
+                sourceOrigin = "https://player.embed.example",
+                playerUrl = "https://evil.example/steal",
+                claimedOrigin = "https://player.embed.example",
+            )
+        )
+        assertFalse(
+            ZWebViewController.isAllowedTokenSessionForOrigin(
+                sourceOrigin = "null",
+                playerUrl = "https://player.embed.example/embed/42",
+                claimedOrigin = "",
+            )
+        )
+
+        val effRef = RemoteDownloaderClient.resolveEffectiveVideoReferer(
+            explicitReferer = "",
+            sessionPlayerUrl = "https://player.embed.example/embed/42",
+            defaultReferer = "https://site.example/watch/1",
+            pageUrl = "https://site.example/watch/1",
+        )
+        assertEquals("https://player.embed.example/embed/42", effRef)
+        assertEquals(
+            "https://player.embed.example",
+            RemoteDownloaderClient.resolveEffectiveOrigin(
+                explicitOrigin = "",
+                sourcePageUrl = effRef,
+                targetUrl = "https://cdn.example.net/stream.m3u8",
+            ),
+        )
+    }
 }

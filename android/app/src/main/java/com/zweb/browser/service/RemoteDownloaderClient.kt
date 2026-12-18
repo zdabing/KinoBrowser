@@ -171,7 +171,20 @@ object RemoteDownloaderClient {
         return sanitizeHeaderValue(webViewCookie)
     }
 
-    private fun resolveEffectiveOrigin(
+    internal fun resolveEffectiveVideoReferer(
+        explicitReferer: String,
+        sessionPlayerUrl: String,
+        defaultReferer: String,
+        pageUrl: String,
+    ): String = sanitizeHeaderValue(explicitReferer)
+        .ifEmpty { sanitizeHeaderValue(sessionPlayerUrl) }
+        .ifEmpty { sanitizeHeaderValue(defaultReferer) }
+        .ifEmpty {
+            val cleanPage = sanitizeHeaderValue(pageUrl)
+            if (MediaSniffRules.isRemotePushableHttpUrl(cleanPage)) cleanPage else ""
+        }
+
+    internal fun resolveEffectiveOrigin(
         explicitOrigin: String,
         sourcePageUrl: String,
         targetUrl: String,
@@ -313,6 +326,7 @@ object RemoteDownloaderClient {
         val base = serverUrl.trimEnd('/').replace(Regex("/api/cat-catch$", RegexOption.IGNORE_CASE), "")
         val endpoint = "$base/api/cat-catch"
         val normalizedSession = normalizeValidTokenSession(tokenSessionJson)
+        val sessionPlayerUrl = normalizedSession?.optString("playerUrl")?.trim().orEmpty()
 
         val dataArray = JSONArray().apply {
             supportedVideos.forEachIndexed { idx, sel ->
@@ -323,11 +337,17 @@ object RemoteDownloaderClient {
                 val isHls = mime == "application/vnd.apple.mpegurl"
                 val fileName = if (supportedVideos.size <= 1) "$safeTitle$ext" else "${safeTitle}_${idx + 1}$ext"
 
-                val effOrigin = resolveEffectiveOrigin(media.origin, srcPage, targetUrl)
+                val effReferer = resolveEffectiveVideoReferer(
+                    explicitReferer = media.referer,
+                    sessionPlayerUrl = sessionPlayerUrl,
+                    defaultReferer = defaultReferer,
+                    pageUrl = srcPage,
+                )
+                val effOrigin = resolveEffectiveOrigin(media.origin, effReferer.ifEmpty { srcPage }, targetUrl)
                 val effCookie = resolveScopedCookie(media.cookie, media.url, targetUrl)
                 val effUa = sanitizeHeaderValue(media.userAgent)
                 val reqHeaders = JSONObject().apply {
-                    put("referer", sanitizeHeaderValue(media.referer))
+                    if (effReferer.isNotEmpty()) put("referer", effReferer)
                     if (effOrigin.isNotEmpty()) put("origin", effOrigin)
                     if (effUa.isNotEmpty()) put("user-agent", effUa)
                     if (effCookie.isNotEmpty()) put("cookie", effCookie)
@@ -341,7 +361,9 @@ object RemoteDownloaderClient {
                             put("sourceUrl", srcPage)
                         }
                         put("requestHeaders", reqHeaders)
-                        if (isHls && normalizedSession != null && MediaSniffRules.isSignedHlsUrl(targetUrl)) {
+                        val isSignedHls = MediaSniffRules.isSignedHlsUrl(targetUrl) ||
+                            MediaSniffRules.isSignedHlsUrl(media.url)
+                        if (isHls && normalizedSession != null && isSignedHls) {
                             put("tokenSession", JSONObject(normalizedSession.toString()))
                         }
                     }
@@ -449,8 +471,13 @@ object RemoteDownloaderClient {
             val srcPage = media.pageUrl.ifBlank { pageUrl }.trim()
             val (_, ext) = videoMimeAndExt(media, targetUrl)
             val fileName = if (videos.size <= 1) "$safeTitle$ext" else "${safeTitle}_${idx + 1}$ext"
-            val effRef = sanitizeHeaderValue(media.referer)
-            val effOrigin = resolveEffectiveOrigin(media.origin, srcPage, targetUrl)
+            val effRef = resolveEffectiveVideoReferer(
+                explicitReferer = media.referer,
+                sessionPlayerUrl = "",
+                defaultReferer = defaultReferer,
+                pageUrl = srcPage,
+            )
+            val effOrigin = resolveEffectiveOrigin(media.origin, effRef.ifEmpty { srcPage }, targetUrl)
             val effUa = sanitizeHeaderValue(media.userAgent)
             val effCookie = resolveScopedCookie(media.cookie, media.url, targetUrl)
             val reqHeaders = JSONObject().apply {

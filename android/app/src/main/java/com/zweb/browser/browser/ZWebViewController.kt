@@ -1659,11 +1659,10 @@ class ZWebViewController(
         return isAllowedHttpUrl(u, pageUrl) || (u.length <= 512 && u.startsWith("mse-record://", ignoreCase = true))
     }
 
-    private fun isSameOriginAsTab(sourceOrigin: String, tabPageUrl: String): Boolean {
+    private fun isAllowedBridgeOrigin(sourceOrigin: String, tabPageUrl: String): Boolean {
         val src = sourceOrigin.trim()
-        val tab = tabPageUrl.trim()
-        if (src.isEmpty() || src == "null" || tab.isEmpty() || tab == "about:blank") return false
-        return MediaSniffRules.isSameOrigin(src, tab)
+        if (src.isEmpty() || src == "null") return false
+        return isAllowedHttpUrl("$src/", tabPageUrl)
     }
 
     private fun handleHostMessage(tab: TabContext, rawJson: String, isMainFrame: Boolean, sourceOrigin: String) {
@@ -1713,7 +1712,7 @@ class ZWebViewController(
                 }
 
                 "inlineM3u8" -> root.optJSONObject("data")?.let { d ->
-                    if (!isMainFrame || !isSameOriginAsTab(sourceOrigin, tab.currentPageUrl)) return@let
+                    if (!isAllowedBridgeOrigin(sourceOrigin, tab.currentPageUrl)) return@let
                     val content = d.optString("content")
                     if (content.length > 512 * 1024) return@let
                     handleInlineM3u8(
@@ -1752,14 +1751,22 @@ class ZWebViewController(
 
                 "tokenSession" -> root.optJSONObject("data")?.let { parsed ->
                     if (!tabContexts.containsKey(tab.tabId)) return@let
-                    if (!isMainFrame || !isSameOriginAsTab(sourceOrigin, tab.currentPageUrl)) return@let
-                    val enriched = enrichTokenSessionCookie(tab, parsed)
+                    if (!isAllowedBridgeOrigin(sourceOrigin, tab.currentPageUrl)) return@let
+                    if (!isAllowedTokenSessionForOrigin(
+                            sourceOrigin = sourceOrigin,
+                            playerUrl = parsed.optString("playerUrl"),
+                            claimedOrigin = parsed.optString("origin"),
+                        )
+                    ) {
+                        return@let
+                    }
+                    val enriched = enrichTokenSessionCookie(tab, parsed, sourceOrigin)
                     callbacks.onTokenSessionCaptured(tab.tabId, enriched)
                 }
 
                 "tokenRefresh" -> root.optJSONObject("data")?.let { tr ->
                     if (!tabContexts.containsKey(tab.tabId)) return@let
-                    if (!isMainFrame || !isSameOriginAsTab(sourceOrigin, tab.currentPageUrl)) return@let
+                    if (!isAllowedBridgeOrigin(sourceOrigin, tab.currentPageUrl)) return@let
                     val token = tr.optString("token").trim()
                     val expires = tr.optString("expires").trim()
                     val tokenPath = tr.optString("tokenPath").ifBlank { tr.optString("token_path") }.trim()
@@ -1776,7 +1783,7 @@ class ZWebViewController(
                 }
 
                 "tokenUpdated" -> root.optJSONObject("data")?.let { obj ->
-                    if (!isMainFrame || !isSameOriginAsTab(sourceOrigin, tab.currentPageUrl)) return@let
+                    if (!isAllowedBridgeOrigin(sourceOrigin, tab.currentPageUrl)) return@let
                     val streamUrl = obj.optString("streamUrl").trim()
                     val expires = obj.optLong("expiresAtMs", 0L)
                     if (isAllowedHttpUrl(streamUrl, tab.currentPageUrl)) {
@@ -1855,14 +1862,24 @@ class ZWebViewController(
         }
     }
 
-    private fun enrichTokenSessionCookie(tab: TabContext, parsed: JSONObject): String {
-        val rawPlayerUrl = parsed.optString("playerUrl").ifBlank { parsed.optString("origin") }
+    private fun enrichTokenSessionCookie(
+        tab: TabContext,
+        parsed: JSONObject,
+        verifiedOrigin: String = tab.currentPageUrl,
+    ): String {
+        val rawPlayerUrl = parsed.optString("playerUrl").ifBlank { parsed.optString("origin") }.trim()
+        val effectiveBase = MediaSniffRules.extractOriginOrEmpty(verifiedOrigin)
+            .ifBlank { tab.currentPageUrl }
         val targetUrl = if (rawPlayerUrl.startsWith("http", ignoreCase = true) &&
-            isSameOriginAsTab(rawPlayerUrl, tab.currentPageUrl)
+            MediaSniffRules.isSameOrigin(rawPlayerUrl, effectiveBase)
         ) {
             rawPlayerUrl
         } else {
-            tab.currentPageUrl
+            effectiveBase
+        }
+        val targetOrigin = MediaSniffRules.extractOriginOrEmpty(targetUrl)
+        if (parsed.optString("origin").isBlank() && targetOrigin.isNotEmpty()) {
+            parsed.put("origin", targetOrigin)
         }
         val cm = cookieManagerFor(tab.webView, tab.isIncognito)
         val cookie = if (targetUrl.startsWith("http", ignoreCase = true)) {
@@ -1990,11 +2007,17 @@ class ZWebViewController(
             if (!tabPageUrl.startsWith("http", ignoreCase = true)) return
             val parsed = runCatching { JSONObject(sessionJson) }.getOrNull() ?: return
             val reportedPageUrl = parsed.optString("pageUrl").trim()
-            if (reportedPageUrl.isNotEmpty() && !isSameOriginAsTab(reportedPageUrl, tabPageUrl)) return
+            if (reportedPageUrl.isNotEmpty() && !isAllowedHttpUrl(reportedPageUrl, tabPageUrl)) return
             val reportedPlayerUrl = parsed.optString("playerUrl").trim()
-            if (reportedPlayerUrl.isNotEmpty() && !isSameOriginAsTab(reportedPlayerUrl, tabPageUrl)) return
+            if (reportedPlayerUrl.isNotEmpty() && !isAllowedHttpUrl(reportedPlayerUrl, tabPageUrl)) return
+            val verifiedOrigin = MediaSniffRules.extractOriginOrEmpty(
+                reportedPlayerUrl.ifEmpty { reportedPageUrl }.ifEmpty { tabPageUrl }
+            )
+            if (!isAllowedTokenSessionForOrigin(verifiedOrigin, reportedPlayerUrl, parsed.optString("origin"))) {
+                return
+            }
             val enriched = runCatching {
-                enrichTokenSessionCookie(tab, parsed)
+                enrichTokenSessionCookie(tab, parsed, verifiedOrigin)
             }.getOrDefault(sessionJson)
             callbacks.onTokenSessionCaptured(tab.tabId, enriched)
         }
@@ -2133,6 +2156,24 @@ class ZWebViewController(
                 return true
             }
             return false
+        }
+
+        internal fun isAllowedTokenSessionForOrigin(
+            sourceOrigin: String,
+            playerUrl: String,
+            claimedOrigin: String,
+        ): Boolean {
+            val baseOrigin = MediaSniffRules.extractOriginOrEmpty(sourceOrigin)
+            if (baseOrigin.isEmpty()) return false
+            val cleanPlayer = playerUrl.trim()
+            if (cleanPlayer.isNotEmpty() && !MediaSniffRules.isSameOrigin(cleanPlayer, baseOrigin)) {
+                return false
+            }
+            val cleanClaimed = claimedOrigin.trim()
+            if (cleanClaimed.isNotEmpty() && !MediaSniffRules.isSameOrigin(cleanClaimed, baseOrigin)) {
+                return false
+            }
+            return true
         }
 
         private val TRANSPARENT_COLLAPSED_HTML_BYTES =

@@ -35,7 +35,12 @@
                     if (url && /\.(m3u8|mpd)(\?|$)/i.test(url)) {
                         const expMs = extractExpiryMs(url);
                         if (expMs > Date.now()) {
-                            leaseApi.reportLease(url, expMs);
+                            try {
+                                activeSignedUrl = new URL(url, window.location.href).href;
+                            } catch (_) {
+                                activeSignedUrl = url;
+                            }
+                            leaseApi.reportLease(activeSignedUrl, expMs);
                         }
                     }
                 } catch (_) {}
@@ -99,6 +104,9 @@
                 throw new Error('invalid_token_payload');
             }
             const base = playerCfg.initialSignedUrl || playerCfg.signedUrl || activeSignedUrl;
+            if (!base) {
+                throw new Error('missing_base_stream_url');
+            }
             const nextUrl = leaseApi.applyTokenParams(base, data);
             const expiresAtMs = Number(data.expires) * 1000;
             activeSignedUrl = nextUrl;
