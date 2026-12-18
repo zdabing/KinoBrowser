@@ -806,7 +806,7 @@ example.com##+js(nostif, adblock, 1000)
 example.com##+js(rc, modal-open, body)
 exempt.com##+js(set, canRunAds, true)
 exempt.com#@#+js(set, canRunAds, true)
-",
+".to_string(),
             ParseOptions::default(),
         );
         let mut engine = Engine::new_with_filter_set(filter_set);
