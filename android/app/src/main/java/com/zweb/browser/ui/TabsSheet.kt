@@ -423,8 +423,10 @@ fun TabsOverlayScreen(
                         ) {
                             KinoSiteFavicon(
                                 url = entry.url,
-                                isIncognito = false,
-                                size = 28.dp,
+                                title = entry.title,
+                                containerSize = 32.dp,
+                                iconSize = 18.dp,
+                                cornerRadius = 9.dp,
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(

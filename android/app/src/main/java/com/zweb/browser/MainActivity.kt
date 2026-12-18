@@ -57,6 +57,7 @@ import com.zweb.browser.ui.OnboardingScreen
 import com.zweb.browser.ui.PrivacyShieldScreen
 import com.zweb.browser.ui.SettingsScreen
 import com.zweb.browser.ui.TabsOverlayScreen
+import com.zweb.browser.ui.UserScriptsScreen
 import com.zweb.browser.ui.theme.AppAppearanceConfig
 import com.zweb.browser.ui.theme.AppThemeMode
 import com.zweb.browser.ui.theme.KinoAppTheme
