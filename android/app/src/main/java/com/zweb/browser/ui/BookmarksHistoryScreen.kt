@@ -39,12 +39,10 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -69,12 +67,15 @@ import com.zweb.browser.ui.components.KinoCard
 import com.zweb.browser.ui.components.KinoDivider
 import com.zweb.browser.ui.components.KinoEmptyStateCard
 import com.zweb.browser.ui.components.KinoIconButton
+import com.zweb.browser.ui.components.KinoModalBottomSheet
 import com.zweb.browser.ui.components.KinoPrimaryPillButton
+import com.zweb.browser.ui.components.KinoSecondaryPillButton
 import com.zweb.browser.ui.components.KinoSectionHeader
 import com.zweb.browser.ui.components.KinoSegmentedControl
 import com.zweb.browser.ui.components.KinoSiteFavicon
 import com.zweb.browser.ui.components.KinoTextField
 import com.zweb.browser.ui.components.KinoTopBar
+import com.zweb.browser.ui.components.KinoTopBarActionPill
 import com.zweb.browser.ui.theme.KinoTheme
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -220,42 +221,29 @@ fun BookmarksHistoryScreen(
                             )
                         }
                         if (historySelectMode && selectedHistoryIds.isNotEmpty()) {
-                            Surface(
+                            KinoTopBarActionPill(
+                                text = "删 ${selectedHistoryIds.size}",
+                                leadingIcon = Icons.Rounded.DeleteOutline,
+                                containerColor = colors.errorSoft,
+                                contentColor = colors.error,
                                 onClick = {
                                     viewModel.deleteHistoryEntries(selectedHistoryIds)
                                     selectedHistoryIds = emptySet()
                                     historySelectMode = false
                                     Toast.makeText(context, "已删除选中记录", Toast.LENGTH_SHORT).show()
                                 },
-                                shape = CircleShape,
-                                color = colors.errorSoft,
-                            ) {
-                                Text(
-                                    text = "删 ${selectedHistoryIds.size}",
-                                    color = colors.error,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                )
-                            }
+                            )
                         } else {
-                            Surface(
+                            KinoTopBarActionPill(
+                                text = "清空",
+                                leadingIcon = Icons.Rounded.DeleteSweep,
+                                containerColor = colors.errorSoft,
+                                contentColor = colors.error,
                                 onClick = {
                                     viewModel.clearBrowsingData(clearHistory = true, clearCookies = false, clearCache = false)
                                     Toast.makeText(context, "浏览历史已清空", Toast.LENGTH_SHORT).show()
                                 },
-                                shape = CircleShape,
-                                color = colors.errorSoft,
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(Icons.Rounded.DeleteSweep, contentDescription = null, tint = colors.error, modifier = Modifier.size(15.dp))
-                                    Text("清空", color = colors.error, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                }
-                            }
+                            )
                         }
                     }
                 },
@@ -332,7 +320,7 @@ fun BookmarksHistoryScreen(
                                 KinoEmptyStateCard(
                                     icon = Icons.Rounded.BookmarkBorder,
                                     title = "暂无匹配书签",
-                                    description = "浏览网页时在底部快捷菜单中点击“收藏本页”，或点击右上角导入 Netscape HTML 书签。",
+                                    description = "浏览网页时可在菜单中收藏，或点击右上角导入书签文件",
                                 )
                             }
                         } else {
@@ -419,7 +407,7 @@ fun BookmarksHistoryScreen(
                                 KinoEmptyStateCard(
                                     icon = Icons.Rounded.History,
                                     title = "暂无浏览历史",
-                                    description = "正常浏览网页时会自动记录访问轨迹；无痕标签页不会留下任何历史记录。",
+                                    description = "浏览过的网页会显示在这里，无痕模式不会记录",
                                 )
                             }
                         } else {
@@ -514,32 +502,32 @@ fun BookmarksHistoryScreen(
 
     editingFolderBookmark?.let { bm ->
         var folderInput by remember(bm.id) { mutableStateOf(bm.folder) }
-        AlertDialog(
-            onDismissRequest = { editingFolderBookmark = null },
-            containerColor = colors.surfaceCard,
-            title = { Text("修改书签分组", color = colors.textPrimary, fontWeight = FontWeight.Bold) },
-            text = {
+        KinoModalBottomSheet(
+            onDismiss = { editingFolderBookmark = null },
+            title = "修改书签分组",
+            subtitle = bm.title.ifBlank { bm.url },
+        ) { _ ->
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 KinoTextField(
                     value = folderInput,
                     onValueChange = { folderInput = it },
                     placeholder = "例如：视频 / 工具 / 资讯",
                 )
-            },
-            confirmButton = {
-                TextButton(
+                KinoPrimaryPillButton(
+                    text = "保存",
                     onClick = {
                         viewModel.updateBookmarkFolder(bm.id, folderInput)
                         editingFolderBookmark = null
                     },
-                ) {
-                    Text("保存", color = colors.primaryDeep, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { editingFolderBookmark = null }) {
-                    Text("取消", color = colors.textSecondary)
-                }
-            },
-        )
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                KinoSecondaryPillButton(
+                    text = "取消",
+                    contentColor = colors.textSecondary,
+                    onClick = { editingFolderBookmark = null },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
     }
 }

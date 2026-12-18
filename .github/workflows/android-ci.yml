@@ -39,6 +39,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-java@v4
         with:
@@ -127,7 +129,8 @@ jobs:
           SIGNING_ARGS=""
           SIGNING_MODE="release"
           if [[ -n "${KINO_RELEASE_KEYSTORE_BASE64:-}" ]]; then
-            echo "$KINO_RELEASE_KEYSTORE_BASE64" | base64 -d > /tmp/kino-release.jks
+            printf '%s' "$KINO_RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > /tmp/kino-release.jks
+            test -s /tmp/kino-release.jks
             export KINO_RELEASE_STORE_FILE=/tmp/kino-release.jks
           else
             echo "::warning::KINO_RELEASE_KEYSTORE_BASE64 not configured; falling back to debug release signing."
@@ -155,16 +158,56 @@ jobs:
           TAG: ${{ steps.ver.outputs.release_tag }}
           APK_PATH: ${{ steps.assemble.outputs.apk_path }}
           SIGNING_MODE: ${{ steps.assemble.outputs.signing_mode }}
+          VERSION_NAME: ${{ steps.ver.outputs.version_name }}
+          VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
+          SIZE_BYTES=$(wc -c < "$APK_PATH" | tr -d '[:space:]')
+          APK_NAME=$(basename "$APK_PATH")
+          PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' "${GITHUB_SHA}^" 2>/dev/null || true)
+          if [[ -n "$PREV_TAG" ]]; then
+            CHANGELOG=$(git log --no-merges --pretty=format:'- %s' "${PREV_TAG}..${GITHUB_SHA}" | head -n 30 || true)
+          else
+            CHANGELOG=$(git log --no-merges --pretty=format:'- %s' -n 10 "${GITHUB_SHA}" || true)
+          fi
+          UPDATE_JSON="android/app/build/outputs/apk/release/update.json"
+          SHA256="$SHA256" SIZE_BYTES="$SIZE_BYTES" APK_NAME="$APK_NAME" CHANGELOG="$CHANGELOG" UPDATE_JSON="$UPDATE_JSON" \
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          apk_name = os.environ["APK_NAME"]
+          changelog = os.environ.get("CHANGELOG", "").strip()[:2000]
+          payload = {
+              "versionName": os.environ["VERSION_NAME"],
+              "versionCode": int(os.environ["VERSION_CODE"]),
+              "tag": tag,
+              "abi": "arm64-v8a",
+              "apkName": apk_name,
+              "apkUrl": f"https://github.com/{repo}/releases/download/{tag}/{apk_name}",
+              "releaseUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "sha256": os.environ["SHA256"],
+              "sizeBytes": int(os.environ["SIZE_BYTES"]),
+              "signingMode": os.environ["SIGNING_MODE"],
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "changelog": changelog,
+          }
+          with open(os.environ["UPDATE_JSON"], "w", encoding="utf-8") as f:
+              json.dump(payload, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
           NOTES=$(printf '%s\n' "- **ABI**: \`arm64-v8a\`" "- **APK SHA-256**: \`${SHA256}\`")
           if [[ "${SIGNING_MODE}" == "debug" ]]; then
             NOTES=$(printf '%s\n%s\n' "$NOTES" "- **Signing**: Debug fallback signing (\`KINO_RELEASE_KEYSTORE_BASE64\` not configured)")
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK_PATH" --clobber
+            gh release upload "$TAG" "$APK_PATH" "$UPDATE_JSON" --clobber
           else
-            gh release create "$TAG" "$APK_PATH" \
+            gh release create "$TAG" "$APK_PATH" "$UPDATE_JSON" \
               --target "${GITHUB_SHA}" \
               --title "KinoBrowser ${TAG}" \
               --notes "$NOTES" \

@@ -343,3 +343,39 @@ enum class AppRoute {
     PRIVACY,
     SETTINGS,
 }
+
+enum class PageTranslateMode {
+    OFF,
+    BILINGUAL,
+    REPLACE,
+}
+
+enum class TranslateTargetLang(
+    val code: String,
+    val googleCode: String,
+    val bingCode: String,
+    val label: String,
+    val shortLabel: String,
+) {
+    ZH_CN("zh-CN", "zh-CN", "zh-Hans", "简体中文", "中文"),
+    ZH_TW("zh-TW", "zh-TW", "zh-Hant", "繁體中文", "繁中"),
+    EN("en", "en", "en", "英语", "EN"),
+    JA("ja", "ja", "ja", "日语", "日语"),
+    KO("ko", "ko", "ko", "韩语", "韩语");
+
+    companion object {
+        fun fromCode(code: String): TranslateTargetLang =
+            entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: ZH_CN
+    }
+}
+
+@Immutable
+data class PageTranslateState(
+    val barVisible: Boolean = false,
+    val mode: PageTranslateMode = PageTranslateMode.OFF,
+    val targetLang: TranslateTargetLang = TranslateTargetLang.ZH_CN,
+    val isTranslating: Boolean = false,
+    val translatedBlocks: Int = 0,
+    val totalBlocks: Int = 0,
+    val errorMessage: String? = null,
+)

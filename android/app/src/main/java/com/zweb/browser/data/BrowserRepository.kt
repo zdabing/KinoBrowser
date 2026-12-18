@@ -62,6 +62,7 @@ class BrowserRepository(context: Context) {
     val privacyConfig: StateFlow<PrivacyShieldConfig> = _privacyConfig.asStateFlow()
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val criticalLoadDeferred = CompletableDeferred<Unit>()
     private val initialLoadDeferred = CompletableDeferred<Unit>()
     private val pendingBlockedAds = AtomicInteger(0)
     private val pendingBlockedPopups = AtomicInteger(0)
@@ -93,11 +94,20 @@ class BrowserRepository(context: Context) {
     init {
         ioScope.launch {
             try {
-                loadAll()
+                loadCritical()
+            } finally {
+                criticalLoadDeferred.complete(Unit)
+            }
+            try {
+                loadSecondary()
             } finally {
                 initialLoadDeferred.complete(Unit)
             }
         }
+    }
+
+    suspend fun awaitCriticalLoad() {
+        criticalLoadDeferred.await()
     }
 
     suspend fun awaitInitialLoad() {
@@ -138,7 +148,21 @@ class BrowserRepository(context: Context) {
         }
     }
 
-    private fun loadAll() {
+    private fun loadCritical() {
+        _privacyConfig.value = if (privacyFile.exists()) {
+            runCatching { json.decodeFromString<PrivacyShieldConfig>(privacyFile.readText()) }.getOrDefault(PrivacyShieldConfig())
+        } else {
+            PrivacyShieldConfig()
+        }
+
+        restoredTabSession = if (tabsSessionFile.exists()) {
+            runCatching { json.decodeFromString<PersistedTabSession>(tabsSessionFile.readText()) }.getOrNull()
+        } else {
+            null
+        }
+    }
+
+    private fun loadSecondary() {
         val loadedBookmarks = if (bookmarksFile.exists()) {
             runCatching { json.decodeFromString<List<BookmarkItem>>(bookmarksFile.readText()) }.getOrNull()
         } else {
@@ -150,18 +174,6 @@ class BrowserRepository(context: Context) {
             runCatching { json.decodeFromString<List<HistoryEntry>>(historyFile.readText()) }.getOrDefault(emptyList())
         } else {
             emptyList()
-        }
-
-        _privacyConfig.value = if (privacyFile.exists()) {
-            runCatching { json.decodeFromString<PrivacyShieldConfig>(privacyFile.readText()) }.getOrDefault(PrivacyShieldConfig())
-        } else {
-            PrivacyShieldConfig()
-        }
-
-        restoredTabSession = if (tabsSessionFile.exists()) {
-            runCatching { json.decodeFromString<PersistedTabSession>(tabsSessionFile.readText()) }.getOrNull()
-        } else {
-            null
         }
     }
 

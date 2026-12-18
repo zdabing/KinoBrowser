@@ -108,7 +108,7 @@ object KinoCinemaColors {
     val HudGlassDark = Color(0x990B0D12)
     val HudBorder = Color(0x1EFFFFFF)
     val Accent = Color(0xFF246BFD)
-    val BufferTrack = Color(0x59FFFFFF)
+    val BufferTrack = Color(0x80FFFFFF)
 }
 
 private fun contrastOnAccent(accent: Color): Color {

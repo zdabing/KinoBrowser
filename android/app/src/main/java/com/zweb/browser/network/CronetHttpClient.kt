@@ -7,9 +7,14 @@ import org.chromium.net.CronetException
 import org.chromium.net.UploadDataProviders
 import org.chromium.net.UrlRequest
 import org.chromium.net.UrlResponseInfo
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import kotlinx.coroutines.CancellationException
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
@@ -331,8 +336,18 @@ object CronetHttpClient {
         cookie: String,
         timeoutMs: Int = 8000,
         maxBytes: Int = 16 * 1024 * 1024,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): Pair<String, String> {
-        val res = fetchBytesWithFinalUrl(startUrl, referer, origin, userAgent, cookie, timeoutMs, maxBytes)
+        val res = fetchBytesWithFinalUrl(
+            startUrl = startUrl,
+            referer = referer,
+            origin = origin,
+            userAgent = userAgent,
+            cookie = cookie,
+            timeoutMs = timeoutMs,
+            maxBytes = maxBytes,
+            extraHeaders = extraHeaders,
+        )
         return String(res.bytes, StandardCharsets.UTF_8) to res.contentType
     }
 
@@ -345,8 +360,18 @@ object CronetHttpClient {
         cookie: String,
         timeoutMs: Int = 8000,
         maxBytes: Int = 16 * 1024 * 1024,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): Pair<ByteArray, String> {
-        val res = fetchBytesWithFinalUrl(startUrl, referer, origin, userAgent, cookie, timeoutMs, maxBytes)
+        val res = fetchBytesWithFinalUrl(
+            startUrl = startUrl,
+            referer = referer,
+            origin = origin,
+            userAgent = userAgent,
+            cookie = cookie,
+            timeoutMs = timeoutMs,
+            maxBytes = maxBytes,
+            extraHeaders = extraHeaders,
+        )
         return res.bytes to res.contentType
     }
 
@@ -358,11 +383,24 @@ object CronetHttpClient {
         cookie: String,
         timeoutMs: Int = 8000,
         maxBytes: Int = 16 * 1024 * 1024,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): FetchedBytes {
-        val cronet = engine ?: return fetchBytesFallback(startUrl, referer, origin, userAgent, cookie, timeoutMs, maxBytes)
+        val cronet = engine ?: return fetchBytesFallback(
+            startUrl = startUrl,
+            referer = referer,
+            origin = origin,
+            userAgent = userAgent,
+            cookie = cookie,
+            timeoutMs = timeoutMs,
+            maxBytes = maxBytes,
+            extraHeaders = extraHeaders,
+        )
         var currentUrl = startUrl
         repeat(5) {
             val headers = buildMap {
+                extraHeaders.forEach { (k, v) ->
+                    if (k.isNotBlank() && v.isNotBlank()) put(k, v)
+                }
                 if (referer.isNotBlank()) put("Referer", referer)
                 if (origin.isNotBlank()) put("Origin", origin)
                 if (userAgent.isNotBlank()) put("User-Agent", userAgent)
@@ -472,6 +510,127 @@ object CronetHttpClient {
         return resp.statusCode to String(resp.body, StandardCharsets.UTF_8)
     }
 
+    fun downloadFileWithRedirects(
+        startUrl: String,
+        destFile: File,
+        userAgent: String = "",
+        headers: Map<String, String> = emptyMap(),
+        idleTimeoutMs: Int = 30_000,
+        shouldCancel: () -> Boolean = { false },
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): Long {
+        val cronet = engine
+        var currentUrl = startUrl
+        repeat(6) {
+            if (shouldCancel()) throw CancellationException("下载已取消")
+            val mergedHeaders = buildMap {
+                headers.forEach { (k, v) ->
+                    if (k.isNotBlank() && v.isNotBlank()) put(k, v)
+                }
+                if (userAgent.isNotBlank() && keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                    put("User-Agent", userAgent)
+                }
+            }
+            if (cronet != null) {
+                var totalBytes = 0L
+                var downloaded = 0L
+                var redirectTarget: String? = null
+                var statusCode = 0
+                var streamOut: BufferedOutputStream? = null
+                val res = try {
+                    streamRequest(
+                        url = currentUrl,
+                        method = "GET",
+                        headers = mergedHeaders,
+                        idleTimeoutMs = idleTimeoutMs,
+                        onHeaders = { code, respHeaders ->
+                            statusCode = code
+                            if (code in 300..399) {
+                                redirectTarget = firstHeaderIgnoreCase(respHeaders, "Location")
+                                false
+                            } else if (code in 200..299) {
+                                totalBytes = firstHeaderIgnoreCase(respHeaders, "Content-Length")
+                                    .trim()
+                                    .toLongOrNull()
+                                    ?.takeIf { it > 0L }
+                                    ?: 0L
+                                destFile.parentFile?.mkdirs()
+                                streamOut = BufferedOutputStream(FileOutputStream(destFile, false), 64 * 1024)
+                                onProgress(0L, totalBytes)
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                        onChunk = { bytes, length ->
+                            if (shouldCancel()) return@streamRequest false
+                            val out = streamOut ?: return@streamRequest false
+                            out.write(bytes, 0, length)
+                            downloaded += length
+                            onProgress(downloaded, totalBytes)
+                            true
+                        },
+                    )
+                } finally {
+                    runCatching { streamOut?.close() }
+                }
+
+                if (shouldCancel()) throw CancellationException("下载已取消")
+                val redir = res.redirectLocation?.takeIf { it.isNotBlank() } ?: redirectTarget
+                if (!redir.isNullOrBlank()) {
+                    currentUrl = URL(URL(currentUrl), redir).toString()
+                    return@repeat
+                }
+                if (res.errorMessage != null) {
+                    throw IOException(res.errorMessage)
+                }
+                val finalStatus = if (res.statusCode > 0) res.statusCode else statusCode
+                if (finalStatus in 200..299) {
+                    return downloaded
+                }
+                throw IOException("HTTP $finalStatus")
+            } else {
+                val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = idleTimeoutMs.coerceAtMost(15_000)
+                    readTimeout = idleTimeoutMs
+                    instanceFollowRedirects = false
+                    mergedHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
+                }
+                try {
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val loc = conn.getHeaderField("Location") ?: throw IOException("重定向缺少 Location")
+                        currentUrl = URL(URL(currentUrl), loc).toString()
+                    } else if (code in 200..299) {
+                        val totalBytes = conn.contentLengthLong.takeIf { it > 0L } ?: 0L
+                        destFile.parentFile?.mkdirs()
+                        var downloaded = 0L
+                        onProgress(0L, totalBytes)
+                        conn.inputStream.use { input ->
+                            BufferedOutputStream(FileOutputStream(destFile, false), 64 * 1024).use { out ->
+                                val buf = ByteArray(32 * 1024)
+                                while (true) {
+                                    if (shouldCancel()) throw CancellationException("下载已取消")
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    out.write(buf, 0, n)
+                                    downloaded += n
+                                    onProgress(downloaded, totalBytes)
+                                }
+                            }
+                        }
+                        return downloaded
+                    } else {
+                        throw IOException("HTTP $code")
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }
+        }
+        throw IOException("重定向次数过多")
+    }
+
     private fun fetchBytesFallback(
         startUrl: String,
         referer: String,
@@ -480,6 +639,7 @@ object CronetHttpClient {
         cookie: String,
         timeoutMs: Int,
         maxBytes: Int = 16 * 1024 * 1024,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): FetchedBytes {
         var currentUrl = startUrl
         repeat(5) {
@@ -487,6 +647,9 @@ object CronetHttpClient {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 instanceFollowRedirects = false
+                extraHeaders.forEach { (k, v) ->
+                    if (k.isNotBlank() && v.isNotBlank()) setRequestProperty(k, v)
+                }
                 if (referer.isNotBlank()) setRequestProperty("Referer", referer)
                 if (origin.isNotBlank()) setRequestProperty("Origin", origin)
                 if (userAgent.isNotBlank()) setRequestProperty("User-Agent", userAgent)

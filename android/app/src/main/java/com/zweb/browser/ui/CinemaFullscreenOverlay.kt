@@ -820,7 +820,7 @@ fun UnifiedCinemaFullscreenOverlay(
                 .align(Alignment.TopCenter)
                 .zIndex(12f)
                 .displayCutoutPadding()
-                .padding(top = if (chromeVisible) 68.dp else 20.dp),
+                .padding(top = if (chromeVisible) 64.dp else 10.dp),
             enter = fadeIn(tween(140)),
             exit = fadeOut(tween(140)),
         ) {
@@ -829,10 +829,10 @@ fun UnifiedCinemaFullscreenOverlay(
         if (!isInPipMode) {
             val gestureShown = gestureOverlay != GestureOverlayState.Hidden
             val toastTop = when {
-                chromeVisible && gestureShown -> 112.dp
-                chromeVisible -> 68.dp
-                gestureShown -> 64.dp
-                else -> 20.dp
+                chromeVisible && gestureShown -> 104.dp
+                chromeVisible -> 64.dp
+                gestureShown -> 44.dp
+                else -> 14.dp
             }
             shownToast?.let { msg ->
                 Surface(

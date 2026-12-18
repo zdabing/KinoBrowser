@@ -14,7 +14,9 @@ import android.webkit.WebView
 import androidx.webkit.WebViewCompat
 import com.zweb.browser.browser.SnifferCallbacks
 import com.zweb.browser.browser.ZWebViewController
+import com.zweb.browser.model.PageTranslateMode
 import com.zweb.browser.model.PrivacyShieldConfig
+import com.zweb.browser.model.TranslateTargetLang
 import com.zweb.browser.network.CronetHttpClient
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -422,6 +424,21 @@ class ChromiumBrowserEngine(
         } else {
             mainHandler.post(invoke)
         }
+    }
+
+    override fun preloadAssets() {
+        controller.preloadScriptAssets()
+    }
+
+    override fun hasLiveWebView(tabId: String): Boolean = webViews.containsKey(tabId)
+
+    override fun controlPageTranslate(
+        tabId: String,
+        action: String,
+        mode: PageTranslateMode,
+        targetLang: TranslateTargetLang,
+    ) {
+        controller.controlPageTranslate(tabId, action, mode, targetLang)
     }
 
     override fun releaseAll() {

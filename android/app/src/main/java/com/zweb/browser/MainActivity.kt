@@ -14,6 +14,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.Rational
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -45,6 +46,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.zweb.browser.model.AppRoute
 import com.zweb.browser.model.DetectedMedia
+import com.zweb.browser.ui.AppUpdateBottomSheet
 import com.zweb.browser.ui.BookmarksHistoryScreen
 import com.zweb.browser.ui.BrowserScreen
 import com.zweb.browser.ui.BrowserViewModel
@@ -60,6 +62,8 @@ import com.zweb.browser.ui.theme.AppThemeMode
 import com.zweb.browser.ui.theme.KinoAppTheme
 import com.zweb.browser.ui.theme.KinoMotion
 import com.zweb.browser.ui.theme.KinoTheme
+import com.zweb.browser.update.AppUpdateManager
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -161,6 +165,7 @@ class MainActivity : ComponentActivity() {
             val playerVideoPortrait by viewModel.playerController.isPortraitVideo.collectAsState()
             val webVideoPortrait by viewModel.webVideoPortrait.collectAsState()
             val currentSourceUrl by viewModel.currentSourceUrl.collectAsState()
+            val updateState by viewModel.updateState.collectAsState()
 
             // Dual-orientation cinema player: only force sensor-landscape when in landscape fullscreen & not in PiP
             val isImmersiveLandscape = !isInPipMode && (isWebFullscreen || isSeamlessFullscreen || (route == AppRoute.PLAYER && playerLandscape))
@@ -176,6 +181,58 @@ class MainActivity : ComponentActivity() {
             var latestDownloaderMedia by remember { mutableStateOf<DetectedMedia?>(null) }
             var showDownloaderSheet by remember { mutableStateOf(false) }
             var askedNotificationPerm by remember { mutableStateOf(false) }
+            var pendingInstallApk by remember { mutableStateOf<File?>(null) }
+            val unknownSourcesLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.StartActivityForResult(),
+            ) {
+                val apk = pendingInstallApk
+                pendingInstallApk = null
+                if (apk != null && apk.exists()) {
+                    if (AppUpdateManager.canRequestPackageInstalls(this@MainActivity)) {
+                        runCatching {
+                            AppUpdateManager.launchApkInstall(this@MainActivity, apk)
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                this@MainActivity,
+                                "无法启动安装器：${err.message ?: "未知错误"}",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    } else {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "未获得安装未知应用权限，请在授权后重试",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
+            val triggerApkInstall: (File) -> Unit = { apkFile ->
+                if (!AppUpdateManager.canRequestPackageInstalls(this@MainActivity)) {
+                    pendingInstallApk = apkFile
+                    Toast.makeText(
+                        this@MainActivity,
+                        "请开启“允许来自此来源的应用”权限以安装更新",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    runCatching {
+                        unknownSourcesLauncher.launch(AppUpdateManager.buildUnknownSourcesSettingsIntent(this@MainActivity))
+                    }.onFailure {
+                        pendingInstallApk = null
+                        Toast.makeText(this@MainActivity, "无法打开安装权限设置页", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    runCatching {
+                        AppUpdateManager.launchApkInstall(this@MainActivity, apkFile)
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            this@MainActivity,
+                            "无法启动安装器：${err.message ?: "未知错误"}",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
             val notifPermissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestPermission(),
             ) { /* User choice honored; downloads proceed either way */ }
@@ -266,7 +323,7 @@ class MainActivity : ComponentActivity() {
                         activeTab.url != "about:blank"
 
                     BackHandler(
-                        enabled = canHandleBack && !showDownloaderSheet,
+                        enabled = canHandleBack && !showDownloaderSheet && !updateState.showSheet,
                     ) {
                         when {
                             showTabsOverlay -> showTabsOverlay = false
@@ -432,6 +489,19 @@ class MainActivity : ComponentActivity() {
                                     },
                                 )
                             }
+                        }
+
+                        if (updateState.showSheet) {
+                            AppUpdateBottomSheet(
+                                state = updateState,
+                                onDismiss = { viewModel.dismissUpdateSheet() },
+                                onStartDownload = { viewModel.startUpdateDownload() },
+                                onCancelDownload = { viewModel.cancelUpdateDownload() },
+                                onInstallApk = triggerApkInstall,
+                                onSkipVersion = { viewModel.skipUpdateVersion(it) },
+                                onRetryCheck = { viewModel.checkForAppUpdate(manual = true) },
+                                onOpenReleasePage = { viewModel.openReleasePageInBrowser(it) },
+                            )
                         }
                     }
                 }

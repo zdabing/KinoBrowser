@@ -3,6 +3,7 @@ package com.zweb.browser.browser
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
@@ -50,8 +51,11 @@ import com.zweb.browser.model.GenericDownloadPrompt
 import com.zweb.browser.model.HttpAuthPrompt
 import com.zweb.browser.model.JsDialogKind
 import com.zweb.browser.model.JsDialogPrompt
+import com.zweb.browser.model.PageTranslateMode
+import com.zweb.browser.model.PageTranslateState
 import com.zweb.browser.model.PrivacyShieldConfig
 import com.zweb.browser.model.SubtitleOption
+import com.zweb.browser.model.TranslateTargetLang
 import com.zweb.browser.model.WebContextMenuTarget
 import com.zweb.browser.model.WebPageError
 import com.zweb.browser.model.WebPermissionPrompt
@@ -67,6 +71,7 @@ import kotlinx.serialization.json.longOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.net.URI
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
@@ -100,6 +105,8 @@ interface SnifferCallbacks {
     fun onJsDialogRequested(tabId: String, prompt: JsDialogPrompt) {}
     fun onFindInPageUpdated(tabId: String, activeMatchOrdinal: Int, numberOfMatches: Int, isDoneCounting: Boolean) {}
     fun onPageError(tabId: String, error: WebPageError?) {}
+    fun onPageCommitted(tabId: String, url: String) {}
+    fun onPageTranslateStatusChanged(tabId: String, state: PageTranslateState) {}
 }
 
 class ZWebViewController(
@@ -129,6 +136,10 @@ class ZWebViewController(
         /** Blocked subresource URLs waiting to be collapsed in the page (see ad_cosmetic_collapse.js). */
         val pendingBlockedCollapse: MutableSet<String> = ConcurrentHashMap.newKeySet()
         val blockedCollapseScheduled = AtomicBoolean(false)
+        @Volatile var translateNavGeneration: Int = 0
+        @Volatile var translateActive: Boolean = false
+        val originScriptletHandlers: LinkedHashMap<String, ScriptHandler> = LinkedHashMap(8, 0.75f, true)
+        @Volatile var scriptletBundleVersion: Long = -1L
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -141,10 +152,24 @@ class ZWebViewController(
         ArrayBlockingQueue(64),
         ThreadPoolExecutor.DiscardOldestPolicy(),
     )
+    private val translateExecutor = ThreadPoolExecutor(
+        1,
+        2,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(32),
+        ThreadPoolExecutor.DiscardOldestPolicy(),
+    )
 
     private fun submitProbe(block: () -> Unit) {
         if (!probeExecutor.isShutdown) {
             runCatching { probeExecutor.execute(block) }
+        }
+    }
+
+    private fun submitTranslate(block: () -> Unit) {
+        if (!translateExecutor.isShutdown) {
+            runCatching { translateExecutor.execute(block) }
         }
     }
     private val tabContexts = ConcurrentHashMap<String, TabContext>()
@@ -269,7 +294,8 @@ class ZWebViewController(
     @Volatile
     private var desktopModeHosts: Set<String> = emptySet()
     @Volatile
-    private var webDarkModeEnabled: Boolean = false
+    private var webDarkModeEnabled: Boolean =
+        (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     @Volatile
     private var webTextZoomPercent: Int = 100
     @Volatile
@@ -287,12 +313,14 @@ class ZWebViewController(
         listOf(
             "scripts/privacy_shield.js",
             "scripts/ad_cosmetic_collapse.js",
+            "scripts/anti_adblock_defuser.js",
             "scripts/page_sniffer_core.js",
             "scripts/token_session_sniffer.js",
             "scripts/media_sniffer.js",
             "scripts/token_lease_adapter.js",
             "scripts/site_token_adapters.js",
             "scripts/video_overlay_bridge.js",
+            "scripts/page_translator.js",
         ).mapNotNull { path ->
             runCatching { context.assets.open(path).bufferedReader().use { it.readText() } }.getOrNull()
         }
@@ -302,7 +330,84 @@ class ZWebViewController(
         scriptAssets.joinToString(";\n")
     }
 
+    fun preloadScriptAssets() {
+        combinedDocumentStartScript
+    }
+
     private val cosmeticJsCache = LruCache<String, String>(64)
+    private val scriptletCache = LruCache<String, String>(96)
+
+    private fun clearTabScriptletHandlers(tab: TabContext) {
+        tab.originScriptletHandlers.values.forEach { handler ->
+            runCatching { handler.remove() }
+        }
+        tab.originScriptletHandlers.clear()
+    }
+
+    private fun ensureOriginScriptletInstalled(tab: TabContext, url: String) {
+        if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post {
+                if (tabContexts.containsKey(tab.tabId)) {
+                    ensureOriginScriptletInstalled(tab, url)
+                }
+            }
+            return
+        }
+        if (!tabContexts.containsKey(tab.tabId)) return
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
+        val origin = extractDocumentStartOrigin(url)
+        val host = AdBlockFilter.extractHost(url)
+        if (origin.isEmpty() || host.isBlank()) return
+
+        val shieldActive = adBlockEnabled && !AdBlockFilter.isHostInExemptList(host, privacyConfig.adExemptHosts)
+        if (!shieldActive) {
+            tab.originScriptletHandlers.remove(origin)?.let { h ->
+                runCatching { h.remove() }
+            }
+            return
+        }
+
+        val bundleVer = runCatching { CoreBridge.getAdblockBundleVersion() }.getOrDefault(0L)
+        if (tab.scriptletBundleVersion != bundleVer) {
+            clearTabScriptletHandlers(tab)
+            tab.scriptletBundleVersion = bundleVer
+        }
+        if (tab.originScriptletHandlers.containsKey(origin)) {
+            // Touch access-ordered LRU entry.
+            tab.originScriptletHandlers[origin]
+            return
+        }
+
+        val cacheKey = "$origin|$bundleVer"
+        val wrappedScript = scriptletCache.get(cacheKey) ?: run {
+            val raw = runCatching { CoreBridge.getInjectedScriptForUrl(url) }.getOrDefault("").trim()
+            val wrapped = if (raw.isEmpty()) {
+                ""
+            } else {
+                "(function(){if(window.__zbSpRan)return;window.__zbSpRan=1;try{\n$raw\n}catch(_){}})();"
+            }
+            scriptletCache.put(cacheKey, wrapped)
+            wrapped
+        }
+        if (wrappedScript.isEmpty()) return
+
+        while (tab.originScriptletHandlers.size >= MAX_ORIGIN_SCRIPTLET_HANDLERS) {
+            val eldest = tab.originScriptletHandlers.entries.iterator().next()
+            runCatching { eldest.value.remove() }
+            tab.originScriptletHandlers.remove(eldest.key)
+        }
+        val handler = runCatching {
+            WebViewCompat.addDocumentStartJavaScript(
+                tab.webView,
+                wrappedScript,
+                setOf(origin),
+            )
+        }.getOrNull()
+        if (handler != null) {
+            tab.originScriptletHandlers[origin] = handler
+        }
+    }
 
     private fun buildPrivacyConfigJson(config: PrivacyShieldConfig): String = JSONObject().apply {
         put("canvasProtection", config.canvasProtection)
@@ -322,6 +427,8 @@ class ZWebViewController(
         return "window.__zbrowserPrivacyConfig = $configJson;" +
             "window.__zbrowserPrivacyToken = $qNonce;" +
             "window.__zbrowserAdShieldToken = $qNonce;" +
+            "window.__zbrowserDefuserToken = $qNonce;" +
+            "window.__zbrowserTranslateToken = $qNonce;" +
             "window.__zbVideoCmdToken = $qNonce;" +
             "window.__zbMseToken = $qNonce;"
     }
@@ -336,8 +443,11 @@ class ZWebViewController(
         if (!url.startsWith("http", ignoreCase = true)) return
         val tab = tabContexts[tabId] ?: return
         tab.currentNavFailed = false
+        tab.translateNavGeneration++
+        tab.translateActive = false
         tab.currentPageUrl = url
         tab.currentPageHost = AdBlockFilter.extractHost(url)
+        ensureOriginScriptletInstalled(tab, url)
         syncTabDesktopMode(tab, url)
     }
 
@@ -401,11 +511,11 @@ class ZWebViewController(
     }
 
     private fun defaultWebViewBackgroundColor(): Int =
-        if (webDarkModeEnabled) 0xFF0E1116.toInt() else android.graphics.Color.WHITE
+        if (webDarkModeEnabled) 0xFF0E1116.toInt() else 0xFFF8F9FB.toInt()
 
     private fun applyWebDarkSettings(webView: WebView, enabled: Boolean) {
         if (tabContexts.values.none { it.webView === webView && it.activeCustomView != null }) {
-            webView.setBackgroundColor(if (enabled) 0xFF0E1116.toInt() else android.graphics.Color.WHITE)
+            webView.setBackgroundColor(if (enabled) 0xFF0E1116.toInt() else 0xFFF8F9FB.toInt())
         }
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
             runCatching {
@@ -447,6 +557,7 @@ class ZWebViewController(
             cleanupTabCustomView(removed, notifyHost = (tabId == activeTabId))
             runCatching { removed.privacyScriptHandler?.remove() }
             runCatching { removed.combinedScriptHandler?.remove() }
+            clearTabScriptletHandlers(removed)
             removed.privacyScriptHandler = null
             removed.combinedScriptHandler = null
             removed.webView.destroy()
@@ -463,6 +574,7 @@ class ZWebViewController(
             cleanupTabCustomView(ctx, notifyHost = false)
             runCatching { ctx.privacyScriptHandler?.remove() }
             runCatching { ctx.combinedScriptHandler?.remove() }
+            clearTabScriptletHandlers(ctx)
             ctx.privacyScriptHandler = null
             ctx.combinedScriptHandler = null
             ctx.webView.destroy()
@@ -472,6 +584,7 @@ class ZWebViewController(
             cleanupIncognitoProfile()
         }
         runCatching { probeExecutor.shutdownNow() }
+        runCatching { translateExecutor.shutdownNow() }
     }
 
     fun exitWebFullScreen(tabId: String? = null) {
@@ -527,10 +640,15 @@ class ZWebViewController(
                 val qNonce = JSONObject.quote(tab.bridgeNonce)
                 tab.webView.evaluateJavascript(
                     "if (typeof window.__zbrowserUpdatePrivacyConfig === 'function') window.__zbrowserUpdatePrivacyConfig($nextJson, $qNonce);" +
-                        "if (typeof window.__zbrowserUpdateAdShieldConfig === 'function') window.__zbrowserUpdateAdShieldConfig($nextJson, $qNonce);",
+                        "if (typeof window.__zbrowserUpdateAdShieldConfig === 'function') window.__zbrowserUpdateAdShieldConfig($nextJson, $qNonce);" +
+                        "if (typeof window.__zbrowserUpdateAntiAdblockConfig === 'function') window.__zbrowserUpdateAntiAdblockConfig($nextJson, $qNonce);",
                     null,
                 )
                 syncCosmeticAdHideCss(tab, tab.currentPageHost)
+                clearTabScriptletHandlers(tab)
+                if (tab.currentPageUrl.startsWith("http", ignoreCase = true)) {
+                    ensureOriginScriptletInstalled(tab, tab.currentPageUrl)
+                }
             }
         }
     }
@@ -712,7 +830,7 @@ class ZWebViewController(
             }
         }
 
-        ensureServiceWorkerFilterInstalled()
+        mainHandler.post { ensureServiceWorkerFilterInstalled() }
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             WebViewCompat.addWebMessageListener(
@@ -747,7 +865,7 @@ class ZWebViewController(
 
         webView.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                if (newProgress in 11..99 && lastReportedProgress in 1..99 && kotlin.math.abs(newProgress - lastReportedProgress) < 12) {
+                if (newProgress in 5..99 && lastReportedProgress in 1..99 && kotlin.math.abs(newProgress - lastReportedProgress) < 4) {
                     return
                 }
                 lastReportedProgress = newProgress
@@ -994,6 +1112,9 @@ class ZWebViewController(
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val targetUrl = request?.url?.toString() ?: return false
                 if (oneShotAllowedUrls.remove(targetUrl)) {
+                    if (request.isForMainFrame) {
+                        ensureOriginScriptletInstalled(tab, targetUrl)
+                    }
                     return false
                 }
                 val colonIdx = targetUrl.indexOf(':')
@@ -1050,8 +1171,14 @@ class ZWebViewController(
                 }
                 if (cleanedApplied) {
                     allowOneShotUrl(effectiveTargetUrl)
+                    if (isMainFrame) {
+                        ensureOriginScriptletInstalled(tab, effectiveTargetUrl)
+                    }
                     view?.loadUrl(effectiveTargetUrl)
                     return true
+                }
+                if (isMainFrame) {
+                    ensureOriginScriptletInstalled(tab, effectiveTargetUrl)
                 }
                 return false
             }
@@ -1065,6 +1192,7 @@ class ZWebViewController(
                     if (reqUrl.startsWith("http", ignoreCase = true)) {
                         tab.currentPageUrl = reqUrl
                         tab.currentPageHost = AdBlockFilter.extractHost(reqUrl)
+                        ensureOriginScriptletInstalled(tab, reqUrl)
                     }
                     return super.shouldInterceptRequest(view, request)
                 }
@@ -1114,6 +1242,8 @@ class ZWebViewController(
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 val safeUrl = url.orEmpty()
                 tab.currentNavFailed = false
+                tab.translateNavGeneration++
+                tab.translateActive = false
                 tab.currentPageUrl = safeUrl
                 tab.currentPageHost = AdBlockFilter.extractHost(safeUrl)
                 tab.currentPageTitle = view?.title.orEmpty()
@@ -1147,11 +1277,15 @@ class ZWebViewController(
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 val safeUrl = url.orEmpty()
-                if (tabContexts.containsKey(tab.tabId) &&
-                    !tab.currentNavFailed &&
-                    (safeUrl.startsWith("http://", ignoreCase = true) || safeUrl.startsWith("https://", ignoreCase = true))
-                ) {
-                    callbacks.onPageError(tab.tabId, null)
+                if (tabContexts.containsKey(tab.tabId)) {
+                    if (safeUrl.isNotBlank() && safeUrl != "about:blank") {
+                        callbacks.onPageCommitted(tab.tabId, safeUrl)
+                    }
+                    if (!tab.currentNavFailed &&
+                        (safeUrl.startsWith("http://", ignoreCase = true) || safeUrl.startsWith("https://", ignoreCase = true))
+                    ) {
+                        callbacks.onPageError(tab.tabId, null)
+                    }
                 }
                 if (view != null) {
                     val host = AdBlockFilter.extractHost(url ?: tab.currentPageUrl)
@@ -1174,6 +1308,9 @@ class ZWebViewController(
                     syncCosmeticAdHideCss(tab, tab.currentPageHost)
                 }
                 if (tabContexts.containsKey(tab.tabId)) {
+                    if (safeUrl.isNotBlank() && safeUrl != "about:blank") {
+                        callbacks.onPageCommitted(tab.tabId, safeUrl)
+                    }
                     callbacks.onPageStateChanged(
                         tabId = tab.tabId,
                         url = safeUrl,
@@ -1323,30 +1460,25 @@ class ZWebViewController(
     }
 
     private fun createBlockedWebResponse(request: WebResourceRequest): WebResourceResponse {
-        val dest = request.requestHeaders?.entries
+        val reqUrl = request.url?.toString().orEmpty()
+        val headers = request.requestHeaders
+        val dest = headers?.entries
             ?.firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }
             ?.value
-            ?.lowercase()
             .orEmpty()
-        return if (dest == "iframe" || dest == "frame") {
-            WebResourceResponse(
-                "text/html",
-                "utf-8",
-                200,
-                "OK",
-                BLOCKED_RESPONSE_HEADERS,
-                ByteArrayInputStream(TRANSPARENT_COLLAPSED_HTML_BYTES),
-            )
-        } else {
-            WebResourceResponse(
-                "text/plain",
-                "utf-8",
-                403,
-                "Blocked",
-                BLOCKED_RESPONSE_HEADERS,
-                ByteArrayInputStream(ByteArray(0)),
-            )
-        }
+        val accept = headers?.entries
+            ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }
+            ?.value
+            .orEmpty()
+        val surrogate = AdBlockSurrogates.selectSurrogate(reqUrl, dest, accept)
+        return WebResourceResponse(
+            surrogate.mimeType,
+            surrogate.encoding.ifEmpty { null },
+            200,
+            "OK",
+            BLOCKED_RESPONSE_HEADERS,
+            ByteArrayInputStream(surrogate.bytes),
+        )
     }
 
     private fun syncCosmeticAdHideCss(tab: TabContext, pageHost: String) {
@@ -1368,6 +1500,9 @@ class ZWebViewController(
                     window.__zbSiteCosmeticSelectors = [];
                     if (typeof window.__zbrowserUpdateAdShieldConfig === 'function') {
                       window.__zbrowserUpdateAdShieldConfig($privacyConfigJson, $qNonce);
+                    }
+                    if (typeof window.__zbrowserUpdateAntiAdblockConfig === 'function') {
+                      window.__zbrowserUpdateAntiAdblockConfig($privacyConfigJson, $qNonce);
                     }
                   } catch (_) {}
                 })();
@@ -1393,7 +1528,14 @@ class ZWebViewController(
                 .orEmpty()
                 .asSequence()
                 .map { it.trim() }
-                .filter { it.length in 2..260 && !it.contains('{') && !it.contains('}') && !it.contains('\r') && !it.contains('\n') }
+                .filter {
+                    it.length in 2..260 &&
+                        !it.contains('{') &&
+                        !it.contains('}') &&
+                        !it.contains('\r') &&
+                        !it.contains('\n') &&
+                        !BAIT_COSMETIC_SELECTOR_RE.matches(it)
+                }
                 .distinct()
                 .take(2500)
                 .toList()
@@ -1808,6 +1950,128 @@ class ZWebViewController(
                 "cosmeticQuery" -> root.optJSONObject("data")?.let { obj ->
                     handleCosmeticQuery(tab, obj)
                 }
+
+                "translateBatch" -> root.optJSONObject("data")?.let { obj ->
+                    if (isMainFrame) handleTranslateBatch(tab, obj)
+                }
+
+                "translateStatus" -> root.optJSONObject("data")?.let { obj ->
+                    if (isMainFrame) handleTranslateStatus(tab, obj)
+                }
+            }
+        }
+    }
+
+    fun controlPageTranslate(
+        tabId: String,
+        action: String,
+        mode: PageTranslateMode,
+        targetLang: TranslateTargetLang,
+    ) {
+        val tab = tabContexts[tabId] ?: return
+        val wantsActive = action != "stop" && mode != PageTranslateMode.OFF
+        tab.translateActive = wantsActive
+        val cmdJson = JSONObject().apply {
+            put("action", action)
+            put("mode", mode.name)
+            put("targetLang", targetLang.code)
+        }.toString()
+        val qNonce = JSONObject.quote(tab.bridgeNonce)
+        val js = "(function(){if(typeof window.__zbrowserTranslateCommand==='function'){window.__zbrowserTranslateCommand($cmdJson,$qNonce);return 'ok';}return 'missing';})();"
+        val runJs = Runnable {
+            if (!tabContexts.containsKey(tabId)) return@Runnable
+            runCatching {
+                tab.webView.evaluateJavascript(js) { evalResult ->
+                    if (wantsActive && evalResult != "\"ok\"") {
+                        tab.translateActive = false
+                        callbacks.onPageTranslateStatusChanged(
+                            tabId,
+                            PageTranslateState(
+                                barVisible = true,
+                                mode = mode,
+                                targetLang = targetLang,
+                                isTranslating = false,
+                                errorMessage = "当前页面暂不支持翻译",
+                            ),
+                        )
+                    }
+                }
+            }.onFailure {
+                if (wantsActive) {
+                    tab.translateActive = false
+                    callbacks.onPageTranslateStatusChanged(
+                        tabId,
+                        PageTranslateState(
+                            barVisible = true,
+                            mode = mode,
+                            targetLang = targetLang,
+                            isTranslating = false,
+                            errorMessage = "当前页面暂不支持翻译",
+                        ),
+                    )
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runJs.run()
+        } else {
+            mainHandler.post(runJs)
+        }
+    }
+
+    private fun handleTranslateBatch(tab: TabContext, obj: JSONObject) {
+        if (!tab.translateActive || !tabContexts.containsKey(tab.tabId)) return
+        val reqId = obj.optInt("reqId", -1)
+        if (reqId <= 0) return
+        val targetLang = TranslateTargetLang.fromCode(obj.optString("targetLang"))
+        val textsArr = obj.optJSONArray("texts") ?: return
+        val cap = minOf(textsArr.length(), 20)
+        val texts = buildList(cap) {
+            for (i in 0 until cap) {
+                add(textsArr.optString(i).take(2000))
+            }
+        }
+        val expectedNavGen = tab.translateNavGeneration
+        submitTranslate {
+            val result = WebPageTranslator.translateBatch(texts, targetLang)
+            val translationsJson = result.getOrNull()?.let { JSONArray(it).toString() } ?: "null"
+            val errorJson = JSONObject.quote(result.exceptionOrNull()?.message.orEmpty())
+            val qNonce = JSONObject.quote(tab.bridgeNonce)
+            val js = "if (typeof window.__zbrowserTranslateResponse === 'function') " +
+                "window.__zbrowserTranslateResponse($reqId, $translationsJson, $errorJson, $qNonce);"
+            mainHandler.post {
+                if (tab.translateActive && tabContexts.containsKey(tab.tabId) && tab.translateNavGeneration == expectedNavGen) {
+                    runCatching { tab.webView.evaluateJavascript(js, null) }
+                }
+            }
+        }
+    }
+
+    private fun handleTranslateStatus(tab: TabContext, obj: JSONObject) {
+        if (!tabContexts.containsKey(tab.tabId)) return
+        val mode = when (obj.optString("mode").uppercase()) {
+            "BILINGUAL" -> PageTranslateMode.BILINGUAL
+            "REPLACE" -> PageTranslateMode.REPLACE
+            else -> PageTranslateMode.OFF
+        }
+        if (!tab.translateActive && mode != PageTranslateMode.OFF) return
+        val targetLang = TranslateTargetLang.fromCode(obj.optString("targetLang"))
+        val isTranslating = obj.optBoolean("isTranslating", false)
+        val translatedBlocks = obj.optInt("translatedBlocks", 0).coerceAtLeast(0)
+        val totalBlocks = obj.optInt("totalBlocks", 0).coerceAtLeast(0)
+        val err = obj.optString("error").trim().takeIf { it.isNotEmpty() }
+        val status = PageTranslateState(
+            barVisible = true,
+            mode = mode,
+            targetLang = targetLang,
+            isTranslating = isTranslating,
+            translatedBlocks = translatedBlocks,
+            totalBlocks = totalBlocks,
+            errorMessage = err,
+        )
+        mainHandler.post {
+            if (tabContexts.containsKey(tab.tabId)) {
+                callbacks.onPageTranslateStatusChanged(tab.tabId, status)
             }
         }
     }
@@ -2074,6 +2338,20 @@ class ZWebViewController(
                 handleCosmeticQuery(tab, JSONObject(payloadJson))
             }
         }
+
+        @JavascriptInterface
+        fun onTranslateBatch(payloadJson: String) {
+            runCatching {
+                handleTranslateBatch(tab, JSONObject(payloadJson))
+            }
+        }
+
+        @JavascriptInterface
+        fun onTranslateStatus(payloadJson: String) {
+            runCatching {
+                handleTranslateStatus(tab, JSONObject(payloadJson))
+            }
+        }
     }
 
     private inner class LegacyAuthBridge(private val tab: TabContext) {
@@ -2176,11 +2454,29 @@ class ZWebViewController(
             return true
         }
 
-        private val TRANSPARENT_COLLAPSED_HTML_BYTES =
-            "<style>html,body{margin:0!important;padding:0!important;background:transparent!important;display:none!important;overflow:hidden!important}</style>".toByteArray()
         private val BLOCKED_RESPONSE_HEADERS = mapOf(
             "Access-Control-Allow-Origin" to "*",
             "Cache-Control" to "no-store",
         )
+        private val BAIT_COSMETIC_SELECTOR_RE = Regex(
+            """^[.#](?:adsbox|pub_300x250|pub_300x250m|pub_728x90|text-ad|textAd|text_ad|text_ads|text-ads|afs_ads|ad-bait|ad_bait)$""",
+            RegexOption.IGNORE_CASE,
+        )
+        private const val MAX_ORIGIN_SCRIPTLET_HANDLERS = 8
+
+        internal fun extractDocumentStartOrigin(rawUrl: String): String {
+            val clean = rawUrl.trim()
+            if (clean.isEmpty()) return ""
+            return runCatching {
+                val uri = URI(clean)
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                if (scheme != "http" && scheme != "https") return@runCatching ""
+                val host = uri.host?.lowercase().orEmpty()
+                if (host.isEmpty()) return@runCatching ""
+                val port = uri.port
+                val showPort = port > 0 && !((scheme == "http" && port == 80) || (scheme == "https" && port == 443))
+                if (showPort) "$scheme://$host:$port" else "$scheme://$host"
+            }.getOrDefault("")
+        }
     }
 }

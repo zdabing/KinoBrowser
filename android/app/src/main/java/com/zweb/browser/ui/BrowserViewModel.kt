@@ -2,19 +2,23 @@ package com.zweb.browser.ui
 
 import android.app.Application
 import android.content.Context
+import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import android.view.View
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MimeTypes
+import com.zweb.browser.BuildConfig
 import com.zweb.browser.bridge.CoreBridge
 import com.zweb.browser.browser.AdBlockFilter
 import com.zweb.browser.browser.MediaProbePipeline
@@ -26,6 +30,8 @@ import com.zweb.browser.engine.BrowserEngineFactory
 import com.zweb.browser.model.ActivePageVideoState
 import com.zweb.browser.model.AddressBarPosition
 import com.zweb.browser.model.AppRoute
+import com.zweb.browser.model.AppUpdateInfo
+import com.zweb.browser.model.AppUpdateUiState
 import com.zweb.browser.model.AspectRatioMode
 import com.zweb.browser.model.BookmarkItem
 import com.zweb.browser.model.BrowserTab
@@ -41,6 +47,8 @@ import com.zweb.browser.model.JsDialogPrompt
 import com.zweb.browser.model.MediaKind
 import com.zweb.browser.model.MediaPanelPosition
 import com.zweb.browser.model.OmniboxSuggestion
+import com.zweb.browser.model.PageTranslateMode
+import com.zweb.browser.model.PageTranslateState
 import com.zweb.browser.model.PendingRedirectPrompt
 import com.zweb.browser.model.PrivacyShieldConfig
 import com.zweb.browser.model.QualityOption
@@ -48,6 +56,7 @@ import com.zweb.browser.model.RemoteDownloaderConfig
 import com.zweb.browser.model.RemoteDownloaderType
 import com.zweb.browser.model.SubtitleOption
 import com.zweb.browser.model.SubtitleStyleConfig
+import com.zweb.browser.model.TranslateTargetLang
 import com.zweb.browser.model.WebContextMenuTarget
 import com.zweb.browser.model.WebPageError
 import com.zweb.browser.model.WebPermissionPrompt
@@ -66,14 +75,19 @@ import com.zweb.browser.service.SelectedVideoDownload
 import com.zweb.browser.ui.theme.AppAppearanceConfig
 import com.zweb.browser.ui.theme.AppColorPalette
 import com.zweb.browser.ui.theme.AppThemeMode
+import com.zweb.browser.update.AppUpdateManager
 import uniffi.zbrowser_core.FilterListSubscription
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -128,13 +142,37 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val webDarkMode: StateFlow<Boolean> = _webDarkMode.asStateFlow()
 
     @Volatile
-    private var resolvedAppDarkTheme: Boolean = false
+    private var resolvedAppDarkTheme: Boolean =
+        (appContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    private val _committedTabIds = MutableStateFlow<Set<String>>(emptySet())
+    val committedTabIds: StateFlow<Set<String>> = _committedTabIds.asStateFlow()
+
+    fun hasLiveWebView(tabId: String): Boolean = engineAdapter.hasLiveWebView(tabId)
+
+    fun markTabVisualCommitted(tabId: String) {
+        if (tabId.isNotBlank()) {
+            _committedTabIds.update { it + tabId }
+        }
+    }
 
     private val _webTextZoom = MutableStateFlow(100)
     val webTextZoom: StateFlow<Int> = _webTextZoom.asStateFlow()
 
     private val _findInPageState = MutableStateFlow(FindInPageState())
     val findInPageState: StateFlow<FindInPageState> = _findInPageState.asStateFlow()
+
+    private val _pageTranslateState = MutableStateFlow(PageTranslateState())
+    val pageTranslateState: StateFlow<PageTranslateState> = _pageTranslateState.asStateFlow()
+
+    @Volatile
+    private var preferredTranslateLang: TranslateTargetLang = TranslateTargetLang.ZH_CN
+    @Volatile
+    private var preferredTranslateMode: PageTranslateMode = PageTranslateMode.BILINGUAL
+
+    private fun resetPageTranslateUiState() {
+        _pageTranslateState.value = PageTranslateState(targetLang = preferredTranslateLang)
+    }
 
     private val _downloadConcurrency = MutableStateFlow(8)
     val downloadConcurrency: StateFlow<Int> = _downloadConcurrency.asStateFlow()
@@ -249,6 +287,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _adblockUpdating = MutableStateFlow(false)
     val adblockUpdating: StateFlow<Boolean> = _adblockUpdating.asStateFlow()
 
+    private val _autoCheckUpdates = MutableStateFlow(true)
+    val autoCheckUpdates: StateFlow<Boolean> = _autoCheckUpdates.asStateFlow()
+
+    private val _updateState = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
+    val updateState: StateFlow<AppUpdateUiState> = _updateState.asStateFlow()
+
+    @Volatile
+    private var skippedUpdateVersion: String = ""
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
+    private val updateDownloadCancelFlag = AtomicBoolean(false)
+
     private val pendingTabTokenRelays = ConcurrentHashMap<String, Pair<String, CompletableDeferred<String?>>>()
 
     val bookmarks: StateFlow<List<BookmarkItem>> = repository.bookmarks
@@ -286,6 +336,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 _liveVideoState.value = ActivePageVideoState()
                 if (!_isWebFullscreen.value && !_isSeamlessFullscreen.value) _webVideoPortrait.value = false
                 _downloaderMedia.value = null
+                if (resolvedUrl == "about:blank") resetPageTranslateUiState()
                 playerController.clearWebSubtitle()
             }
             updateTabById(tabId) { tab ->
@@ -307,6 +358,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
             if (!isLoading) {
                 repository.saveTabSession(_tabs.value, _activeTabIndex.value)
+            }
+            if (progress >= 70 && resolvedUrl != "about:blank" && resolvedUrl.isNotBlank()) {
+                _committedTabIds.update { it + tabId }
             }
             if (!isLoading &&
                 resolvedUrl != "about:blank" &&
@@ -474,6 +528,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
         override fun onRendererCrashed(tabId: String) {
             val crashedTab = getTabById(tabId) ?: return
+            _committedTabIds.update { it - tabId }
             engineAdapter.destroyTab(tabId)
             if (crashedTab.url.startsWith("http", ignoreCase = true)) {
                 engineAdapter.loadUrl(tabId, crashedTab.url)
@@ -526,6 +581,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 if (!_isWebFullscreen.value && !_isSeamlessFullscreen.value) _webVideoPortrait.value = false
                 _downloaderMedia.value = null
                 _findInPageState.value = FindInPageState()
+                resetPageTranslateUiState()
                 playerController.clearWebSubtitle()
             }
             if (_jsDialogPrompt.value?.tabId == tabId) {
@@ -683,6 +739,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         override fun onPageError(tabId: String, error: WebPageError?) {
             updateTabById(tabId) { it.copy(pageError = error) }
         }
+
+        override fun onPageCommitted(tabId: String, url: String) {
+            if (url.isNotBlank() && url != "about:blank") {
+                _committedTabIds.update { it + tabId }
+            }
+        }
+
+        override fun onPageTranslateStatusChanged(tabId: String, state: PageTranslateState) {
+            if (currentTab().id != tabId) return
+            val cur = _pageTranslateState.value
+            if (!cur.barVisible) return
+            _pageTranslateState.value = state.copy(barVisible = true)
+        }
     }
 
     private val engineAdapter: BrowserEngineAdapter = BrowserEngineFactory.create(
@@ -722,6 +791,27 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         loadPreferences()
         viewModelScope.launch(Dispatchers.IO) {
+            runCatching { engineAdapter.preloadAssets() }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                repository.awaitCriticalLoad()
+                val adDir = File(appContext.filesDir, "adblock_lists").apply { mkdirs() }
+                _adblockSubscriptions.value = CoreBridge.initAdblockStorage(adDir.absolutePath)
+                val customRules = repository.privacyConfig.value.customAdRules
+                if (customRules.isNotEmpty()) {
+                    CoreBridge.installAdRules(customRules)
+                }
+                AdBlockFilter.clearDecisionCache()
+                engineAdapter.applyPrivacyConfig(repository.privacyConfig.value)
+                delay(1_500L)
+                val updated = CoreBridge.refreshAdblockSubscriptions(force = false)
+                _adblockSubscriptions.value = updated
+                AdBlockFilter.clearDecisionCache()
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(350L)
             CronetHttpClient.init(appContext)
             runCatching {
                 val dbDir = File(appContext.filesDir, "downloads_db").apply { mkdirs() }
@@ -729,16 +819,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 MediaDownloadService.refreshNow(appContext)
                 MediaDownloadService.resumePendingMuxesIfNeeded(appContext)
                 MseStreamRecorder.cleanupStaleRecordings(appContext)
-            }
-            runCatching {
-                repository.awaitInitialLoad()
-                val adDir = File(appContext.filesDir, "adblock_lists").apply { mkdirs() }
-                _adblockSubscriptions.value = CoreBridge.initAdblockStorage(adDir.absolutePath)
-                AdBlockFilter.clearDecisionCache()
-                val updated = CoreBridge.refreshAdblockSubscriptions(force = false)
-                _adblockSubscriptions.value = updated
-                AdBlockFilter.clearDecisionCache()
-                engineAdapter.applyPrivacyConfig(repository.privacyConfig.value)
             }
         }
     }
@@ -771,9 +851,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private fun loadPreferences() {
         viewModelScope.launch {
             try {
-                repository.awaitInitialLoad()
-                val prefs = appContext.settingsDataStore.data.first()
+                val prefs = coroutineScope {
+                    val criticalJob = async(Dispatchers.IO) { repository.awaitCriticalLoad() }
+                    val prefsJob = async(Dispatchers.IO) { appContext.settingsDataStore.data.first() }
+                    criticalJob.await()
+                    prefsJob.await()
+                }
                 val mode = prefs[KEY_THEME]?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() } ?: AppThemeMode.SYSTEM
+                val systemDark = (appContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+                resolvedAppDarkTheme = when (mode) {
+                    AppThemeMode.SYSTEM -> systemDark
+                    AppThemeMode.LIGHT -> false
+                    AppThemeMode.DARK -> true
+                }
                 val palette = AppColorPalette.fromStored(prefs[KEY_ACCENT])
                 val onboardingDone = prefs[KEY_ONBOARDING_DONE] ?: false
                 val adBlock = prefs[KEY_ADBLOCK] ?: true
@@ -802,6 +892,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     ?.mapNotNull { desktopSiteKey(it).takeIf(String::isNotEmpty) }
                     ?.toSet()
                     ?: emptySet()
+                val autoUpdates = prefs[KEY_AUTO_CHECK_UPDATES] ?: true
+                val lastUpdateCheckMs = prefs[KEY_LAST_UPDATE_CHECK_MS] ?: 0L
+                val skippedVer = prefs[KEY_SKIPPED_UPDATE_VERSION].orEmpty()
 
                 _appearance.value = AppAppearanceConfig(mode, palette)
                 _onboardingCompleted.value = onboardingDone
@@ -817,6 +910,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 _webDarkMode.value = webDark
                 _webTextZoom.value = webZoom
                 _desktopModeHosts.value = desktopHosts
+                _autoCheckUpdates.value = autoUpdates
+                skippedUpdateVersion = skippedVer
                 _remoteDownloaderConfig.value = RemoteDownloaderConfig(
                     type = remoteType,
                     serverUrl = remoteUrl,
@@ -824,9 +919,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
 
                 val cfg = repository.privacyConfig.value.copy(adBlockEnabled = adBlock)
-                if (cfg.customAdRules.isNotEmpty()) {
-                    CoreBridge.installAdRules(cfg.customAdRules)
-                }
                 engineAdapter.applyPrivacyConfig(cfg)
                 engineAdapter.setAdBlockEnabled(adBlock)
                 engineAdapter.setWebTextZoom(webZoom)
@@ -848,20 +940,37 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     currentInitial.first().url == "about:blank" &&
                     !externalIntentReceived
                 if (untouchedInitial && savedSession != null && savedSession.tabs.isNotEmpty()) {
-                    val restoredList = savedSession.tabs.map { pt ->
+                    val restoredIdx = savedSession.activeIndex.coerceIn(0, savedSession.tabs.lastIndex)
+                    val restoredList = savedSession.tabs.mapIndexed { idx, pt ->
+                        val url = pt.url.ifBlank { "about:blank" }
+                        val isActiveHttp = idx == restoredIdx && url.startsWith("http", ignoreCase = true)
                         BrowserTab(
                             id = pt.id.ifBlank { UUID.randomUUID().toString() },
-                            url = pt.url.ifBlank { "about:blank" },
+                            url = url,
                             title = pt.title.ifBlank { "新标签页" },
+                            isLoading = isActiveHttp,
+                            progress = if (isActiveHttp) 12 else 0,
                         )
                     }
-                    val restoredIdx = savedSession.activeIndex.coerceIn(0, restoredList.lastIndex)
                     _tabs.value = restoredList
                     _activeTabIndex.value = restoredIdx
                     val activeRestored = restoredList[restoredIdx]
                     engineAdapter.setActiveTab(activeRestored.id)
                     if (activeRestored.url.startsWith("http", ignoreCase = true)) {
                         engineAdapter.loadUrl(activeRestored.id, activeRestored.url)
+                    }
+                }
+
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { AppUpdateManager.cleanupOldUpdateApks(appContext, BuildConfig.VERSION_NAME) }
+                }
+                if (onboardingDone &&
+                    autoUpdates &&
+                    System.currentTimeMillis() - lastUpdateCheckMs >= AppUpdateManager.AUTO_CHECK_INTERVAL_MS
+                ) {
+                    viewModelScope.launch {
+                        delay(2_500L)
+                        checkForAppUpdate(manual = false)
                     }
                 }
             } finally {
@@ -909,9 +1018,192 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        _autoCheckUpdates.value = enabled
+        viewModelScope.launch {
+            appContext.settingsDataStore.edit { it[KEY_AUTO_CHECK_UPDATES] = enabled }
+        }
+    }
+
+    fun checkForAppUpdate(manual: Boolean) {
+        val cur = _updateState.value
+        if (cur is AppUpdateUiState.Checking ||
+            cur is AppUpdateUiState.Downloading ||
+            cur is AppUpdateUiState.Verifying
+        ) {
+            if (manual && (cur is AppUpdateUiState.Downloading || cur is AppUpdateUiState.Verifying)) {
+                openUpdateSheet()
+            }
+            return
+        }
+        if (!manual && (cur is AppUpdateUiState.Available || cur is AppUpdateUiState.ReadyToInstall)) {
+            return
+        }
+        _updateState.value = AppUpdateUiState.Checking
+        updateCheckJob?.cancel()
+        updateCheckJob = viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                AppUpdateManager.fetchLatestUpdate(
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    preferredAbis = Build.SUPPORTED_ABIS.toList(),
+                )
+            }
+            result.onSuccess { checkResult ->
+                val now = System.currentTimeMillis()
+                runCatching {
+                    appContext.settingsDataStore.edit { it[KEY_LAST_UPDATE_CHECK_MS] = now }
+                }
+                when (checkResult) {
+                    is AppUpdateManager.CheckResult.UpdateAvailable -> {
+                        val info = checkResult.info
+                        val shouldShow = manual || !info.versionName.equals(skippedUpdateVersion, ignoreCase = true)
+                        _updateState.value = AppUpdateUiState.Available(info = info, showSheet = shouldShow)
+                    }
+                    AppUpdateManager.CheckResult.UpToDate -> {
+                        _updateState.value = if (manual) {
+                            AppUpdateUiState.UpToDate(currentVersion = BuildConfig.VERSION_NAME, checkedAtMs = now)
+                        } else {
+                            AppUpdateUiState.Idle
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                _updateState.value = if (manual) {
+                    AppUpdateUiState.Error(
+                        message = err.message ?: "检查更新失败，请检查网络后重试",
+                        info = null,
+                        showSheet = true,
+                    )
+                } else {
+                    AppUpdateUiState.Idle
+                }
+            }
+        }
+    }
+
+    fun startUpdateDownload() {
+        val info: AppUpdateInfo = when (val cur = _updateState.value) {
+            is AppUpdateUiState.Available -> cur.info
+            is AppUpdateUiState.Error -> cur.info ?: return
+            else -> return
+        }
+        if (updateDownloadJob?.isActive == true) return
+        updateDownloadCancelFlag.set(false)
+        _updateState.value = AppUpdateUiState.Downloading(
+            info = info,
+            downloadedBytes = 0L,
+            totalBytes = info.sizeBytes,
+            showSheet = true,
+        )
+        updateDownloadJob = viewModelScope.launch(Dispatchers.IO) {
+            var lastEmitMs = 0L
+            try {
+                val (apkFile, inspection) = AppUpdateManager.downloadAndVerifyApk(
+                    context = appContext,
+                    info = info,
+                    shouldCancel = { updateDownloadCancelFlag.get() },
+                    onProgress = { downloaded, total ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitMs >= 120L || (total > 0L && downloaded >= total)) {
+                            lastEmitMs = now
+                            val currentShow = _updateState.value.showSheet
+                            val resolvedTotal = if (total > 0L) total else info.sizeBytes
+                            _updateState.value = AppUpdateUiState.Downloading(
+                                info = info,
+                                downloadedBytes = downloaded,
+                                totalBytes = resolvedTotal,
+                                showSheet = currentShow,
+                            )
+                        }
+                    },
+                    onVerifying = {
+                        val currentShow = _updateState.value.showSheet
+                        _updateState.value = AppUpdateUiState.Verifying(
+                            info = info,
+                            showSheet = currentShow,
+                        )
+                    },
+                )
+                _updateState.value = AppUpdateUiState.ReadyToInstall(
+                    info = info,
+                    apkFile = apkFile,
+                    signatureWarning = inspection.signatureWarning,
+                    showSheet = true,
+                )
+            } catch (_: CancellationException) {
+                _updateState.value = AppUpdateUiState.Available(info = info, showSheet = true)
+            } catch (t: Throwable) {
+                _updateState.value = AppUpdateUiState.Error(
+                    message = t.message ?: "更新包下载失败",
+                    info = info,
+                    showSheet = true,
+                )
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadCancelFlag.set(true)
+        updateDownloadJob?.cancel()
+        val cur = _updateState.value
+        if (cur is AppUpdateUiState.Downloading) {
+            _updateState.value = AppUpdateUiState.Available(info = cur.info, showSheet = true)
+        }
+    }
+
+    fun openUpdateSheet() {
+        _updateState.update { cur ->
+            when (cur) {
+                is AppUpdateUiState.Available -> cur.copy(showSheet = true)
+                is AppUpdateUiState.Downloading -> cur.copy(showSheet = true)
+                is AppUpdateUiState.Verifying -> cur.copy(showSheet = true)
+                is AppUpdateUiState.ReadyToInstall -> cur.copy(showSheet = true)
+                is AppUpdateUiState.Error -> cur.copy(showSheet = true)
+                else -> cur
+            }
+        }
+    }
+
+    fun dismissUpdateSheet() {
+        _updateState.update { cur ->
+            when (cur) {
+                is AppUpdateUiState.Available -> cur.copy(showSheet = false)
+                is AppUpdateUiState.Downloading -> cur.copy(showSheet = false)
+                is AppUpdateUiState.Verifying -> cur.copy(showSheet = false)
+                is AppUpdateUiState.ReadyToInstall -> cur.copy(showSheet = false)
+                is AppUpdateUiState.Error -> if (cur.info != null) {
+                    AppUpdateUiState.Available(info = cur.info, showSheet = false)
+                } else {
+                    AppUpdateUiState.Idle
+                }
+                else -> cur
+            }
+        }
+    }
+
+    fun skipUpdateVersion(versionName: String) {
+        val cleaned = versionName.trim()
+        skippedUpdateVersion = cleaned
+        viewModelScope.launch {
+            appContext.settingsDataStore.edit { it[KEY_SKIPPED_UPDATE_VERSION] = cleaned }
+        }
+        dismissUpdateSheet()
+    }
+
+    fun openReleasePageInBrowser(url: String) {
+        dismissUpdateSheet()
+        if (currentTab().url != "about:blank") {
+            addTab(isIncognito = false)
+        }
+        navigateRoute(AppRoute.BROWSER)
+        navigateTo(url)
+    }
+
     fun closeAllTabs(incognitoFilter: Boolean? = null) {
         val current = _tabs.value
         val toRemove = if (incognitoFilter == null) current else current.filter { it.isIncognito == incognitoFilter }
+        val removedIds = toRemove.map { it.id }.toSet()
+        _committedTabIds.update { it - removedIds }
         toRemove.forEach {
             TabThumbnailStore.remove(it.id)
             engineAdapter.destroyTab(it.id)
@@ -1433,6 +1725,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         TabThumbnailStore.remove(tab.id)
         _findInPageState.value = FindInPageState()
+        resetPageTranslateUiState()
         refreshActiveTabDesktopMode()
         repository.saveTabSession(_tabs.value, _activeTabIndex.value)
     }
@@ -1476,6 +1769,74 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun clearFindInPage() {
         _findInPageState.value = FindInPageState()
         engineAdapter.clearFindInPage(currentTab().id)
+    }
+
+    fun openPageTranslate() {
+        val tab = currentTab()
+        if (tab.url == "about:blank" || tab.url.isBlank()) return
+        val lang = preferredTranslateLang
+        val mode = preferredTranslateMode
+        _pageTranslateState.value = PageTranslateState(
+            barVisible = true,
+            mode = mode,
+            targetLang = lang,
+            isTranslating = true,
+            errorMessage = null,
+        )
+        engineAdapter.controlPageTranslate(tab.id, "start", mode, lang)
+    }
+
+    fun setPageTranslateMode(mode: PageTranslateMode) {
+        val tab = currentTab()
+        if (tab.url == "about:blank" || tab.url.isBlank()) return
+        if (mode != PageTranslateMode.OFF) {
+            preferredTranslateMode = mode
+        }
+        val cur = _pageTranslateState.value
+        _pageTranslateState.value = cur.copy(
+            barVisible = true,
+            mode = mode,
+            errorMessage = null,
+        )
+        engineAdapter.controlPageTranslate(tab.id, "mode", mode, cur.targetLang)
+    }
+
+    fun setPageTranslateTargetLang(lang: TranslateTargetLang) {
+        val tab = currentTab()
+        if (tab.url == "about:blank" || tab.url.isBlank()) return
+        preferredTranslateLang = lang
+        val cur = _pageTranslateState.value
+        val activeMode = if (cur.mode == PageTranslateMode.OFF) preferredTranslateMode else cur.mode
+        _pageTranslateState.value = cur.copy(
+            barVisible = true,
+            mode = activeMode,
+            targetLang = lang,
+            isTranslating = true,
+            translatedBlocks = 0,
+            errorMessage = null,
+        )
+        engineAdapter.controlPageTranslate(tab.id, "start", activeMode, lang)
+    }
+
+    fun retryPageTranslate() {
+        val tab = currentTab()
+        if (tab.url == "about:blank" || tab.url.isBlank()) return
+        val cur = _pageTranslateState.value
+        val activeMode = if (cur.mode == PageTranslateMode.OFF) preferredTranslateMode else cur.mode
+        _pageTranslateState.value = cur.copy(
+            barVisible = true,
+            mode = activeMode,
+            isTranslating = true,
+            errorMessage = null,
+        )
+        engineAdapter.controlPageTranslate(tab.id, "start", activeMode, cur.targetLang)
+    }
+
+    fun closePageTranslate() {
+        val tab = currentTab()
+        val lang = _pageTranslateState.value.targetLang
+        engineAdapter.controlPageTranslate(tab.id, "stop", PageTranslateMode.OFF, lang)
+        resetPageTranslateUiState()
     }
 
     fun respondJsDialog(confirm: Boolean, promptValue: String? = null, suppressFuture: Boolean = false) {
@@ -1559,6 +1920,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _lastBlockedPopupUrl.value = null
         _siteInfoOpen.value = false
         _findInPageState.value = FindInPageState()
+        resetPageTranslateUiState()
         playerController.clearWebSubtitle()
         engineAdapter.setActiveTab(newTab.id)
         engineAdapter.loadUrl(newTab.id, clean)
@@ -1580,6 +1942,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _pendingRedirect.value = null
         _lastBlockedPopupUrl.value = null
         _findInPageState.value = FindInPageState()
+        resetPageTranslateUiState()
         engineAdapter.setActiveTab(newTab.id)
         refreshActiveTabDesktopMode()
         _route.value = AppRoute.BROWSER
@@ -1595,6 +1958,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _pendingRedirect.value = null
             _lastBlockedPopupUrl.value = null
             _findInPageState.value = FindInPageState()
+            resetPageTranslateUiState()
             playerController.clearWebSubtitle()
             engineAdapter.setActiveTab(nextTab.id)
             if (nextTab.url.startsWith("http", ignoreCase = true) && !nextTab.isLoading && nextTab.progress == 0) {
@@ -1628,6 +1992,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _pendingRedirect.value = null
         _lastBlockedPopupUrl.value = null
         _findInPageState.value = FindInPageState()
+        resetPageTranslateUiState()
         playerController.clearWebSubtitle()
         engineAdapter.setActiveTab(nextTab.id)
         if (nextTab.url.startsWith("http", ignoreCase = true) && !nextTab.isLoading && nextTab.progress == 0) {
@@ -1635,6 +2000,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         refreshActiveTabDesktopMode()
         TabThumbnailStore.remove(removed.id)
+        _committedTabIds.update { it - removed.id }
         if (!removed.isIncognito && removed.url != "about:blank") {
             _closedTabUndo.value = ClosedTabUndo(index = index, tab = removed)
             undoCloseJob?.cancel()
@@ -1669,6 +2035,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _activeTabIndex.value = insertAt
         _liveVideoState.value = restoredTab.activeVideoState
         _findInPageState.value = FindInPageState()
+        resetPageTranslateUiState()
         playerController.clearWebSubtitle()
         engineAdapter.setActiveTab(restoredTab.id)
         if (restoredTab.url.startsWith("http", ignoreCase = true)) {
@@ -2749,6 +3116,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onCleared() {
+        updateCheckJob?.cancel()
+        updateDownloadJob?.cancel()
         MediaDownloadService.activeTabRelayProvider = null
         playerController.release()
         engineAdapter.releaseAll()
@@ -2777,5 +3146,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         private val KEY_WEB_DARK_MODE = booleanPreferencesKey("web_dark_mode")
         private val KEY_WEB_TEXT_ZOOM = intPreferencesKey("web_text_zoom")
         private val KEY_DESKTOP_HOSTS = stringSetPreferencesKey("desktop_mode_hosts")
+        private val KEY_AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        private val KEY_LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
+        private val KEY_SKIPPED_UPDATE_VERSION = stringPreferencesKey("skipped_update_version")
     }
 }

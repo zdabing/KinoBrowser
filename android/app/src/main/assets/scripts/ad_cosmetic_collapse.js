@@ -55,19 +55,18 @@
         '[data-widget-id^="outbrain"]',
         '[id^="rc-widget-"]',
         '[id^="BAIDU_SSP__wrapper"]',
-        '.adsbox',
-        '.ad-slot',
-        '.ad_slot',
-        '.ad-unit',
-        '.ad_unit',
-        '.ad-banner',
-        '.ad_banner',
-        '.banner-ad',
-        '.banner_ad',
-        '.ad-placeholder',
-        '.ad_placeholder',
-        '.advertisement-box',
-        '.sponsored-ad',
+        '.ad-slot:not(.adsbox):not(.afs_ads):not(.pub_300x250):not(.text-ad)',
+        '.ad_slot:not(.adsbox):not(.afs_ads):not(.pub_300x250):not(.text-ad)',
+        '.ad-unit:not(.adsbox):not(.afs_ads):not(.pub_300x250):not(.text-ad)',
+        '.ad_unit:not(.adsbox):not(.afs_ads):not(.pub_300x250):not(.text-ad)',
+        '.ad-banner:not(.adsbox):not(.afs_ads):not(.pub_300x250):not(.text-ad)',
+        '.ad_banner:not(.adsbox):not(.afs_ads):not(.pub_300x250):not(.text-ad)',
+        '.banner-ad:not(.adsbox):not(.afs_ads):not(.pub_300x250):not(.text-ad)',
+        '.banner_ad:not(.adsbox):not(.afs_ads):not(.pub_300x250):not(.text-ad)',
+        '.ad-placeholder:not(.adsbox):not(.afs_ads):not(.pub_300x250):not(.text-ad)',
+        '.ad_placeholder:not(.adsbox):not(.afs_ads):not(.pub_300x250):not(.text-ad)',
+        '.advertisement-box:not(.adsbox):not(.afs_ads):not(.pub_300x250):not(.text-ad)',
+        '.sponsored-ad:not(.adsbox):not(.afs_ads):not(.pub_300x250):not(.text-ad)',
         'iframe[src*="doubleclick.net"]',
         'iframe[src*="googlesyndication.com"]',
         'iframe[src*="googleadservices.com"]',
@@ -118,7 +117,9 @@
     const PROTECTED_WRAPPER_IDS = new Set(['app', 'root', 'main', 'content', '__next', '__nuxt', 'page', 'wrapper', 'container']);
     const PROTECTED_WRAPPER_TAGS = new Set(['HTML', 'BODY', 'MAIN', 'ARTICLE', 'NAV', 'HEADER', 'FOOTER', 'ASIDE', 'FORM', 'TABLE', 'UL', 'OL']);
     const PROTECTED_CONTAINER_ATTR_RE = /(?:^|[\s_-])(?:app|root|main|content|list|feed|grid|row|col|column|section|article|post|player|video|comment|comments|header|footer|nav|sidebar|modal|dialog|drawer|swiper|carousel|tabs|panel)(?:$|[\s_-])/i;
-    const EXPLICIT_AD_WRAPPER_RE = /(?:^|[\s_-])(?:ad|ads|adv|advert|advertisement|advertising|dfp|adsbygoogle|div-gpt-ad|gpt-ad|adslot|ad-slot|ad_slot|adunit|ad-unit|ad_unit|adbox|adsbox|adbanner|ad-banner|ad_banner|banner-ad|banner_ad|ad-wrap|ad_wrap|ad-wrapper|ad_wrapper|ad-container|ad_container|ad-holder|ad_holder|ad-block|ad_block|ad-area|ad_area|ad-space|ad_space|ad-frame|ad_frame|ad-row|ad_row|ad-section|ad_section|ad-mid|ad_mid|ad-middle|ad_middle|ad-infeed|ad_infeed|ad-card|ad_card|ad-item|ad_item|sponsor|sponsored|promoted|taboola|outbrain|guanggao|tuiguang|gg-box|gg_box|gg-wrap|gg_wrap|gg-banner|gg_banner|cpro|baiduss)(?:$|[\s_-])/i;
+    const EXPLICIT_AD_WRAPPER_RE = /(?:^|[\s_-])(?:ad|ads|adv|advert|advertisement|advertising|dfp|adsbygoogle|div-gpt-ad|gpt-ad|adslot|ad-slot|ad_slot|adunit|ad-unit|ad_unit|adbox|adbanner|ad-banner|ad_banner|banner-ad|banner_ad|ad-wrap|ad_wrap|ad-wrapper|ad_wrapper|ad-container|ad_container|ad-holder|ad_holder|ad-block|ad_block|ad-area|ad_area|ad-space|ad_space|ad-frame|ad_frame|ad-row|ad_row|ad-section|ad_section|ad-mid|ad_mid|ad-middle|ad_middle|ad-infeed|ad_infeed|ad-card|ad_card|ad-item|ad_item|sponsor|sponsored|promoted|taboola|outbrain|guanggao|tuiguang|gg-box|gg_box|gg-wrap|gg_wrap|gg-banner|gg_banner|cpro|baiduss)(?:$|[\s_-])/i;
+    const BAIT_CLASS_OR_ID_RE = /(?:^|[\s_-])(?:adsbox|pub_300x250|pub_300x250m|pub_728x90|text-ad|textAd|text_ad|text_ads|text-ads|text-ad-links|ad-bait|ad_bait|afs_ads|ad-detector|ad_detector|adblock-bait)(?:$|[\s_-])/i;
+    const BAIT_SELECTOR_RE = /^(?:[.#](?:adsbox|pub_300x250|pub_300x250m|pub_728x90|text-ad|textAd|text_ad|text_ads|text-ads|afs_ads|ad-bait|ad_bait))$/i;
     const BLOCKED_MEDIA_TAGS = 'video, audio, canvas, svg, picture, article, main, nav, form, input, textarea, select, button, h1, h2, p';
 
     function emitHost(type, data) {
@@ -173,8 +174,24 @@
         }
     }
 
+    function isDetectorBaitElement(el) {
+        if (!el || el.nodeType !== 1) return false;
+        try {
+            const attr = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
+            if (!BAIT_CLASS_OR_ID_RE.test(attr)) return false;
+            if (el.querySelector && el.querySelector('iframe, img[src], video, ins.adsbygoogle')) return false;
+            const txt = (el.textContent || '').trim();
+            return txt.length <= 12;
+        } catch (_) {
+            return false;
+        }
+    }
+
     function markCollapsed(el) {
         if (!el || !el.classList || el.classList.contains('__zb_fs_frame') || el.classList.contains('__zb_fs_active')) {
+            return false;
+        }
+        if (isDetectorBaitElement(el)) {
             return false;
         }
         el.classList.add('__zb_ad_collapsed');
@@ -787,7 +804,7 @@
         const fresh = [];
         for (let i = 0; i < selectors.length; i++) {
             const sel = typeof selectors[i] === 'string' ? selectors[i].trim() : '';
-            if (!sel || appliedGenericSelectors.has(sel)) continue;
+            if (!sel || appliedGenericSelectors.has(sel) || BAIT_SELECTOR_RE.test(sel)) continue;
             appliedGenericSelectors.add(sel);
             fresh.push(sel);
         }
@@ -846,14 +863,14 @@
         }
         if (typeof node.matches === 'function') {
             try {
-                if (node.matches('.adsbygoogle, [id^="div-gpt-ad"], .adsbox, .ad-slot, .ad_slot, .ad-unit, .ad_unit, .ad-banner, .ad_banner, .banner-ad, .banner_ad, .ad-placeholder, .ad_placeholder, [data-ad-slot], [data-ad-client], [class*="ad-"], [class*="ad_"], [id*="ad-"], [id*="ad_"]')) {
+                if (node.matches('.adsbygoogle, [id^="div-gpt-ad"], .ad-slot, .ad_slot, .ad-unit, .ad_unit, .ad-banner, .ad_banner, .banner-ad, .banner_ad, .ad-placeholder, .ad_placeholder, [data-ad-slot], [data-ad-client], [class*="ad-"], [class*="ad_"], [id*="ad-"], [id*="ad_"]')) {
                     return true;
                 }
             } catch (_) {}
         }
         if (typeof node.querySelector === 'function') {
             try {
-                if (node.querySelector('iframe, ins.adsbygoogle, .adsbygoogle, [id^="div-gpt-ad"], .adsbox, .ad-slot, .ad_slot, .ad-unit, .ad_unit, .ad-banner, .ad_banner, .banner-ad, .banner_ad, [data-ad-slot], [data-ad-client]')) {
+                if (node.querySelector('iframe, ins.adsbygoogle, .adsbygoogle, [id^="div-gpt-ad"], .ad-slot, .ad_slot, .ad-unit, .ad_unit, .ad-banner, .ad_banner, .banner-ad, .banner_ad, [data-ad-slot], [data-ad-client]')) {
                     return true;
                 }
             } catch (_) {}

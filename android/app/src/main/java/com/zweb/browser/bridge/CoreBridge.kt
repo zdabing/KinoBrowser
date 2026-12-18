@@ -19,6 +19,7 @@ import uniffi.zbrowser_core.exportBookmarksHtml
 import uniffi.zbrowser_core.getAdblockBundleVersion
 import uniffi.zbrowser_core.getCosmeticResourcesForUrl
 import uniffi.zbrowser_core.getHiddenClassIdSelectors
+import uniffi.zbrowser_core.getInjectedScriptForUrl
 import uniffi.zbrowser_core.initAdblockStorage
 import uniffi.zbrowser_core.listAdblockSubscriptions
 import uniffi.zbrowser_core.parseBookmarksHtml
@@ -132,6 +133,9 @@ object CoreBridge {
 
     fun getCosmeticResourcesForUrl(pageUrl: String): CosmeticPageResources =
         uniffi.zbrowser_core.getCosmeticResourcesForUrl(pageUrl)
+
+    fun getInjectedScriptForUrl(pageUrl: String): String =
+        uniffi.zbrowser_core.getInjectedScriptForUrl(pageUrl)
 
     fun getHiddenClassIdSelectors(
         pageUrl: String,

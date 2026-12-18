@@ -23,6 +23,7 @@ const MAX_COSMETIC_PAGE_CACHE: usize = 32;
 const MAX_SITE_HIDE_SELECTORS: usize = 2_500;
 const MAX_STYLE_RULES: usize = 200;
 const MAX_GENERIC_SELECTORS_PER_QUERY: usize = 400;
+const MAX_INJECTED_SCRIPT_BYTES: usize = 128 * 1024;
 
 const BASELINE_BLOCKED_HOSTS: &[&str] = &[
     "doubleclick.net",
@@ -374,6 +375,17 @@ fn default_subscriptions() -> Vec<FilterListSubscription> {
             id: "ublock_filters".to_string(),
             name: "uBlock Filters（补充与反绕过）".to_string(),
             url: "https://ublockorigin.github.io/uAssets/filters/filters.txt".to_string(),
+            enabled: true,
+            rule_count: 0,
+            last_updated_ms: 0,
+            etag: None,
+            last_error: None,
+            is_builtin: true,
+        },
+        FilterListSubscription {
+            id: "ublock_quick_fixes".to_string(),
+            name: "uBlock 快速修复（反广告拦截弹窗）".to_string(),
+            url: "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt".to_string(),
             enabled: true,
             rule_count: 0,
             last_updated_ms: 0,
@@ -785,6 +797,7 @@ fn compile_from_disk_and_baseline(
             if saved_fp.trim() == fp {
                 let mut engine = Engine::default();
                 if engine.deserialize(&dat_bytes).is_ok() {
+                    engine.use_resources(crate::scriptlets::builtin_scriptlet_resources());
                     return CompiledAdEngine {
                         engine,
                         bundle_version: bundle_version.max(1),
@@ -834,7 +847,8 @@ fn compile_from_disk_and_baseline(
         }
     }
 
-    let engine = Engine::new_with_filter_set(filter_set);
+    let mut engine = Engine::new_with_filter_set(filter_set);
+    engine.use_resources(crate::scriptlets::builtin_scriptlet_resources());
     if let (Some(dir), Some(fp)) = (storage_dir, fingerprint.as_deref()) {
         let serialized = engine.serialize();
         if !serialized.is_empty() {
@@ -1124,6 +1138,29 @@ pub fn get_cosmetic_resources_for_url_internal(page_url: &str) -> CosmeticPageRe
         style_rules,
         generichide: res.generichide,
     }
+}
+
+pub fn get_injected_script_for_url_internal(page_url: &str) -> String {
+    let trimmed = page_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized_url = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}/")
+    };
+
+    let Ok(guard) = ADBLOCK_STORE.read() else {
+        return String::new();
+    };
+
+    let res = guard.compiled.engine.url_cosmetic_resources(&normalized_url);
+    let script = res.injected_script.trim();
+    if script.is_empty() || script.len() > MAX_INJECTED_SCRIPT_BYTES {
+        return String::new();
+    }
+    script.to_string()
 }
 
 pub fn get_hidden_class_id_selectors_internal(

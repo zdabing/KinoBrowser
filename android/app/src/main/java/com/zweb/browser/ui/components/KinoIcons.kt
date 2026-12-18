@@ -41,7 +41,9 @@ import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -97,4 +99,6 @@ object KinoIcons {
     val Palette: ImageVector get() = Icons.Rounded.Palette
     val DarkMode: ImageVector get() = Icons.Rounded.DarkMode
     val Cookie: ImageVector get() = Icons.Rounded.Cookie
+    val SystemUpdate: ImageVector get() = Icons.Rounded.SystemUpdate
+    val Translate: ImageVector get() = Icons.Rounded.Translate
 }

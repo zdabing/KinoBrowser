@@ -57,13 +57,10 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.VideoLibrary
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -104,11 +101,14 @@ import com.zweb.browser.ui.components.KinoCard
 import com.zweb.browser.ui.components.KinoDivider
 import com.zweb.browser.ui.components.KinoEmptyStateCard
 import com.zweb.browser.ui.components.KinoIconButton
+import com.zweb.browser.ui.components.KinoLinearProgressBar
 import com.zweb.browser.ui.components.KinoModalBottomSheet
 import com.zweb.browser.ui.components.KinoPrimaryPillButton
+import com.zweb.browser.ui.components.KinoSecondaryPillButton
 import com.zweb.browser.ui.components.KinoSectionHeader
 import com.zweb.browser.ui.components.KinoTextField
 import com.zweb.browser.ui.components.KinoTopBar
+import com.zweb.browser.ui.components.KinoTopBarActionPill
 import com.zweb.browser.ui.theme.KinoTheme
 import uniffi.zbrowser_core.DownloadTaskSnapshot
 import uniffi.zbrowser_core.DownloadTaskState
@@ -185,34 +185,20 @@ fun DownloadsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Surface(
+                        KinoTopBarActionPill(
+                            text = "本地播放",
+                            leadingIcon = Icons.Rounded.VideoLibrary,
+                            containerColor = colors.primarySoft,
+                            contentColor = colors.primaryDeep,
                             onClick = { localPlaySheetOpen = true },
-                            shape = CircleShape,
-                            color = colors.surfaceTrack,
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(Icons.Rounded.VideoLibrary, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(16.dp))
-                                Text("本地播放", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            }
-                        }
-                        Surface(
+                        )
+                        KinoTopBarActionPill(
+                            text = "新建链接",
+                            leadingIcon = Icons.Rounded.Add,
+                            containerColor = colors.primary,
+                            contentColor = colors.onPrimary,
                             onClick = { manualSheetOpen = true },
-                            shape = CircleShape,
-                            color = colors.primary,
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, tint = colors.onPrimary, modifier = Modifier.size(16.dp))
-                                Text("新建链接", color = colors.onPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
+                        )
                     }
                 },
             )
@@ -437,14 +423,13 @@ fun DownloadsScreen(
                             )
                         }
                         Spacer(modifier = Modifier.height(8.dp))
-                        LinearProgressIndicator(
-                            progress = { usedFraction },
+                        KinoLinearProgressBar(
+                            progress = usedFraction,
                             color = colors.primary,
                             trackColor = colors.surfaceTrack,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(5.dp)
-                                .clip(CircleShape),
+                                .height(7.dp),
                         )
                     }
                 }
@@ -524,7 +509,7 @@ fun DownloadsScreen(
                         KinoEmptyStateCard(
                             icon = Icons.Rounded.CloudDownload,
                             title = "暂无已保存的离线影片",
-                            description = "在任意网页播放视频时，点击悬浮嗅探按钮即可高速缓存到本地，支持离线影院播放与倍速手势",
+                            description = "播放网页视频时，点击下载按钮即可保存到这里",
                             actionLabel = "前往浏览发现视频",
                             actionIcon = Icons.Rounded.Explore,
                             onAction = { onNavigateRoute(AppRoute.BROWSER) },
@@ -572,31 +557,34 @@ fun DownloadsScreen(
         val totalBytes = pendingDeleteTasks.sumOf { it.downloadedBytes }
         val isSingle = count == 1
         val singleTask = pendingDeleteTasks.first()
-        AlertDialog(
-            onDismissRequest = { pendingDeleteTasks = emptyList() },
-            containerColor = colors.surfaceCard,
-            title = {
-                Text(
-                    text = if (isSingle) "确认删除影片？" else "确认批量删除 $count 部影片？",
-                    color = colors.textPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            },
-            text = {
-                Text(
-                    text = if (isSingle) {
-                        val sizePart = if (totalBytes > 0L) "（${formatBytesCompact(totalBytes)}）" else ""
-                        "确定要删除「${singleTask.title}」$sizePart 吗？删除后本地视频文件也会一并清理，无法恢复。"
-                    } else {
-                        "确定要删除选中的 $count 部影片（共释放 ${formatBytesCompact(totalBytes)} 空间）吗？删除后本地文件无法恢复。"
-                    },
-                    color = colors.textSecondary,
-                    fontSize = 14.sp,
-                )
-            },
-            confirmButton = {
-                TextButton(
+        KinoModalBottomSheet(
+            onDismiss = { pendingDeleteTasks = emptyList() },
+            title = if (isSingle) "确认删除影片？" else "确认批量删除 $count 部影片？",
+            subtitle = if (totalBytes > 0L) "将释放 ${formatBytesCompact(totalBytes)} 本地空间" else null,
+        ) { _ ->
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                KinoCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = colors.errorSoft,
+                    borderColor = colors.error.copy(alpha = 0.35f),
+                    contentPadding = PaddingValues(14.dp),
+                ) {
+                    Text(
+                        text = if (isSingle) {
+                            "确定删除「${singleTask.title}」？本地视频文件将一并清理，无法恢复。"
+                        } else {
+                            "确定删除选中的 $count 部影片？本地视频文件将一并清理，无法恢复。"
+                        },
+                        color = colors.error,
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp,
+                    )
+                }
+                KinoPrimaryPillButton(
+                    text = "确认删除",
+                    leadingIcon = Icons.Rounded.DeleteOutline,
+                    containerColor = colors.error,
+                    contentColor = Color.White,
                     onClick = {
                         val toDelete = pendingDeleteTasks
                         pendingDeleteTasks = emptyList()
@@ -606,16 +594,16 @@ fun DownloadsScreen(
                             if (selectedTaskIds.isEmpty()) selectionMode = false
                         }
                     },
-                ) {
-                    Text("确认删除", color = colors.error, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDeleteTasks = emptyList() }) {
-                    Text("取消", color = colors.textSecondary)
-                }
-            },
-        )
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                KinoSecondaryPillButton(
+                    text = "取消",
+                    contentColor = colors.textSecondary,
+                    onClick = { pendingDeleteTasks = emptyList() },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
     }
 
     if (manualSheetOpen) {
@@ -659,8 +647,8 @@ fun DownloadsScreen(
             )
             KinoDivider()
             com.zweb.browser.ui.components.KinoSettingRow(
-                title = "导出到系统相册 (Movies/KinoBrowser)",
-                subtitle = "方便在相册与文件管理器中查看",
+                title = "导出到系统相册",
+                subtitle = "保存到 Movies/KinoBrowser",
                 icon = Icons.Rounded.PhotoLibrary,
                 iconTint = colors.shield,
                 iconBg = colors.shieldSoft,
@@ -683,8 +671,8 @@ fun DownloadsScreen(
             com.zweb.browser.ui.components.KinoSettingRow(
                 title = "分享视频给其他应用",
                 icon = Icons.Rounded.Share,
-                iconTint = colors.textPrimary,
-                iconBg = colors.surfaceTrack,
+                iconTint = colors.mediaAccent,
+                iconBg = colors.mediaAccentSoft,
                 onClick = {
                     hide()
                     MediaExportHelper.shareLocalMedia(context, sourceFile, actionTask.title).onFailure {
@@ -696,8 +684,8 @@ fun DownloadsScreen(
             com.zweb.browser.ui.components.KinoSettingRow(
                 title = "用其他播放器打开",
                 icon = Icons.Rounded.OpenInNew,
-                iconTint = colors.textPrimary,
-                iconBg = colors.surfaceTrack,
+                iconTint = colors.warning,
+                iconBg = colors.warningSoft,
                 onClick = {
                     hide()
                     MediaExportHelper.openWithExternalPlayer(context, sourceFile).onFailure {
@@ -839,14 +827,13 @@ private fun ActiveDownloadCard(
                         }
                     }
                 }
-                LinearProgressIndicator(
-                    progress = { progress },
+                KinoLinearProgressBar(
+                    progress = progress,
                     color = if (isFailed) colors.error else colors.primary,
                     trackColor = colors.surfaceTrack,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(4.5.dp)
-                        .clip(CircleShape),
+                        .height(7.dp),
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),

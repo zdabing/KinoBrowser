@@ -11,10 +11,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -38,14 +38,10 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.WarningAmber
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -55,6 +51,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -74,6 +71,8 @@ import com.zweb.browser.ui.components.KinoModalBottomSheet
 import com.zweb.browser.ui.components.KinoPrimaryPillButton
 import com.zweb.browser.ui.components.KinoSecondaryPillButton
 import com.zweb.browser.ui.components.KinoSettingRow
+import com.zweb.browser.ui.components.KinoTextField
+import com.zweb.browser.ui.components.KinoTopBarActionPill
 import com.zweb.browser.ui.theme.KinoTheme
 import java.util.Locale
 
@@ -132,8 +131,8 @@ fun WebPageDialogsCoordinator(viewModel: BrowserViewModel) {
                     KinoSettingRow(
                         title = "复制链接",
                         icon = Icons.Rounded.ContentCopy,
-                        iconTint = colors.textPrimary,
-                        iconBg = colors.surfaceTrack,
+                        iconTint = colors.primary,
+                        iconBg = colors.primarySoft,
                         onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cm.setPrimaryClip(ClipData.newPlainText("url", link))
@@ -145,8 +144,8 @@ fun WebPageDialogsCoordinator(viewModel: BrowserViewModel) {
                     KinoSettingRow(
                         title = "分享链接",
                         icon = Icons.Rounded.Share,
-                        iconTint = colors.textPrimary,
-                        iconBg = colors.surfaceTrack,
+                        iconTint = colors.mediaAccent,
+                        iconBg = colors.mediaAccentSoft,
                         onClick = {
                             hide()
                             val share = Intent(Intent.ACTION_SEND).apply {
@@ -175,8 +174,8 @@ fun WebPageDialogsCoordinator(viewModel: BrowserViewModel) {
                         KinoSettingRow(
                             title = "在新标签页查看图片",
                             icon = Icons.Rounded.Image,
-                            iconTint = colors.textPrimary,
-                            iconBg = colors.surfaceTrack,
+                            iconTint = colors.warning,
+                            iconBg = colors.warningSoft,
                             showChevron = true,
                             onClick = {
                                 hide()
@@ -197,60 +196,64 @@ fun WebPageDialogsCoordinator(viewModel: BrowserViewModel) {
         } else {
             "未知大小"
         }
-        AlertDialog(
-            onDismissRequest = { viewModel.dismissGenericDownload() },
-            containerColor = colors.surfaceCard,
-            title = {
-                Text(
-                    text = if (prompt.isApk) "安装包安全确认" else "下载文件",
-                    color = if (prompt.isApk) colors.error else colors.textPrimary,
-                    fontWeight = FontWeight.Bold,
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val sourceHost = AdBlockFilter.extractHost(prompt.url).ifBlank { prompt.url }
+        KinoModalBottomSheet(
+            onDismiss = { viewModel.dismissGenericDownload() },
+            title = if (prompt.isApk) "安装包安全确认" else "下载文件",
+            subtitle = sourceHost,
+        ) { _ ->
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                KinoCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = colors.surfaceSubtle,
+                    contentPadding = PaddingValues(14.dp),
+                ) {
                     Text(
                         text = prompt.suggestedFileName,
                         color = colors.textPrimary,
+                        fontSize = 14.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "大小：$sizeStr · 来源：${AdBlockFilter.extractHost(prompt.url).ifBlank { prompt.url }}",
+                        text = "文件大小：$sizeStr",
                         color = colors.textMuted,
                         fontSize = 12.sp,
                     )
-                    if (prompt.isApk) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = colors.errorSoft,
-                        ) {
-                            Text(
-                                text = "这是 Android 安装包 (.apk)，仅在确认来源可靠后再下载安装。",
-                                color = colors.error,
-                                fontSize = 12.sp,
-                                modifier = Modifier.padding(10.dp),
-                            )
-                        }
+                }
+                if (prompt.isApk) {
+                    KinoCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        containerColor = colors.errorSoft,
+                        borderColor = colors.error.copy(alpha = 0.35f),
+                        contentPadding = PaddingValues(12.dp),
+                    ) {
+                        Text(
+                            text = "此文件为安装包 (.apk)，请确认来源可信。",
+                            color = colors.error,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                        )
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { viewModel.confirmGenericDownload() }) {
-                    Text(
-                        text = if (prompt.isApk) "确认下载 APK" else "开始下载",
-                        color = if (prompt.isApk) colors.error else colors.primaryDeep,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { viewModel.dismissGenericDownload() }) {
-                    Text("取消", color = colors.textSecondary)
-                }
-            },
-        )
+                KinoPrimaryPillButton(
+                    text = if (prompt.isApk) "确认下载 APK" else "开始下载",
+                    leadingIcon = KinoIcons.Download,
+                    containerColor = if (prompt.isApk) colors.error else colors.primary,
+                    contentColor = Color.White,
+                    onClick = { viewModel.confirmGenericDownload() },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                KinoSecondaryPillButton(
+                    text = "取消",
+                    contentColor = colors.textSecondary,
+                    onClick = { viewModel.dismissGenericDownload() },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
     }
 
     schemePrompt?.let { prompt ->
@@ -261,21 +264,28 @@ fun WebPageDialogsCoordinator(viewModel: BrowserViewModel) {
             "geo" -> "打开地图应用"
             else -> "打开外部应用 (${prompt.scheme})"
         }
-        AlertDialog(
-            onDismissRequest = { viewModel.dismissExternalSchemePrompt() },
-            containerColor = colors.surfaceCard,
-            title = { Text(label, color = colors.textPrimary, fontWeight = FontWeight.Bold) },
-            text = {
-                Text(
-                    text = "网页请求调用系统应用处理：\n${prompt.url}",
-                    color = colors.textSecondary,
-                    fontSize = 13.sp,
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            },
-            confirmButton = {
-                TextButton(
+        KinoModalBottomSheet(
+            onDismiss = { viewModel.dismissExternalSchemePrompt() },
+            title = label,
+            subtitle = "网页请求调用系统应用处理",
+        ) { _ ->
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                KinoCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = colors.surfaceSubtle,
+                    contentPadding = PaddingValues(14.dp),
+                ) {
+                    Text(
+                        text = prompt.url,
+                        color = colors.textSecondary,
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                KinoPrimaryPillButton(
+                    text = "允许打开",
                     onClick = {
                         viewModel.dismissExternalSchemePrompt()
                         runCatching {
@@ -284,63 +294,56 @@ fun WebPageDialogsCoordinator(viewModel: BrowserViewModel) {
                             Toast.makeText(context, "未找到可处理的应用", Toast.LENGTH_SHORT).show()
                         }
                     },
-                ) {
-                    Text("允许打开", color = colors.primaryDeep, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { viewModel.dismissExternalSchemePrompt() }) {
-                    Text("取消", color = colors.textSecondary)
-                }
-            },
-        )
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                KinoSecondaryPillButton(
+                    text = "取消",
+                    contentColor = colors.textSecondary,
+                    onClick = { viewModel.dismissExternalSchemePrompt() },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
     }
 
     authPrompt?.let { prompt ->
         var username by remember(prompt) { mutableStateOf("") }
         var password by remember(prompt) { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { viewModel.respondHttpAuth(false, "", "") },
-            containerColor = colors.surfaceCard,
-            title = { Text("需要身份验证", color = colors.textPrimary, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = buildString {
-                            append(prompt.host)
-                            if (prompt.realm.isNotBlank()) append(" · ${prompt.realm}")
-                        },
-                        color = colors.textMuted,
-                        fontSize = 12.sp,
-                    )
-                    OutlinedTextField(
-                        value = username,
-                        onValueChange = { username = it },
-                        label = { Text("用户名") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text("密码") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { viewModel.respondHttpAuth(true, username, password) }) {
-                    Text("登录", color = colors.primaryDeep, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { viewModel.respondHttpAuth(false, "", "") }) {
-                    Text("取消", color = colors.textSecondary)
-                }
-            },
-        )
+        val subtitle = buildString {
+            append(prompt.host)
+            if (prompt.realm.isNotBlank()) append(" · ${prompt.realm}")
+        }
+        KinoModalBottomSheet(
+            onDismiss = { viewModel.respondHttpAuth(false, "", "") },
+            title = "需要身份验证",
+            subtitle = subtitle,
+        ) { _ ->
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                KinoTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    placeholder = "用户名",
+                )
+                KinoTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    placeholder = "密码",
+                    visualTransformation = PasswordVisualTransformation(),
+                )
+                KinoPrimaryPillButton(
+                    text = "登录",
+                    leadingIcon = KinoIcons.Lock,
+                    onClick = { viewModel.respondHttpAuth(true, username, password) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                KinoSecondaryPillButton(
+                    text = "取消",
+                    contentColor = colors.textSecondary,
+                    onClick = { viewModel.respondHttpAuth(false, "", "") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
     }
 
     permPrompt?.let { prompt ->
@@ -352,48 +355,54 @@ fun WebPageDialogsCoordinator(viewModel: BrowserViewModel) {
             if (prompt.resources.any { it.contains("AUDIO", ignoreCase = true) }) parts.add("麦克风")
             parts.joinToString(" 与 ").ifBlank { "设备权限" }
         }
-        AlertDialog(
-            onDismissRequest = { viewModel.respondWebPermission(false) },
-            containerColor = colors.surfaceCard,
-            title = { Text("网站权限请求", color = colors.textPrimary, fontWeight = FontWeight.Bold) },
-            text = {
-                Text(
-                    text = "${prompt.origin} 请求访问您的 $kindText，是否允许本次访问？",
-                    color = colors.textSecondary,
-                    fontSize = 13.sp,
+        KinoModalBottomSheet(
+            onDismiss = { viewModel.respondWebPermission(false) },
+            title = "网站权限请求",
+            subtitle = prompt.origin,
+        ) { _ ->
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                KinoCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = colors.surfaceSubtle,
+                    contentPadding = PaddingValues(14.dp),
+                ) {
+                    Text(
+                        text = "允许 ${prompt.origin} 使用$kindText？",
+                        color = colors.textPrimary,
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp,
+                    )
+                }
+                KinoPrimaryPillButton(
+                    text = "允许",
+                    leadingIcon = KinoIcons.ShieldCheck,
+                    onClick = { viewModel.respondWebPermission(true) },
+                    modifier = Modifier.fillMaxWidth(),
                 )
-            },
-            confirmButton = {
-                TextButton(onClick = { viewModel.respondWebPermission(true) }) {
-                    Text("允许", color = colors.primaryDeep, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { viewModel.respondWebPermission(false) }) {
-                    Text("拒绝", color = colors.textSecondary)
-                }
-            },
-        )
+                KinoSecondaryPillButton(
+                    text = "拒绝",
+                    contentColor = colors.textSecondary,
+                    onClick = { viewModel.respondWebPermission(false) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
     }
 
     jsDialogPrompt?.let { prompt ->
         var inputValue by remember(prompt) { mutableStateOf(prompt.defaultValue) }
         var suppressFuture by remember(prompt) { mutableStateOf(false) }
-        AlertDialog(
-            onDismissRequest = { viewModel.respondJsDialog(false, null, suppressFuture) },
-            containerColor = colors.surfaceCard,
-            title = {
-                Text(
-                    text = "${prompt.host.ifBlank { "网页" }} 显示",
-                    color = colors.textPrimary,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (prompt.message.isNotBlank()) {
+        KinoModalBottomSheet(
+            onDismiss = { viewModel.respondJsDialog(false, null, suppressFuture) },
+            title = "${prompt.host.ifBlank { "网页" }} 显示",
+        ) { _ ->
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (prompt.message.isNotBlank()) {
+                    KinoCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        containerColor = colors.surfaceSubtle,
+                        contentPadding = PaddingValues(14.dp),
+                    ) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -402,44 +411,34 @@ fun WebPageDialogsCoordinator(viewModel: BrowserViewModel) {
                         ) {
                             Text(
                                 text = prompt.message,
-                                color = colors.textSecondary,
+                                color = colors.textPrimary,
                                 fontSize = 13.5.sp,
                                 lineHeight = 19.sp,
                             )
                         }
                     }
-                    if (prompt.kind == JsDialogKind.PROMPT) {
-                        OutlinedTextField(
-                            value = inputValue,
-                            onValueChange = { inputValue = it },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
+                }
+                if (prompt.kind == JsDialogKind.PROMPT) {
+                    KinoTextField(
+                        value = inputValue,
+                        onValueChange = { inputValue = it },
+                        placeholder = "请输入内容",
+                    )
+                }
+                if (prompt.showSuppressOption) {
+                    KinoCard(modifier = Modifier.fillMaxWidth()) {
+                        KinoSettingRow(
+                            title = "禁止此页面继续弹窗",
+                            icon = KinoIcons.Ban,
+                            iconTint = colors.warning,
+                            iconBg = colors.warningSoft,
+                            checked = suppressFuture,
+                            onCheckedChange = { suppressFuture = it },
                         )
                     }
-                    if (prompt.showSuppressOption) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { suppressFuture = !suppressFuture }
-                                .padding(vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Checkbox(
-                                checked = suppressFuture,
-                                onCheckedChange = { suppressFuture = it },
-                            )
-                            Text(
-                                text = "禁止此页面继续弹窗",
-                                color = colors.textSecondary,
-                                fontSize = 12.5.sp,
-                            )
-                        }
-                    }
                 }
-            },
-            confirmButton = {
-                TextButton(
+                KinoPrimaryPillButton(
+                    text = "确定",
                     onClick = {
                         viewModel.respondJsDialog(
                             confirm = true,
@@ -447,13 +446,12 @@ fun WebPageDialogsCoordinator(viewModel: BrowserViewModel) {
                             suppressFuture = suppressFuture,
                         )
                     },
-                ) {
-                    Text("确定", color = colors.primaryDeep, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = if (prompt.kind != JsDialogKind.ALERT) {
-                {
-                    TextButton(
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (prompt.kind != JsDialogKind.ALERT) {
+                    KinoSecondaryPillButton(
+                        text = "取消",
+                        contentColor = colors.textSecondary,
                         onClick = {
                             viewModel.respondJsDialog(
                                 confirm = false,
@@ -461,12 +459,11 @@ fun WebPageDialogsCoordinator(viewModel: BrowserViewModel) {
                                 suppressFuture = suppressFuture,
                             )
                         },
-                    ) {
-                        Text("取消", color = colors.textSecondary)
-                    }
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
-            } else null,
-        )
+            }
+        }
     }
 
     if (siteInfoOpen) {
@@ -516,9 +513,9 @@ fun WebPageDialogsCoordinator(viewModel: BrowserViewModel) {
                             )
                             Text(
                                 text = if (isHttps) {
-                                    "数据传输已加密（已禁止 HTTPS 混合加载 HTTP 资源）"
+                                    "连接已加密"
                                 } else {
-                                    "明文传输，请勿在此页输入密码或支付信息"
+                                    "连接未加密，请谨慎输入敏感信息"
                                 },
                                 color = colors.textMuted,
                                 fontSize = 12.sp,
@@ -531,9 +528,9 @@ fun WebPageDialogsCoordinator(viewModel: BrowserViewModel) {
                         KinoSettingRow(
                             title = "本站点广告与隐私护盾",
                             subtitle = if (isSiteShieldActive) {
-                                "已拦截本页 ${activeTab.pageBlockedAdsCount} 次广告与跟踪请求"
+                                "本页已拦截 ${activeTab.pageBlockedAdsCount} 次请求"
                             } else {
-                                "当前站点已停用广告与指纹防护"
+                                "当前站点已暂停拦截"
                             },
                             icon = KinoIcons.Shield,
                             iconTint = colors.shield,
@@ -593,17 +590,12 @@ fun UndoClosedTabBanner(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    TextButton(
+                    KinoTopBarActionPill(
+                        text = "撤销",
+                        containerColor = colors.primarySoft,
+                        contentColor = colors.primaryDeep,
                         onClick = { viewModel.undoCloseTab() },
-                        shape = CircleShape,
-                    ) {
-                        Text(
-                            text = "撤销",
-                            color = colors.primaryDeep,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
+                    )
                 }
             }
         }

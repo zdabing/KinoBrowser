@@ -34,8 +34,10 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -54,11 +56,11 @@ import com.zweb.browser.BuildConfig
 import com.zweb.browser.bridge.CoreBridge
 import com.zweb.browser.model.AddressBarPosition
 import com.zweb.browser.model.AppRoute
+import com.zweb.browser.model.AppUpdateUiState
 import com.zweb.browser.model.MediaPanelPosition
 import com.zweb.browser.model.RemoteDownloaderConfig
 import com.zweb.browser.model.RemoteDownloaderType
 import com.zweb.browser.ui.components.KinoAppBottomNavBar
-import com.zweb.browser.ui.components.KinoBadgePill
 import com.zweb.browser.ui.components.KinoBottomNavTab
 import com.zweb.browser.ui.components.KinoCard
 import com.zweb.browser.ui.components.KinoDivider
@@ -102,6 +104,17 @@ fun SettingsScreen(
     val webTextZoom by viewModel.webTextZoom.collectAsState()
     val privacy by viewModel.privacyConfig.collectAsState()
     val adBlockEnabled by viewModel.adBlockEnabled.collectAsState()
+    val autoCheckUpdates by viewModel.autoCheckUpdates.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
+    var lastHandledUpToDateMs by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(updateState) {
+        val upToDate = updateState as? AppUpdateUiState.UpToDate ?: return@LaunchedEffect
+        if (upToDate.checkedAtMs != lastHandledUpToDateMs) {
+            lastHandledUpToDateMs = upToDate.checkedAtMs
+            Toast.makeText(context, "当前已是最新版本 v${upToDate.currentVersion}", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     var searchSheetOpen by remember { mutableStateOf(false) }
     var textZoomSheetOpen by remember { mutableStateOf(false) }
@@ -126,17 +139,7 @@ fun SettingsScreen(
     Scaffold(
         containerColor = colors.background,
         topBar = {
-            KinoTopBar(
-                title = "设置",
-                actions = {
-                    KinoBadgePill(
-                        text = "本地隐私",
-                        containerColor = colors.shieldSoft,
-                        contentColor = colors.shield,
-                        leadingDot = true,
-                    )
-                },
-            )
+            KinoTopBar(title = "设置")
         },
         bottomBar = {
             KinoAppBottomNavBar(
@@ -195,9 +198,9 @@ fun SettingsScreen(
                     KinoSettingRow(
                         title = "动态取色（Monet）",
                         subtitle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            "根据系统壁纸主色实时自适应全局主题"
+                            "跟随系统壁纸配色"
                         } else {
-                            "需 Android 12 及以上系统支持"
+                            "需 Android 12 及以上系统"
                         },
                         icon = KinoIcons.Palette,
                         iconTint = colors.primary,
@@ -259,7 +262,7 @@ fun SettingsScreen(
                     KinoDivider()
                     KinoSettingRow(
                         title = "网页深色适配",
-                        subtitle = "深色模式下自动将亮底网页适配为暗色界面",
+                        subtitle = "深色模式下自动将网页转为暗色",
                         icon = KinoIcons.DarkMode,
                         iconTint = colors.mediaAccent,
                         iconBg = colors.mediaAccentSoft,
@@ -355,7 +358,7 @@ fun SettingsScreen(
                         subtitle = if (adBlockEnabled) {
                             "已开启 · 累计拦截 $totalBlocked 次"
                         } else {
-                            "已暂停 · 点击管理拦截规则与反指纹"
+                            "已暂停 · 点击管理拦截规则"
                         },
                         icon = KinoIcons.Shield,
                         iconTint = if (adBlockEnabled) colors.shield else colors.textMuted,
@@ -455,7 +458,64 @@ fun SettingsScreen(
             // 5. About & Version
             item { KinoSectionHeader(title = "关于与版本") }
             item {
+                val hasReadyOrAvailableUpdate = updateState is AppUpdateUiState.Available ||
+                    updateState is AppUpdateUiState.ReadyToInstall
+                val updateSubtitle = when (val st = updateState) {
+                    AppUpdateUiState.Checking -> "正在检查更新…"
+                    is AppUpdateUiState.Available -> "发现新版本 v${st.info.versionName}，点击查看"
+                    is AppUpdateUiState.Downloading -> {
+                        if (st.totalBytes > 0L) {
+                            val pct = ((st.downloadedBytes * 100L) / st.totalBytes).coerceIn(0L, 100L)
+                            "正在下载 v${st.info.versionName} ($pct%)"
+                        } else {
+                            "正在下载 v${st.info.versionName}…"
+                        }
+                    }
+                    is AppUpdateUiState.Verifying -> "正在校验 v${st.info.versionName} 安装包…"
+                    is AppUpdateUiState.ReadyToInstall -> "v${st.info.versionName} 已就绪，点击立即安装"
+                    is AppUpdateUiState.UpToDate -> "当前已是最新版本 v${st.currentVersion}"
+                    is AppUpdateUiState.Error -> "上次检查或下载失败，点击重试"
+                    AppUpdateUiState.Idle -> "当前版本 v${BuildConfig.VERSION_NAME}"
+                }
+                val updateValueText = when (updateState) {
+                    AppUpdateUiState.Checking -> "检查中"
+                    is AppUpdateUiState.Available -> "有更新"
+                    is AppUpdateUiState.Downloading -> "下载中"
+                    is AppUpdateUiState.Verifying -> "校验中"
+                    is AppUpdateUiState.ReadyToInstall -> "去安装"
+                    else -> "检查"
+                }
                 KinoCard(modifier = Modifier.fillMaxWidth()) {
+                    KinoSettingRow(
+                        title = "检查更新",
+                        subtitle = updateSubtitle,
+                        icon = KinoIcons.SystemUpdate,
+                        iconTint = if (hasReadyOrAvailableUpdate) colors.shield else colors.primary,
+                        iconBg = if (hasReadyOrAvailableUpdate) colors.shieldSoft else colors.primarySoft,
+                        valueText = updateValueText,
+                        showChevron = true,
+                        onClick = {
+                            when (updateState) {
+                                is AppUpdateUiState.Available,
+                                is AppUpdateUiState.Downloading,
+                                is AppUpdateUiState.Verifying,
+                                is AppUpdateUiState.ReadyToInstall,
+                                -> viewModel.openUpdateSheet()
+                                else -> viewModel.checkForAppUpdate(manual = true)
+                            }
+                        },
+                    )
+                    KinoDivider()
+                    KinoSettingRow(
+                        title = "启动时自动检查更新",
+                        subtitle = "启动时自动检查新版本",
+                        icon = KinoIcons.Refresh,
+                        iconTint = colors.primary,
+                        iconBg = colors.primarySoft,
+                        checked = autoCheckUpdates,
+                        onCheckedChange = { viewModel.setAutoCheckUpdates(it) },
+                    )
+                    KinoDivider()
                     KinoSettingRow(
                         title = "关于 KinoBrowser",
                         subtitle = "v${BuildConfig.VERSION_NAME} · ${viewModel.engineName}",

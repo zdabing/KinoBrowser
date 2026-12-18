@@ -4,7 +4,9 @@ import android.content.Context
 import android.net.Uri
 import android.view.View
 import com.zweb.browser.browser.SnifferCallbacks
+import com.zweb.browser.model.PageTranslateMode
 import com.zweb.browser.model.PrivacyShieldConfig
+import com.zweb.browser.model.TranslateTargetLang
 
 interface BrowserEngineAdapter {
     val engineName: String
@@ -54,6 +56,14 @@ interface BrowserEngineAdapter {
     fun respondWebPermission(grant: Boolean) {}
     fun clearSiteData(host: String, origin: String, onDone: () -> Unit) { onDone() }
     fun captureTabThumbnail(tabId: String) {}
+    fun preloadAssets() {}
+    fun hasLiveWebView(tabId: String): Boolean = false
+    fun controlPageTranslate(
+        tabId: String,
+        action: String,
+        mode: PageTranslateMode,
+        targetLang: TranslateTargetLang,
+    ) {}
     fun releaseAll()
 }
 

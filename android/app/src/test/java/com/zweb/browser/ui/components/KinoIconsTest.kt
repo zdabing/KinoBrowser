@@ -57,6 +57,8 @@ class KinoIconsTest {
         "Palette" to KinoIcons.Palette,
         "DarkMode" to KinoIcons.DarkMode,
         "Cookie" to KinoIcons.Cookie,
+        "SystemUpdate" to KinoIcons.SystemUpdate,
+        "Translate" to KinoIcons.Translate,
     )
 
     private fun collectVectorPaths(group: VectorGroup, out: MutableList<VectorPath>) {
@@ -71,7 +73,7 @@ class KinoIconsTest {
     @Test
     fun allIconsHaveValidMaterialRoundedVectorGeometry() {
         val icons = allIcons()
-        assertEquals(45, icons.size)
+        assertEquals(47, icons.size)
 
         icons.forEach { (name, icon) ->
             assertTrue("$name name must not be blank", icon.name.isNotBlank())

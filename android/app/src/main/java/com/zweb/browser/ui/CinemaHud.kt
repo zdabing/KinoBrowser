@@ -443,13 +443,13 @@ internal fun KinoStepSlider(
             },
         contentAlignment = Alignment.CenterStart,
     ) {
-        val thumb = 16.dp
+        val thumb = 18.dp
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(4.dp)
+                .height(6.dp)
                 .clip(CircleShape)
-                .background(Color(0x38FFFFFF)),
+                .background(Color(0x4DFFFFFF)),
         ) {
             Box(
                 modifier = Modifier
@@ -460,10 +460,11 @@ internal fun KinoStepSlider(
         }
         Box(
             modifier = Modifier
-                .offset(x = (maxWidth - thumb) * fraction)
+                .offset(x = ((maxWidth - thumb).coerceAtLeast(0.dp)) * fraction)
                 .size(thumb)
                 .clip(CircleShape)
-                .background(Color.White),
+                .background(Color.White)
+                .border(1.5.dp, PlayerHudColors.AccentBright, CircleShape),
         )
     }
 }

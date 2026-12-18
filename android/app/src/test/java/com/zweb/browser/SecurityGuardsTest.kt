@@ -198,4 +198,23 @@ class SecurityGuardsTest {
             ),
         )
     }
+
+    @Test
+    fun documentStartOrigin_normalizesHttpOriginsAndRejectsNonHttpSchemes() {
+        assertEquals(
+            "https://example.com",
+            ZWebViewController.extractDocumentStartOrigin("https://Example.COM/article?id=1#top"),
+        )
+        assertEquals(
+            "https://example.com",
+            ZWebViewController.extractDocumentStartOrigin("https://example.com:443/path"),
+        )
+        assertEquals(
+            "http://example.com:8080",
+            ZWebViewController.extractDocumentStartOrigin("http://Example.com:8080/test"),
+        )
+        assertEquals("", ZWebViewController.extractDocumentStartOrigin("about:blank"))
+        assertEquals("", ZWebViewController.extractDocumentStartOrigin("javascript:alert(1)"))
+        assertEquals("", ZWebViewController.extractDocumentStartOrigin("file:///sdcard/test.html"))
+    }
 }

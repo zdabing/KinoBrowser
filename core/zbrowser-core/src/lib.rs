@@ -6,6 +6,7 @@ pub mod dash;
 pub mod downloader;
 pub mod error;
 pub mod hls;
+pub mod scriptlets;
 pub mod token;
 
 pub use adblock::{AdBlockDecision, CosmeticPageResources, FilterListSubscription};
@@ -102,6 +103,11 @@ pub fn check_ad_request(
 #[uniffi::export]
 pub fn get_cosmetic_resources_for_url(page_url: String) -> CosmeticPageResources {
     adblock::get_cosmetic_resources_for_url_internal(&page_url)
+}
+
+#[uniffi::export]
+pub fn get_injected_script_for_url(page_url: String) -> String {
+    adblock::get_injected_script_for_url_internal(&page_url)
 }
 
 #[uniffi::export]

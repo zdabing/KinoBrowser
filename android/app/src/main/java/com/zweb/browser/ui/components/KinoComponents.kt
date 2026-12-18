@@ -2,8 +2,13 @@ package com.zweb.browser.ui.components
 
 import android.net.Uri
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -14,6 +19,7 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -21,6 +27,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -292,6 +299,8 @@ fun KinoPrimaryPillButton(
     leadingIcon: ImageVector? = null,
     trailingIcon: ImageVector? = null,
     height: Dp = 52.dp,
+    containerColor: Color = KinoTheme.colors.primary,
+    contentColor: Color = KinoTheme.colors.onPrimary,
 ) {
     val colors = KinoTheme.colors
     val interactionSource = remember { MutableInteractionSource() }
@@ -307,8 +316,8 @@ fun KinoPrimaryPillButton(
         interactionSource = interactionSource,
         shape = CircleShape,
         colors = ButtonDefaults.buttonColors(
-            containerColor = colors.primary,
-            contentColor = colors.onPrimary,
+            containerColor = containerColor,
+            contentColor = contentColor,
             disabledContainerColor = colors.surfaceTrack,
             disabledContentColor = colors.textMuted,
         ),
@@ -349,12 +358,13 @@ fun KinoSecondaryPillButton(
     modifier: Modifier = Modifier,
     leadingIcon: ImageVector? = null,
     height: Dp = 44.dp,
+    containerColor: Color = KinoTheme.colors.surfaceTrack,
+    contentColor: Color = KinoTheme.colors.primaryDeep,
 ) {
-    val colors = KinoTheme.colors
     Surface(
         onClick = onClick,
         shape = CircleShape,
-        color = colors.surfaceTrack,
+        color = containerColor,
         modifier = modifier.height(height),
     ) {
         Row(
@@ -366,19 +376,86 @@ fun KinoSecondaryPillButton(
                 Icon(
                     imageVector = leadingIcon,
                     contentDescription = null,
-                    tint = colors.primaryDeep,
+                    tint = contentColor,
                     modifier = Modifier.size(17.dp),
                 )
                 Spacer(modifier = Modifier.width(6.dp))
             }
             Text(
                 text = text,
-                color = colors.primaryDeep,
+                color = contentColor,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
             )
         }
+    }
+}
+
+@Composable
+fun KinoTopBarActionPill(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    leadingIcon: ImageVector? = null,
+    containerColor: Color = KinoTheme.colors.surfaceTrack,
+    contentColor: Color = KinoTheme.colors.textPrimary,
+) {
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = containerColor,
+        modifier = modifier.height(34.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (leadingIcon != null) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+            Text(
+                text = text,
+                color = contentColor,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+fun KinoTabCountIcon(
+    count: Int,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .size(21.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .border(
+                width = 1.8.dp,
+                color = color,
+                shape = RoundedCornerShape(6.dp),
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = count.coerceAtMost(99).toString(),
+            color = color,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
+        )
     }
 }
 
@@ -680,14 +757,61 @@ fun KinoTextField(
     modifier: Modifier = Modifier,
     singleLine: Boolean = true,
     minLines: Int = 1,
-    @Suppress("UNUSED_PARAMETER")
     visualTransformation: VisualTransformation = VisualTransformation.None,
 ) {
     val colors = KinoTheme.colors
-    val textFieldState = rememberTextFieldState(initialText = value)
-    val scrollState = rememberScrollState()
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(14.dp)
+
+    if (visualTransformation != VisualTransformation.None) {
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = singleLine,
+            minLines = minLines.coerceAtLeast(1),
+            visualTransformation = visualTransformation,
+            interactionSource = interactionSource,
+            textStyle = TextStyle(
+                color = colors.textPrimary,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+            ),
+            cursorBrush = SolidColor(colors.primary),
+            decorationBox = { innerTextField ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = if (singleLine) 46.dp else (minLines * 22 + 24).dp)
+                        .clip(shape)
+                        .background(colors.surfaceSubtle)
+                        .border(
+                            width = if (isFocused) 1.5.dp else 1.dp,
+                            color = if (isFocused) colors.primary else colors.borderHairline,
+                            shape = shape,
+                        )
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    contentAlignment = if (singleLine) Alignment.CenterStart else Alignment.TopStart,
+                ) {
+                    if (value.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            color = colors.textMuted,
+                            fontSize = 14.sp,
+                            maxLines = if (singleLine) 1 else Int.MAX_VALUE,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    innerTextField()
+                }
+            },
+            modifier = modifier.fillMaxWidth(),
+        )
+        return
+    }
+
+    val textFieldState = rememberTextFieldState(initialText = value)
+    val scrollState = rememberScrollState()
     val latestOnValueChange by rememberUpdatedState(onValueChange)
     var lastSyncedText by remember { mutableStateOf(value) }
 
@@ -713,7 +837,6 @@ fun KinoTextField(
             }
     }
 
-    val shape = RoundedCornerShape(14.dp)
     BasicTextField(
         state = textFieldState,
         lineLimits = if (singleLine) {
@@ -940,25 +1063,10 @@ fun KinoAppBottomNavBar(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .border(
-                            width = 2.dp,
-                            color = if (activeTab == KinoBottomNavTab.TABS) colors.primary else colors.textSecondary,
-                            shape = RoundedCornerShape(6.dp),
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = tabCount.coerceAtMost(99).toString(),
-                        color = if (activeTab == KinoBottomNavTab.TABS) colors.primary else colors.textSecondary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
-                    )
-                }
+                KinoTabCountIcon(
+                    count = tabCount,
+                    color = if (activeTab == KinoBottomNavTab.TABS) colors.primary else colors.textSecondary,
+                )
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
                     text = "标签页",
@@ -1131,6 +1239,66 @@ fun KinoSiteFavicon(
                 modifier = Modifier
                     .size(iconSize)
                     .clip(RoundedCornerShape((cornerRadius.value * 0.45f).dp)),
+            )
+        }
+    }
+}
+
+@Composable
+fun KinoLinearProgressBar(
+    progress: Float?,
+    modifier: Modifier = Modifier,
+    color: Color = KinoTheme.colors.primary,
+    trackColor: Color = KinoTheme.colors.surfaceTrack,
+    cornerRadius: Dp = 999.dp,
+) {
+    val shape = RoundedCornerShape(cornerRadius)
+    if (progress != null) {
+        val target = progress.coerceIn(0f, 1f)
+        val animated by animateFloatAsState(
+            targetValue = target,
+            animationSpec = tween(durationMillis = 150, easing = KinoMotion.Easing),
+            label = "kinoProgressFill",
+        )
+        Box(
+            modifier = modifier
+                .clip(shape)
+                .background(trackColor),
+        ) {
+            if (animated > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(animated)
+                        .fillMaxHeight()
+                        .clip(shape)
+                        .background(color),
+                )
+            }
+        }
+    } else {
+        val infinite = rememberInfiniteTransition(label = "kinoIndeterminate")
+        val phase by infinite.animateFloat(
+            initialValue = -0.35f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1100, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "kinoIndeterminatePhase",
+        )
+        BoxWithConstraints(
+            modifier = modifier
+                .clip(shape)
+                .background(trackColor),
+        ) {
+            val barWidth = (maxWidth * 0.35f).coerceAtLeast(24.dp)
+            Box(
+                modifier = Modifier
+                    .offset(x = maxWidth * phase)
+                    .width(barWidth)
+                    .fillMaxHeight()
+                    .clip(shape)
+                    .background(color),
             )
         }
     }

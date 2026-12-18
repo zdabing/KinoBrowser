@@ -14,11 +14,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -36,6 +38,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -79,6 +82,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
@@ -633,7 +637,7 @@ fun CinemaPlayerScreen(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .zIndex(12f)
-                            .padding(top = 48.dp),
+                            .padding(top = 10.dp),
                     ) {
                         GestureCapsulePill(gestureOverlay)
                     }
@@ -645,7 +649,7 @@ fun CinemaPlayerScreen(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .zIndex(11f)
-                                .padding(top = if (gestureOverlay != GestureOverlayState.Hidden) 88.dp else 48.dp),
+                                .padding(top = if (gestureOverlay != GestureOverlayState.Hidden) 42.dp else 10.dp),
                         ) {
                             Text(msg, color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
                         }
@@ -893,10 +897,21 @@ internal fun CinemaSeekBar(
     val playFrac = (positionMs.toFloat() / safeDur).coerceIn(0f, 1f)
     val bufFrac = (bufferedMs.toFloat() / safeDur).coerceIn(playFrac, 1f)
     var dragMs by remember { mutableLongStateOf(positionMs) }
+    var isDragging by remember { mutableStateOf(false) }
+    val trackHeight by animateDpAsState(
+        targetValue = if (isDragging) 8.dp else 6.dp,
+        animationSpec = tween(120),
+        label = "seekTrackHeight",
+    )
+    val thumbSize by animateDpAsState(
+        targetValue = if (isDragging) 20.dp else 16.dp,
+        animationSpec = tween(120),
+        label = "seekThumbSize",
+    )
 
     Box(
         modifier = modifier
-            .height(24.dp)
+            .height(36.dp)
             .pointerInput(durationMs) {
                 detectTapGestures { offset ->
                     val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
@@ -906,6 +921,7 @@ internal fun CinemaSeekBar(
             .pointerInput(durationMs) {
                 detectHorizontalDragGestures(
                     onDragStart = { offset ->
+                        isDragging = true
                         val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                         dragMs = (frac * safeDur).toLong()
                         onSeekPreview(dragMs)
@@ -916,7 +932,14 @@ internal fun CinemaSeekBar(
                         dragMs = (frac * safeDur).toLong()
                         onSeekPreview(dragMs)
                     },
-                    onDragEnd = { onSeekCommit(dragMs) },
+                    onDragEnd = {
+                        isDragging = false
+                        onSeekCommit(dragMs)
+                    },
+                    onDragCancel = {
+                        isDragging = false
+                        onSeekCommit(dragMs)
+                    },
                 )
             },
         contentAlignment = Alignment.CenterStart,
@@ -924,9 +947,10 @@ internal fun CinemaSeekBar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(3.dp)
+                .height(trackHeight)
                 .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.20f)),
+                .background(Color.White.copy(alpha = 0.30f))
+                .border(0.5.dp, Color.Black.copy(alpha = 0.30f), CircleShape),
         ) {
             Box(
                 modifier = Modifier
@@ -944,10 +968,12 @@ internal fun CinemaSeekBar(
         androidx.compose.foundation.layout.BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             Box(
                 modifier = Modifier
-                    .padding(start = (maxWidth - 12.dp) * playFrac)
-                    .size(12.dp)
+                    .offset(x = ((maxWidth - thumbSize).coerceAtLeast(0.dp)) * playFrac)
+                    .size(thumbSize)
+                    .shadow(4.dp, CircleShape)
                     .clip(CircleShape)
-                    .background(Color.White),
+                    .background(Color.White)
+                    .border(2.dp, PlayerHudColors.AccentBright, CircleShape),
             )
         }
     }
@@ -955,32 +981,47 @@ internal fun CinemaSeekBar(
 
 @Composable
 internal fun GestureCapsulePill(state: GestureOverlayState) {
+    val isSpeedBoost = state is GestureOverlayState.SpeedBoost
     Surface(
         shape = CircleShape,
-        color = Color(0xE610131B),
-        shadowElevation = 6.dp,
+        color = if (isSpeedBoost) Color(0x6E000000) else Color(0xA610131B),
+        shadowElevation = if (isSpeedBoost) 0.dp else 2.dp,
         border = BorderStroke(
-            width = 1.dp,
-            color = if (state is GestureOverlayState.SpeedBoost) KinoCinemaColors.Accent.copy(alpha = 0.65f) else KinoCinemaColors.HudBorder,
+            width = if (isSpeedBoost) 0.5.dp else 1.dp,
+            color = if (isSpeedBoost) Color.White.copy(alpha = 0.16f) else KinoCinemaColors.HudBorder,
         ),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+            modifier = if (isSpeedBoost) {
+                Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+            } else {
+                Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
+            },
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (isSpeedBoost) 4.dp else 6.dp),
         ) {
             when (state) {
                 is GestureOverlayState.SpeedBoost -> {
-                    Icon(Icons.Rounded.FastForward, contentDescription = null, tint = KinoCinemaColors.Accent, modifier = Modifier.size(16.dp))
-                    Text("长按 ${state.speed}x 倍速中", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Icon(
+                        imageVector = Icons.Rounded.FastForward,
+                        contentDescription = null,
+                        tint = PlayerHudColors.AccentBright,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = "${formatSpeed(state.speed)} 倍速",
+                        color = Color.White.copy(alpha = 0.92f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
                 }
                 is GestureOverlayState.Brightness -> {
-                    Icon(Icons.Rounded.BrightnessHigh, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                    Text("亮度 ${state.percent}%", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Icon(Icons.Rounded.BrightnessHigh, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                    Text("亮度 ${state.percent}%", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                 }
                 is GestureOverlayState.Volume -> {
-                    Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                    Text("音量 ${state.percent}%", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                    Text("音量 ${state.percent}%", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                 }
                 is GestureOverlayState.Seek -> {
                     val sign = if (state.deltaMs >= 0) "+" else "-"
@@ -988,7 +1029,7 @@ internal fun GestureCapsulePill(state: GestureOverlayState) {
                     Text(
                         text = "${formatClockMs(state.targetMs)} ($sign${deltaSec}s)",
                         color = Color.White,
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
                     )

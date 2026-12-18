@@ -19,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -37,6 +38,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -81,8 +83,10 @@ import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.NorthWest
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -101,6 +105,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -142,8 +147,11 @@ import com.zweb.browser.model.HistoryEntry
 import com.zweb.browser.model.MediaKind
 import com.zweb.browser.model.MediaPanelPosition
 import com.zweb.browser.model.OmniboxSuggestion
+import com.zweb.browser.model.PageTranslateMode
+import com.zweb.browser.model.PageTranslateState
 import com.zweb.browser.model.PendingRedirectPrompt
 import com.zweb.browser.model.QualityOption
+import com.zweb.browser.model.TranslateTargetLang
 import com.zweb.browser.player.CinemaPlayerController
 import com.zweb.browser.service.MediaDownloadService
 import com.zweb.browser.ui.components.KinoBrandIcon
@@ -151,10 +159,12 @@ import com.zweb.browser.ui.components.KinoCard
 import com.zweb.browser.ui.components.KinoDivider
 import com.zweb.browser.ui.components.KinoIconButton
 import com.zweb.browser.ui.components.KinoIcons
+import com.zweb.browser.ui.components.KinoLinearProgressBar
 import com.zweb.browser.ui.components.KinoModalBottomSheet
 import com.zweb.browser.ui.components.KinoPrimaryPillButton
 import com.zweb.browser.ui.components.KinoSettingRow
 import com.zweb.browser.ui.components.KinoSiteFavicon
+import com.zweb.browser.ui.components.KinoTabCountIcon
 import com.zweb.browser.ui.components.KinoTextField
 import com.zweb.browser.ui.theme.KinoMotion
 import com.zweb.browser.ui.theme.KinoTheme
@@ -211,7 +221,9 @@ fun BrowserScreen(
     val pendingRedirect by viewModel.pendingRedirect.collectAsState()
     val hasActiveDownloads by MediaDownloadService.hasActiveDownloads.collectAsState()
     val findState by viewModel.findInPageState.collectAsState()
+    val translateState by viewModel.pageTranslateState.collectAsState()
     val webTextZoom by viewModel.webTextZoom.collectAsState()
+    val committedTabIds by viewModel.committedTabIds.collectAsState()
 
     var omniboxOpen by remember { mutableStateOf(false) }
     var quickMenuOpen by remember { mutableStateOf(false) }
@@ -237,6 +249,12 @@ fun BrowserScreen(
         uiToast?.let { msg ->
             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             viewModel.clearUiToast()
+        }
+    }
+
+    LaunchedEffect(translateState.errorMessage) {
+        translateState.errorMessage?.let { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -354,11 +372,26 @@ fun BrowserScreen(
                 }
             }
 
+            // Compact Page Translate Bar
+            AnimatedVisibility(visible = translateState.barVisible && !isHomePage && !hideBrowserChrome && !findInPageOpen) {
+                PageTranslateBar(
+                    state = translateState,
+                    applyStatusBarPadding = !isTopAddressBar,
+                    onSelectLang = { viewModel.setPageTranslateTargetLang(it) },
+                    onSelectMode = { viewModel.setPageTranslateMode(it) },
+                    onRetry = { viewModel.retryPageTranslate() },
+                    onClose = { viewModel.closePageTranslate() },
+                )
+            }
+
             // Persistent status-bar spacer (keeps WebView layout and chrome tree alive without disposal)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .collapseWithoutDisposal(hideBrowserChrome || findInPageOpen || isTopAddressBar)
+                    .collapseWithoutDisposal(
+                        hideBrowserChrome || findInPageOpen || isTopAddressBar ||
+                            (translateState.barVisible && !isHomePage),
+                    )
                     .windowInsetsPadding(WindowInsets.statusBarsIgnoringVisibility),
             )
 
@@ -376,32 +409,93 @@ fun BrowserScreen(
                     )
                 } else {
                     val pullState = remember(activeTab.id) { PullRefreshState() }
+                    var webViewMountReady by remember(activeTab.id, activeTab.surfaceGeneration) {
+                        mutableStateOf(viewModel.hasLiveWebView(activeTab.id))
+                    }
+                    LaunchedEffect(activeTab.id, activeTab.surfaceGeneration) {
+                        if (!webViewMountReady) {
+                            withFrameNanos { }
+                            webViewMountReady = true
+                        }
+                    }
+                    LaunchedEffect(activeTab.id, webViewMountReady) {
+                        if (webViewMountReady && activeTab.id !in committedTabIds) {
+                            delay(4_500L)
+                            viewModel.markTabVisualCommitted(activeTab.id)
+                        }
+                    }
 
                     // Live Browser Engine View + Seamless Fullscreen Overlay
                     Box(modifier = Modifier.fillMaxSize()) {
-                        key(activeTab.id, activeTab.surfaceGeneration) {
-                            AndroidView(
-                                modifier = Modifier.fillMaxSize(),
-                                factory = { ctx ->
-                                    viewModel.createBrowserSurfaceView(
-                                        context = ctx,
-                                        tab = activeTab,
-                                        onScrollDelta = {},
-                                        onPullProgress = { progress, active ->
-                                            pullState.progress = progress
-                                            pullState.active = active
-                                        },
-                                        onPullRefreshTriggered = {
-                                            viewModel.reloadCurrentTab()
-                                        },
-                                    ).apply {
-                                        layoutParams = ViewGroup.LayoutParams(
-                                            ViewGroup.LayoutParams.MATCH_PARENT,
-                                            ViewGroup.LayoutParams.MATCH_PARENT,
-                                        )
-                                    }
-                                },
-                            )
+                        if (webViewMountReady) {
+                            key(activeTab.id, activeTab.surfaceGeneration) {
+                                AndroidView(
+                                    modifier = Modifier.fillMaxSize(),
+                                    factory = { ctx ->
+                                        viewModel.createBrowserSurfaceView(
+                                            context = ctx,
+                                            tab = activeTab,
+                                            onScrollDelta = {},
+                                            onPullProgress = { progress, active ->
+                                                pullState.progress = progress
+                                                pullState.active = active
+                                            },
+                                            onPullRefreshTriggered = {
+                                                viewModel.reloadCurrentTab()
+                                            },
+                                        ).apply {
+                                            layoutParams = ViewGroup.LayoutParams(
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                            )
+                                        }
+                                    },
+                                )
+                            }
+                        }
+
+                        val showFirstPaintCover = (!webViewMountReady || activeTab.id !in committedTabIds) &&
+                            activeTab.pageError == null &&
+                            activeTab.url.startsWith("http", ignoreCase = true)
+                        AnimatedVisibility(
+                            visible = showFirstPaintCover,
+                            enter = fadeIn(tween(80)),
+                            exit = fadeOut(tween(180)),
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            val hostLabel = remember(activeTab.url) {
+                                AdBlockFilter.extractHost(activeTab.url).ifBlank { activeTab.title.ifBlank { "正在加载" } }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(colors.background),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.padding(horizontal = 32.dp),
+                                ) {
+                                    KinoBrandIcon(size = 48.dp, cornerRadius = 14.dp)
+                                    Text(
+                                        text = hostLabel,
+                                        color = colors.textSecondary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    KinoLinearProgressBar(
+                                        progress = null,
+                                        color = colors.primary,
+                                        trackColor = colors.primary.copy(alpha = 0.22f),
+                                        modifier = Modifier
+                                            .width(168.dp)
+                                            .height(5.dp),
+                                    )
+                                }
+                            }
                         }
 
                         activeTab.pageError?.let { pageErr ->
@@ -726,6 +820,7 @@ private fun QuickMenuSheetHost(
     val colors = KinoTheme.colors
     val privacy by viewModel.privacyConfig.collectAsState()
     val bookmarks by viewModel.bookmarks.collectAsState()
+    val translateState by viewModel.pageTranslateState.collectAsState()
     val currentHost = remember(activeTab.url, isHomePage) {
         if (isHomePage) "" else AdBlockFilter.extractHost(activeTab.url)
     }
@@ -740,15 +835,14 @@ private fun QuickMenuSheetHost(
         onDismiss = onDismiss,
     ) { hide ->
         Spacer(modifier = Modifier.height(6.dp))
-        val tileNeutralBg = colors.surfaceSubtle
-        val tileNeutralTint = colors.textPrimary
         val menuActions = listOf(
             QuickMenuItem(
                 label = if (isBookmarked) "已收藏" else "收藏本页",
                 icon = if (isBookmarked) KinoIcons.StarFilled else KinoIcons.Star,
-                iconTint = if (isBookmarked) colors.warning else tileNeutralTint,
-                iconBg = if (isBookmarked) colors.warningSoft else tileNeutralBg,
+                iconTint = colors.warning,
+                iconBg = colors.warningSoft,
                 active = isBookmarked,
+                enabled = !isHomePage,
             ) {
                 if (isHomePage) {
                     Toast.makeText(context, "当前为空白起始页，无法收藏", Toast.LENGTH_SHORT).show()
@@ -761,7 +855,7 @@ private fun QuickMenuSheetHost(
             QuickMenuItem(
                 label = "书签与历史",
                 icon = KinoIcons.Bookmarks,
-                iconTint = colors.primaryDeep,
+                iconTint = colors.primary,
                 iconBg = colors.primarySoft,
             ) {
                 hide()
@@ -780,9 +874,9 @@ private fun QuickMenuSheetHost(
             },
             QuickMenuItem(
                 label = "隐私护盾",
-                icon = KinoIcons.Shield,
-                iconTint = if (privacy.adBlockEnabled) colors.shield else colors.textSecondary,
-                iconBg = if (privacy.adBlockEnabled) colors.shieldSoft else tileNeutralBg,
+                icon = if (privacy.adBlockEnabled) KinoIcons.ShieldCheck else KinoIcons.Shield,
+                iconTint = if (privacy.adBlockEnabled) colors.shield else colors.textMuted,
+                iconBg = if (privacy.adBlockEnabled) colors.shieldSoft else colors.surfaceTrack,
                 active = privacy.adBlockEnabled,
             ) {
                 hide()
@@ -791,8 +885,9 @@ private fun QuickMenuSheetHost(
             QuickMenuItem(
                 label = "页内查找",
                 icon = KinoIcons.FindInPage,
-                iconTint = tileNeutralTint,
-                iconBg = tileNeutralBg,
+                iconTint = colors.primary,
+                iconBg = colors.primarySoft,
+                enabled = !isHomePage,
             ) {
                 hide()
                 if (!isHomePage) onOpenFindInPage()
@@ -800,9 +895,10 @@ private fun QuickMenuSheetHost(
             QuickMenuItem(
                 label = "桌面版网页",
                 icon = KinoIcons.Desktop,
-                iconTint = if (desktopMode) colors.primaryDeep else tileNeutralTint,
-                iconBg = if (desktopMode) colors.primarySoft else tileNeutralBg,
+                iconTint = colors.shield,
+                iconBg = colors.shieldSoft,
                 active = desktopMode,
+                enabled = !isHomePage,
             ) {
                 viewModel.toggleDesktopMode()
                 hide()
@@ -810,8 +906,8 @@ private fun QuickMenuSheetHost(
             QuickMenuItem(
                 label = "无痕标签",
                 icon = KinoIcons.Incognito,
-                iconTint = tileNeutralTint,
-                iconBg = tileNeutralBg,
+                iconTint = colors.mediaAccent,
+                iconBg = colors.mediaAccentSoft,
             ) {
                 hide()
                 viewModel.addTab(isIncognito = true)
@@ -819,72 +915,90 @@ private fun QuickMenuSheetHost(
             QuickMenuItem(
                 label = "系统设置",
                 icon = KinoIcons.Settings,
-                iconTint = tileNeutralTint,
-                iconBg = tileNeutralBg,
+                iconTint = colors.primary,
+                iconBg = colors.primarySoft,
             ) {
                 hide()
                 viewModel.navigateRoute(AppRoute.SETTINGS)
             },
         )
 
-        Column(
+        KinoCard(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            containerColor = colors.surfaceSubtle,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
         ) {
-            menuActions.chunked(4).forEach { rowItems ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    rowItems.forEach { item ->
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(16.dp))
-                                .clickable(onClick = item.onClick)
-                                .padding(vertical = 8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(7.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(52.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(item.iconBg)
-                                    .then(
-                                        if (item.active) {
-                                            Modifier.border(1.dp, item.iconTint.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
-                                        } else {
-                                            Modifier
-                                        },
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = item.icon,
-                                    contentDescription = item.label,
-                                    tint = item.iconTint,
-                                    modifier = Modifier.size(22.dp),
-                                )
-                                if (item.showBadgeDot) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(7.dp)
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(item.iconTint),
-                                    )
-                                }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                menuActions.chunked(4).forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        rowItems.forEach { item ->
+                            val badgeShape = RoundedCornerShape(13.dp)
+                            val resolvedBg = if (item.enabled) item.iconBg else colors.surfaceTrack
+                            val resolvedTint = if (item.enabled) item.iconTint else colors.textMuted.copy(alpha = 0.6f)
+                            val resolvedLabelColor = when {
+                                !item.enabled -> colors.textMuted.copy(alpha = 0.7f)
+                                item.active -> item.iconTint
+                                else -> colors.textPrimary
                             }
-                            Text(
-                                text = item.label,
-                                color = colors.textPrimary,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable(enabled = item.enabled, onClick = item.onClick)
+                                    .padding(vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .clip(badgeShape)
+                                        .background(resolvedBg)
+                                        .then(
+                                            if (item.enabled) {
+                                                Modifier.border(
+                                                    width = if (item.active) 1.2.dp else 0.7.dp,
+                                                    color = item.iconTint.copy(alpha = if (item.active) 0.45f else 0.14f),
+                                                    shape = badgeShape,
+                                                )
+                                            } else {
+                                                Modifier
+                                            },
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = item.icon,
+                                        contentDescription = item.label,
+                                        tint = resolvedTint,
+                                        modifier = Modifier.size(21.dp),
+                                    )
+                                    if (item.showBadgeDot && item.enabled) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(6.dp)
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(item.iconTint),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = item.label,
+                                    color = resolvedLabelColor,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (item.active) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
@@ -911,6 +1025,23 @@ private fun QuickMenuSheetHost(
                     }
                 }
                 if (currentHost.isNotBlank()) {
+                    KinoSettingRow(
+                        title = "翻译本页",
+                        subtitle = if (translateState.barVisible && translateState.mode != PageTranslateMode.OFF) {
+                            "${translateState.targetLang.label} · ${if (translateState.mode == PageTranslateMode.BILINGUAL) "双语对照" else "仅看译文"}"
+                        } else {
+                            "支持双语对照与整页译文"
+                        },
+                        icon = KinoIcons.Translate,
+                        iconTint = colors.primary,
+                        iconBg = colors.primarySoft,
+                        showChevron = true,
+                        onClick = {
+                            hide()
+                            viewModel.openPageTranslate()
+                        },
+                    )
+                    KinoDivider()
                     KinoSettingRow(
                         title = "站点安全与存储管理",
                         subtitle = if (activeTab.url.startsWith("https://", ignoreCase = true)) {
@@ -1135,6 +1266,7 @@ private data class QuickMenuItem(
     val iconBg: Color,
     val active: Boolean = false,
     val showBadgeDot: Boolean = false,
+    val enabled: Boolean = true,
     val onClick: () -> Unit,
 )
 
@@ -1552,15 +1684,12 @@ private fun TopAddressBar(
                 }
             }
 
-            if (!isHomePage && activeTab.isLoading && activeTab.progress in 1..99) {
-                LinearProgressIndicator(
-                    progress = { (activeTab.progress / 100f).coerceIn(0.05f, 1f) },
-                    color = colors.primary,
-                    trackColor = colors.borderHairline.copy(alpha = 0.35f),
+            if (!isHomePage && activeTab.isLoading && activeTab.progress < 100) {
+                WebPageLoadingProgressBar(
+                    progress = activeTab.progress,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(2.dp),
+                        .fillMaxWidth(),
                 )
             } else {
                 Box(
@@ -1638,20 +1767,10 @@ private fun TopModeBottomNavBar(
                     .clickable(onClick = onOpenTabs),
                 contentAlignment = Alignment.Center,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(20.dp)
-                        .border(1.7.dp, colors.textPrimary, RoundedCornerShape(6.dp)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = tabCount.coerceAtMost(99).toString(),
-                        color = colors.textPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
-                    )
-                }
+                KinoTabCountIcon(
+                    count = tabCount,
+                    color = colors.textPrimary,
+                )
             }
             Box(
                 modifier = Modifier
@@ -1713,16 +1832,13 @@ private fun OneHandedBottomDock(
             .windowInsetsPadding(WindowInsets.navigationBarsIgnoringVisibility),
     ) {
         Box(modifier = Modifier.fillMaxWidth()) {
-            // Crisp 2dp loading progress overlaid on top edge without shifting bar height
-            if (!isHomePage && activeTab.isLoading && activeTab.progress in 1..99) {
-                LinearProgressIndicator(
-                    progress = { (activeTab.progress / 100f).coerceIn(0.05f, 1f) },
-                    color = colors.primary,
-                    trackColor = colors.borderHairline.copy(alpha = 0.35f),
+            // Visible 4dp loading progress overlaid on top edge without shifting bar height
+            if (!isHomePage && activeTab.isLoading && activeTab.progress < 100) {
+                WebPageLoadingProgressBar(
+                    progress = activeTab.progress,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .height(2.dp),
+                        .fillMaxWidth(),
                 )
             } else {
                 Box(
@@ -1833,20 +1949,10 @@ private fun OneHandedBottomDock(
                         .clickable(onClick = onOpenTabs),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(20.dp)
-                            .border(2.dp, colors.textPrimary, RoundedCornerShape(6.dp)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = tabCount.coerceAtMost(99).toString(),
-                            color = colors.textPrimary,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
-                        )
-                    }
+                    KinoTabCountIcon(
+                        count = tabCount,
+                        color = colors.textPrimary,
+                    )
                 }
 
                 // Vertical Three-Dots Menu (48x48 hit target)
@@ -3263,5 +3369,190 @@ private fun RedirectPromptBanner(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PageTranslateBar(
+    state: PageTranslateState,
+    applyStatusBarPadding: Boolean,
+    onSelectLang: (TranslateTargetLang) -> Unit,
+    onSelectMode: (PageTranslateMode) -> Unit,
+    onRetry: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val colors = KinoTheme.colors
+    var langMenuOpen by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surfaceCard)
+            .then(if (applyStatusBarPadding) Modifier.statusBarsPadding() else Modifier),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = KinoIcons.Translate,
+                contentDescription = null,
+                tint = colors.primary,
+                modifier = Modifier.size(18.dp),
+            )
+
+            Box {
+                Surface(
+                    onClick = { langMenuOpen = true },
+                    shape = RoundedCornerShape(10.dp),
+                    color = colors.surfaceSubtle,
+                    border = BorderStroke(0.6.dp, colors.borderSubtle),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = state.targetLang.shortLabel,
+                            color = colors.textPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "选择目标语言",
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+                DropdownMenu(
+                    expanded = langMenuOpen,
+                    onDismissRequest = { langMenuOpen = false },
+                    modifier = Modifier.background(colors.surfaceCard),
+                ) {
+                    TranslateTargetLang.entries.forEach { lang ->
+                        val selected = lang == state.targetLang
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = lang.label,
+                                    color = if (selected) colors.primary else colors.textPrimary,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            },
+                            onClick = {
+                                langMenuOpen = false
+                                onSelectLang(lang)
+                            },
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.surfaceSubtle)
+                    .padding(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val options = listOf(
+                    PageTranslateMode.BILINGUAL to "双语",
+                    PageTranslateMode.REPLACE to "译文",
+                    PageTranslateMode.OFF to "原文",
+                )
+                options.forEach { (mode, label) ->
+                    val selected = state.mode == mode
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) colors.primarySoft else Color.Transparent)
+                            .clickable { onSelectMode(mode) }
+                            .padding(vertical = 5.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (selected) colors.primary else colors.textSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
+            if (state.isTranslating) {
+                CircularProgressIndicator(
+                    color = colors.primary,
+                    strokeWidth = 1.8.dp,
+                    modifier = Modifier
+                        .padding(horizontal = 4.dp)
+                        .size(15.dp),
+                )
+            } else if (state.errorMessage != null) {
+                Surface(
+                    onClick = onRetry,
+                    shape = RoundedCornerShape(8.dp),
+                    color = colors.error.copy(alpha = 0.12f),
+                ) {
+                    Text(
+                        text = "重试",
+                        color = colors.error,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            KinoIconButton(
+                icon = KinoIcons.Close,
+                contentDescription = "关闭翻译",
+                tint = colors.textSecondary,
+                visualSize = 30.dp,
+                iconSize = 17.dp,
+                onClick = onClose,
+            )
+        }
+        KinoDivider()
+    }
+}
+
+@Composable
+private fun WebPageLoadingProgressBar(
+    progress: Int,
+    modifier: Modifier = Modifier,
+) {
+    val colors = KinoTheme.colors
+    val targetFraction = (progress / 100f).coerceIn(0.08f, 1f)
+    val animatedFraction by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+        label = "webLoadingProgress",
+    )
+    Box(
+        modifier = modifier
+            .height(4.dp)
+            .background(colors.primary.copy(alpha = 0.22f)),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(animatedFraction)
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp))
+                .background(colors.primary),
+        )
     }
 }

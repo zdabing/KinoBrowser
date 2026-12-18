@@ -40,7 +40,6 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -77,6 +76,7 @@ import com.zweb.browser.ui.components.KinoIconButton
 import com.zweb.browser.ui.components.KinoIcons
 import com.zweb.browser.ui.components.KinoSegmentedControl
 import com.zweb.browser.ui.components.KinoSiteFavicon
+import com.zweb.browser.ui.components.KinoTopBarActionPill
 import com.zweb.browser.ui.theme.KinoTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -267,9 +267,12 @@ fun TabsOverlayScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(onClick = onUndoCloseTab) {
-                        Text("撤销", color = colors.primaryDeep, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                    }
+                    KinoTopBarActionPill(
+                        text = "撤销",
+                        containerColor = colors.primarySoft,
+                        contentColor = colors.primaryDeep,
+                        onClick = onUndoCloseTab,
+                    )
                 }
             }
         }
@@ -599,7 +602,7 @@ private fun TabPreviewCard(
                 .clip(previewShape)
                 .border(
                     width = 0.6.dp,
-                    color = if (tab.isIncognito) Color.White.copy(alpha = 0.08f) else colors.borderHairline,
+                    color = if (tab.isIncognito) colors.mediaAccent.copy(alpha = 0.22f) else colors.borderHairline,
                     shape = previewShape,
                 )
                 .background(if (tab.isIncognito) Color(0xFF171A24) else colors.surfaceSubtle),

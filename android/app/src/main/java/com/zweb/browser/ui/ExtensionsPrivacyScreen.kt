@@ -51,6 +51,7 @@ import com.zweb.browser.ui.components.KinoSettingRow
 import com.zweb.browser.ui.components.KinoSwitch
 import com.zweb.browser.ui.components.KinoTextField
 import com.zweb.browser.ui.components.KinoTopBar
+import com.zweb.browser.ui.components.KinoTopBarActionPill
 import com.zweb.browser.ui.theme.KinoTheme
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -80,25 +81,13 @@ fun PrivacyShieldScreen(
                 title = "隐私护盾",
                 onBack = onBack,
                 actions = {
-                    Surface(
+                    KinoTopBarActionPill(
+                        text = if (adblockUpdating) "同步中…" else "规则同步",
+                        leadingIcon = KinoIcons.Refresh,
+                        containerColor = colors.primarySoft,
+                        contentColor = colors.primaryDeep,
                         onClick = { viewModel.refreshAdblockSubscriptionsNow() },
-                        shape = CircleShape,
-                        color = colors.surfaceTrack,
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Icon(KinoIcons.Refresh, contentDescription = null, tint = colors.primaryDeep, modifier = Modifier.size(15.dp))
-                            Text(
-                                text = if (adblockUpdating) "同步中…" else "规则同步",
-                                color = colors.primaryDeep,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
+                    )
                 },
             )
         },
@@ -122,13 +111,13 @@ fun PrivacyShieldScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         KinoBadgePill(
-                            text = if (adBlockEnabled) "实时护盾开启" else "护盾已暂停",
+                            text = if (adBlockEnabled) "保护中" else "已暂停",
                             containerColor = if (adBlockEnabled) colors.shieldSoft else colors.surfaceTrack,
                             contentColor = if (adBlockEnabled) colors.shield else colors.textMuted,
                             leadingDot = true,
                         )
                         Text(
-                            text = "${activeRulesTotal.coerceAtLeast(adblockSubs.sumOf { it.ruleCount })} 条本地规则",
+                            text = "${activeRulesTotal.coerceAtLeast(adblockSubs.sumOf { it.ruleCount })} 条规则",
                             color = colors.textMuted,
                             fontSize = 11.5.sp,
                             fontFamily = FontFamily.Monospace,
@@ -136,14 +125,14 @@ fun PrivacyShieldScreen(
                     }
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "全方位零遥测拦截保护中",
+                        text = if (adBlockEnabled) "已开启隐私保护" else "隐私保护已暂停",
                         color = colors.textPrimary,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "累计拦截 $totalBlocked 次恶意侵扰 · adblock-rust 引擎 + 24h 防投毒增量同步",
+                        text = "已累计拦截 $totalBlocked 次请求",
                         color = colors.textSecondary,
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
@@ -157,21 +146,21 @@ fun PrivacyShieldScreen(
                         ShieldMetricTile(
                             label = "广告拦截",
                             value = privacy.blockedAdsCount.toString(),
-                            unit = "次已净化",
+                            unit = "次",
                             accent = colors.primary,
                             modifier = Modifier.weight(1f),
                         )
                         ShieldMetricTile(
                             label = "追踪器",
                             value = privacy.blockedTrackersCount.toString(),
-                            unit = "项已阻断",
+                            unit = "项",
                             accent = colors.shield,
                             modifier = Modifier.weight(1f),
                         )
                         ShieldMetricTile(
                             label = "弹窗拦截",
                             value = privacy.blockedPopupsCount.toString(),
-                            unit = "个强拦截",
+                            unit = "个",
                             accent = colors.mediaAccent,
                             modifier = Modifier.weight(1f),
                         )
@@ -179,13 +168,13 @@ fun PrivacyShieldScreen(
                 }
             }
 
-            // 2. Core Privacy & Sandbox Guard Card
-            item { KinoSectionHeader(title = "核心隐私与沙盒防护") }
+            // 2. Privacy & Blocking Card
+            item { KinoSectionHeader(title = "隐私与拦截") }
             item {
                 KinoCard(modifier = Modifier.fillMaxWidth()) {
                     KinoSettingRow(
-                        title = "全局广告与追踪拦截",
-                        subtitle = "底层过滤广告域名、横幅与 VAST，不影响视频主站流",
+                        title = "广告与追踪拦截",
+                        subtitle = "拦截网页广告与常见追踪脚本",
                         icon = KinoIcons.Shield,
                         iconTint = colors.shield,
                         iconBg = colors.shieldSoft,
@@ -194,8 +183,8 @@ fun PrivacyShieldScreen(
                     )
                     KinoDivider()
                     KinoSettingRow(
-                        title = "反设备指纹防护",
-                        subtitle = "随机化 Canvas / WebGL / Audio / 硬件指纹",
+                        title = "反指纹保护",
+                        subtitle = "随机化 Canvas、WebGL 与音频等设备特征",
                         icon = KinoIcons.Fingerprint,
                         iconTint = colors.primary,
                         iconBg = colors.primarySoft,
@@ -213,8 +202,8 @@ fun PrivacyShieldScreen(
                     )
                     KinoDivider()
                     KinoSettingRow(
-                        title = "强力弹窗与静默重定向拦截",
-                        subtitle = "拦截未经允许唤起外部应用与诱导下载",
+                        title = "弹窗与外部跳转拦截",
+                        subtitle = "阻止网页自动弹窗或拉起其他应用",
                         icon = KinoIcons.Ban,
                         iconTint = colors.mediaAccent,
                         iconBg = colors.mediaAccentSoft,
@@ -223,11 +212,11 @@ fun PrivacyShieldScreen(
                     )
                     KinoDivider()
                     KinoSettingRow(
-                        title = "规则订阅源与自定义黑名单",
+                        title = "过滤规则与订阅",
                         subtitle = "已启用 ${adblockSubs.count { it.enabled }} 个订阅源 · ${privacy.customAdRules.size} 条自定义规则",
                         icon = KinoIcons.Sliders,
-                        iconTint = colors.textSecondary,
-                        iconBg = colors.surfaceTrack,
+                        iconTint = colors.warning,
+                        iconBg = colors.warningSoft,
                         showChevron = true,
                         onClick = { rulesSheetOpen = true },
                     )
@@ -239,10 +228,10 @@ fun PrivacyShieldScreen(
                     ).count { it }
                     KinoSettingRow(
                         title = "更多防护",
-                        subtitle = if (advancedExpanded) "收起高级防护开关" else "WebRTC / ClearURLs / 第三方 Cookie（已开启 $advancedEnabledCount/3）",
+                        subtitle = if (advancedExpanded) "收起高级开关" else "已开启 $advancedEnabledCount/3",
                         icon = KinoIcons.ShieldCheck,
-                        iconTint = colors.textSecondary,
-                        iconBg = colors.surfaceTrack,
+                        iconTint = colors.shield,
+                        iconBg = colors.shieldSoft,
                         showChevron = true,
                         onClick = { advancedExpanded = !advancedExpanded },
                     )
@@ -251,7 +240,7 @@ fun PrivacyShieldScreen(
                             KinoDivider()
                             KinoSettingRow(
                                 title = "阻止第三方 Cookie",
-                                subtitle = "限制跨站追踪脚本在常规标签中写入第三方 Cookie",
+                                subtitle = "限制跨站脚本在常规标签中写入第三方 Cookie",
                                 icon = KinoIcons.Cookie,
                                 iconTint = colors.mediaAccent,
                                 iconBg = colors.mediaAccentSoft,
@@ -260,8 +249,8 @@ fun PrivacyShieldScreen(
                             )
                             KinoDivider()
                             KinoSettingRow(
-                                title = "WebRTC IP 泄漏伪装",
-                                subtitle = "禁止局域网与公网真实 IP 探针穿透暴露",
+                                title = "WebRTC IP 保护",
+                                subtitle = "防止网页通过 WebRTC 获取真实 IP",
                                 icon = KinoIcons.Globe,
                                 iconTint = colors.primary,
                                 iconBg = colors.primarySoft,
@@ -270,43 +259,13 @@ fun PrivacyShieldScreen(
                             )
                             KinoDivider()
                             KinoSettingRow(
-                                title = "ClearURLs 追踪参数清理",
-                                subtitle = "导航前剥离 UTM、fbclid 等追踪参数并解包跳转",
+                                title = "清理网址追踪参数",
+                                subtitle = "打开网页前自动去除 UTM 等追踪参数",
                                 icon = KinoIcons.LinkOff,
                                 iconTint = colors.shield,
                                 iconBg = colors.shieldSoft,
                                 checked = privacy.clearUrlsEnabled,
                                 onCheckedChange = { viewModel.setClearUrlsEnabled(it) },
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 3. Engine Info Footer Card
-            item {
-                KinoCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    containerColor = colors.surfaceSubtle,
-                    contentPadding = PaddingValues(14.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Icon(KinoIcons.ShieldCheck, contentDescription = null, tint = colors.primary, modifier = Modifier.size(18.dp))
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = "KinoBrowser 内核：${viewModel.engineName}",
-                                color = colors.textPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = "本地优先零遥测架构：Chromium 渲染引擎 + 内置 Cronet 网络栈 + Rust adblock-rust / ClearURLs 与多线程加密流下载。",
-                                color = colors.textMuted,
-                                fontSize = 12.sp,
-                                lineHeight = 17.sp,
                             )
                         }
                     }

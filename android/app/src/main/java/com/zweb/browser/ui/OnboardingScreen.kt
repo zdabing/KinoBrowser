@@ -150,7 +150,7 @@ fun OnboardingScreen(
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "专为单手浏览、网页影音嗅探与极速隐私护盾精心打造",
+                text = "轻快、干净的影音与隐私浏览器",
                 color = colors.textSecondary,
                 fontSize = 13.5.sp,
                 lineHeight = 19.sp,
@@ -166,31 +166,31 @@ fun OnboardingScreen(
                     icon = KinoIcons.Shield,
                     iconTint = colors.primary,
                     iconBg = colors.primarySoft,
-                    title = "隐私护盾与去广告",
-                    badge = "强劲",
+                    title = "隐私护盾",
+                    badge = "去广告",
                     badgeBg = colors.shieldSoft,
                     badgeColor = colors.shield,
-                    description = "内置 EasyList 智能过滤引擎与反浏览器指纹防护，告别追踪、弹窗与恶意跳转。",
+                    description = "内置广告拦截与防追踪，减少弹窗和跳转干扰。",
                 )
                 OnboardingFeatureCard(
                     icon = KinoIcons.SmartDisplay,
                     iconTint = colors.mediaAccent,
                     iconBg = colors.mediaAccentSoft,
-                    title = "网页视频嗅探与离线影院",
-                    badge = "4K HDR",
+                    title = "网页视频与影院",
+                    badge = "离线",
                     badgeBg = colors.mediaAccentSoft,
                     badgeColor = colors.mediaAccent,
-                    description = "极速捕获加密流媒体资源，支持多线程分段缓存与原生手势双倍速影院沉浸播放。",
+                    description = "支持网页视频离线缓存与手势影院播放。",
                 )
                 OnboardingFeatureCard(
                     icon = KinoIcons.Bolt,
-                    iconTint = colors.primaryDeep,
-                    iconBg = colors.surfaceTrack,
-                    title = "极速内核与单手流体验",
-                    badge = "Chromium",
-                    badgeBg = colors.surfaceTrack,
-                    badgeColor = colors.textSecondary,
-                    description = "内置 Cronet QUIC 极速网络栈与单手底栏交互，多标签与书签管理顺滑直达。",
+                    iconTint = colors.warning,
+                    iconBg = colors.warningSoft,
+                    title = "单手浏览",
+                    badge = "多标签",
+                    badgeBg = colors.primarySoft,
+                    badgeColor = colors.primaryDeep,
+                    description = "支持单手底栏、多标签切换与书签管理。",
                 )
             }
 
@@ -228,7 +228,7 @@ fun OnboardingScreen(
                         )
                     }
                     Text(
-                        text = "开箱即用广告拦截与反追踪保护",
+                        text = "默认开启广告拦截与防追踪",
                         color = colors.textPrimary,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
@@ -251,32 +251,8 @@ fun OnboardingScreen(
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 20.dp, height = 6.dp)
-                        .clip(CircleShape)
-                        .background(colors.primary),
-                )
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(colors.textMuted.copy(alpha = 0.28f)),
-                )
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(colors.textMuted.copy(alpha = 0.28f)),
-                )
-            }
-
             KinoPrimaryPillButton(
                 text = "开始使用 KinoBrowser",
                 trailingIcon = KinoIcons.ArrowForward,
@@ -285,7 +261,7 @@ fun OnboardingScreen(
             )
 
             Text(
-                text = "从其他浏览器导入书签与数据",
+                text = "导入其他浏览器书签",
                 color = colors.textSecondary,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
