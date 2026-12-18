@@ -186,10 +186,11 @@ object LocalTxtReaderEngine {
             lineStart = if (nl >= 0) nl + 1 else len
         }
 
-        val headings = mutableListOf<RawHeading>()
+        val headings = mutableListOf<Pair<RawHeading, Int>>()
         for (i in rawHeadings.indices) {
             val cur = rawHeadings[i]
             val next = rawHeadings.getOrNull(i + 1)
+            val chapterEnd = next?.lineStart ?: len
             if (next != null) {
                 val bodyNonWs = countNonWhitespace(fullText, cur.lineEnd, next.lineStart)
                 if (bodyNonWs == 0) {
@@ -200,12 +201,12 @@ object LocalTxtReaderEngine {
                     continue
                 }
             }
-            headings.add(cur)
+            headings.add(cur to chapterEnd)
         }
 
         if (headings.isNotEmpty()) {
             val result = mutableListOf<TxtChapter>()
-            val firstStart = headings.first().lineStart
+            val firstStart = rawHeadings.first().lineStart
             if (firstStart > 0) {
                 val prologueText = fullText.substring(0, firstStart)
                 if (prologueText.trim().length > 15 && !isTocDump(prologueText)) {
@@ -219,8 +220,7 @@ object LocalTxtReaderEngine {
                     )
                 }
             }
-            headings.forEachIndexed { idx, item ->
-                val end = if (idx + 1 < headings.size) headings[idx + 1].lineStart else len
+            headings.forEach { (item, end) ->
                 if (end > item.lineStart) {
                     result.add(
                         TxtChapter(
