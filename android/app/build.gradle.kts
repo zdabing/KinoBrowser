@@ -201,5 +201,13 @@ dependencies {
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("com.moizhassan.ffmpeg:ffmpeg-kit-16kb:6.1.1")
 
+    // QR Scanner (CameraX + ZXing pure-Kotlin/Java, zero GMS dependency)
+    val cameraxVersion = "1.4.2"
+    implementation("androidx.camera:camera-core:$cameraxVersion")
+    implementation("androidx.camera:camera-camera2:$cameraxVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
+    implementation("androidx.camera:camera-view:$cameraxVersion")
+    implementation("com.google.zxing:core:3.5.3")
+
     testImplementation("junit:junit:4.13.2")
 }

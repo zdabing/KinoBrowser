@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -69,11 +70,15 @@ import coil.compose.AsyncImage
 import com.zweb.browser.model.BookmarkItem
 import com.zweb.browser.model.BrowserTab
 import com.zweb.browser.model.ClosedTabUndo
+import com.zweb.browser.model.RecentlyClosedTab
 import com.zweb.browser.ui.components.KinoBadgePill
 import com.zweb.browser.ui.components.KinoBrandIcon
+import com.zweb.browser.ui.components.KinoCard
+import com.zweb.browser.ui.components.KinoDivider
 import com.zweb.browser.ui.components.KinoEmptyStateCard
 import com.zweb.browser.ui.components.KinoIconButton
 import com.zweb.browser.ui.components.KinoIcons
+import com.zweb.browser.ui.components.KinoModalBottomSheet
 import com.zweb.browser.ui.components.KinoSegmentedControl
 import com.zweb.browser.ui.components.KinoSiteFavicon
 import com.zweb.browser.ui.components.KinoTopBarActionPill
@@ -88,7 +93,10 @@ fun TabsOverlayScreen(
     activeIndex: Int,
     bookmarks: List<BookmarkItem> = emptyList(),
     closedTabUndo: ClosedTabUndo? = null,
+    recentlyClosedTabs: List<RecentlyClosedTab> = emptyList(),
     onUndoCloseTab: () -> Unit = {},
+    onRestoreRecentlyClosed: (String) -> Unit = {},
+    onClearRecentlyClosed: () -> Unit = {},
     onDismiss: () -> Unit,
     onSelectTab: (Int) -> Unit,
     onCloseTab: (Int) -> Unit,
@@ -102,6 +110,7 @@ fun TabsOverlayScreen(
         mutableIntStateOf(if (tabs.getOrNull(activeIndex)?.isIncognito == true) 1 else 0)
     }
     var debouncedQuery by remember { mutableStateOf("") }
+    var recentlyClosedSheetOpen by remember { mutableStateOf(false) }
 
     val clipboardUrl = remember {
         runCatching {
@@ -142,7 +151,7 @@ fun TabsOverlayScreen(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             KinoSegmentedControl(
                 items = listOf(
@@ -151,8 +160,17 @@ fun TabsOverlayScreen(
                 ),
                 selectedIndex = modeIndex,
                 onSelect = { modeIndex = it },
-                modifier = Modifier.fillMaxWidth(0.76f),
+                modifier = Modifier.weight(1f),
             )
+            if (!isIncognitoMode && recentlyClosedTabs.isNotEmpty()) {
+                KinoTopBarActionPill(
+                    text = "最近关闭 ${recentlyClosedTabs.size}",
+                    leadingIcon = KinoIcons.History,
+                    containerColor = colors.surfaceCard,
+                    contentColor = colors.textPrimary,
+                    onClick = { recentlyClosedSheetOpen = true },
+                )
+            }
         }
 
         // 2-Column Tab Preview Cards Grid
@@ -353,6 +371,85 @@ fun TabsOverlayScreen(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
                         )
+                    }
+                }
+            }
+        }
+    }
+
+    if (recentlyClosedSheetOpen) {
+        KinoModalBottomSheet(
+            onDismiss = { recentlyClosedSheetOpen = false },
+            title = "最近关闭的标签页",
+        ) { hide ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    Text(
+                        text = "清空记录",
+                        color = colors.error,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable {
+                                onClearRecentlyClosed()
+                                hide()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+                KinoCard(modifier = Modifier.fillMaxWidth()) {
+                    recentlyClosedTabs.forEachIndexed { idx, entry ->
+                        if (idx > 0) KinoDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    hide()
+                                    onRestoreRecentlyClosed(entry.id)
+                                    onDismiss()
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            KinoSiteFavicon(
+                                url = entry.url,
+                                isIncognito = false,
+                                size = 28.dp,
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = entry.title,
+                                    color = colors.textPrimary,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = entry.url,
+                                    color = colors.textMuted,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Text(
+                                text = "恢复",
+                                color = colors.primary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
                     }
                 }
             }

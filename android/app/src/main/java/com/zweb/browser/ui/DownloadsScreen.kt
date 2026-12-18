@@ -92,6 +92,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import com.zweb.browser.bridge.CoreBridge
 import com.zweb.browser.model.AppRoute
+import com.zweb.browser.model.FileDownloadStatus
+import com.zweb.browser.model.GenericFileDownloadTask
+import com.zweb.browser.service.GenericFileDownloadManager
 import com.zweb.browser.service.MediaDownloadService
 import com.zweb.browser.service.MediaExportHelper
 import com.zweb.browser.ui.components.KinoAppBottomNavBar
@@ -101,6 +104,7 @@ import com.zweb.browser.ui.components.KinoCard
 import com.zweb.browser.ui.components.KinoDivider
 import com.zweb.browser.ui.components.KinoEmptyStateCard
 import com.zweb.browser.ui.components.KinoIconButton
+import com.zweb.browser.ui.components.KinoIcons
 import com.zweb.browser.ui.components.KinoLinearProgressBar
 import com.zweb.browser.ui.components.KinoModalBottomSheet
 import com.zweb.browser.ui.components.KinoPrimaryPillButton
@@ -121,14 +125,18 @@ fun DownloadsScreen(
     onPlayLocal: (String, String) -> Unit,
     onPlayLocalUri: (Uri, String, Pair<Uri, String>?) -> Unit = { _, _, _ -> },
     onAddManualDownloads: (String, String, String) -> Unit,
+    onInstallApk: (File) -> Unit = {},
+    onOpenLocalTxt: (File) -> Unit = {},
     onNavigateRoute: (AppRoute) -> Unit,
     onOpenTabs: () -> Unit,
 ) {
     val context = LocalContext.current
     val colors = KinoTheme.colors
     val tasks by MediaDownloadService.tasks.collectAsState()
+    val fileTasks by GenericFileDownloadManager.tasks.collectAsState()
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
+            GenericFileDownloadManager.init(context)
             MediaDownloadService.refreshNow(context, forceDiskScan = true)
         }
     }
@@ -154,10 +162,19 @@ fun DownloadsScreen(
     val completedTasks = remember(tasks) {
         tasks.filter { it.state == DownloadTaskState.COMPLETED }
     }
+    val activeFileTasks = remember(fileTasks) {
+        fileTasks.filter { it.status == FileDownloadStatus.DOWNLOADING }
+    }
+    val completedFileTasks = remember(fileTasks) {
+        fileTasks.filter { it.status == FileDownloadStatus.COMPLETED }
+    }
+    val failedFileTasks = remember(fileTasks) {
+        fileTasks.filter { it.status == FileDownloadStatus.FAILED || it.status == FileDownloadStatus.CANCELED }
+    }
 
-    val storageStats by produceState(initialValue = 0L to 0L, tasks) {
+    val storageStats by produceState(initialValue = 0L to 0L, tasks, fileTasks) {
         value = withContext(Dispatchers.IO) {
-            val usedBytes = tasks.sumOf { it.downloadedBytes }
+            val usedBytes = tasks.sumOf { it.downloadedBytes } + fileTasks.sumOf { it.downloadedBytes }
             val availBytes = runCatching {
                 val stat = StatFs((context.getExternalFilesDir(null) ?: Environment.getDataDirectory()).path)
                 stat.availableBytes
@@ -167,12 +184,20 @@ fun DownloadsScreen(
     }
 
     val filteredActive = remember(activeTasks, activeFilter, activeGroup) {
-        if (activeFilter == "已完成") emptyList()
+        if (activeFilter == "已完成" || activeFilter == "文件") emptyList()
         else activeTasks.filter { activeGroup == "全部" || it.playlistGroup == activeGroup }
     }
     val filteredCompleted = remember(completedTasks, activeFilter, activeGroup) {
-        if (activeFilter == "下载中") emptyList()
+        if (activeFilter == "下载中" || activeFilter == "文件") emptyList()
         else completedTasks.filter { activeGroup == "全部" || it.playlistGroup == activeGroup }
+    }
+    val filteredFileTasks = remember(fileTasks, activeFileTasks, completedFileTasks, failedFileTasks, activeFilter) {
+        when (activeFilter) {
+            "下载中" -> activeFileTasks + failedFileTasks
+            "已完成" -> completedFileTasks
+            "播放列表" -> emptyList()
+            else -> fileTasks
+        }
     }
 
     Scaffold(
@@ -296,7 +321,7 @@ fun DownloadsScreen(
                 KinoAppBottomNavBar(
                     activeTab = KinoBottomNavTab.MEDIA,
                     tabCount = tabCount,
-                    hasActiveDownloads = activeTasks.any { it.state == DownloadTaskState.DOWNLOADING },
+                    hasActiveDownloads = activeTasks.any { it.state == DownloadTaskState.DOWNLOADING } || activeFileTasks.isNotEmpty(),
                     onSelectHome = { onNavigateRoute(AppRoute.BROWSER) },
                     onSelectMedia = {},
                     onOpenTabs = onOpenTabs,
@@ -312,13 +337,16 @@ fun DownloadsScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (tasks.isNotEmpty()) {
+            if (tasks.isNotEmpty() || fileTasks.isNotEmpty()) {
                 // 1. Horizontal Filter Pills
                 item {
+                    val activeTotal = activeTasks.size + activeFileTasks.size + failedFileTasks.size
+                    val completedTotal = completedTasks.size + completedFileTasks.size
                     val filterChips = listOf(
                         "全部" to null,
-                        "下载中" to activeTasks.size.takeIf { it > 0 },
-                        "已完成" to completedTasks.size.takeIf { it > 0 },
+                        "下载中" to activeTotal.takeIf { it > 0 },
+                        "文件" to fileTasks.size.takeIf { it > 0 },
+                        "已完成" to completedTotal.takeIf { it > 0 },
                         "播放列表" to null,
                     )
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -461,59 +489,114 @@ fun DownloadsScreen(
                 }
             }
 
-            // 4. Completed Offline Library Section (with Dedicated Empty State!)
-            if (activeFilter != "下载中") {
+            // 3b. Built-in Generic & APK File Downloads
+            if (filteredFileTasks.isNotEmpty()) {
                 item {
-                    KinoSectionHeader(
-                        title = "已完成影片${if (filteredCompleted.isNotEmpty()) " · ${filteredCompleted.size}" else ""}",
-                        trailing = {
-                            if (filteredCompleted.isNotEmpty()) {
-                                Surface(
-                                    onClick = {
-                                        if (selectionMode) {
-                                            selectionMode = false
-                                            selectedTaskIds = emptySet()
-                                        } else {
-                                            selectionMode = true
-                                            selectedTaskIds = emptySet()
-                                        }
-                                    },
-                                    shape = CircleShape,
-                                    color = if (selectionMode) colors.primary else colors.surfaceTrack,
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Checklist,
-                                            contentDescription = null,
-                                            tint = if (selectionMode) colors.onPrimary else colors.textSecondary,
-                                            modifier = Modifier.size(14.dp),
-                                        )
-                                        Text(
-                                            text = if (selectionMode) "完成" else "批量管理",
-                                            color = if (selectionMode) colors.onPrimary else colors.textSecondary,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                    }
+                    KinoSectionHeader(title = "文件与安装包 · ${filteredFileTasks.size}")
+                }
+                items(filteredFileTasks, key = { it.id }) { fileTask ->
+                    GenericFileDownloadCard(
+                        task = fileTask,
+                        onInstallApk = {
+                            val f = File(fileTask.localPath)
+                            if (f.isFile) {
+                                onInstallApk(f)
+                            } else {
+                                Toast.makeText(context, "安装包文件不存在，请重新下载", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onOpenFile = {
+                            val f = File(fileTask.localPath)
+                            val ext = f.extension.lowercase()
+                            if (f.isFile && (ext == "txt" || ext == "md" || fileTask.mimeType.startsWith("text/plain", ignoreCase = true))) {
+                                onOpenLocalTxt(f)
+                            } else {
+                                MediaExportHelper.openGenericFile(context, f, fileTask.mimeType).onFailure { err ->
+                                    Toast.makeText(context, err.message ?: "无法打开该文件", Toast.LENGTH_SHORT).show()
                                 }
                             }
                         },
+                        onShareFile = {
+                            val f = File(fileTask.localPath)
+                            MediaExportHelper.shareGenericFile(context, f, fileTask.mimeType).onFailure { err ->
+                                Toast.makeText(context, err.message ?: "无法分享该文件", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onCancel = { GenericFileDownloadManager.cancel(context, fileTask.id) },
+                        onRetry = { GenericFileDownloadManager.retry(context, fileTask.id) },
+                        onDelete = { GenericFileDownloadManager.delete(context, fileTask.id) },
                     )
                 }
-                if (filteredCompleted.isEmpty()) {
+            } else if (activeFilter == "文件") {
+                item {
+                    KinoEmptyStateCard(
+                        icon = KinoIcons.Download,
+                        title = "暂无已下载的文件",
+                        description = "在网页中下载 APK 安装包或文件时，会保留在这里",
+                        actionLabel = "前往浏览",
+                        actionIcon = Icons.Rounded.Explore,
+                        onAction = { onNavigateRoute(AppRoute.BROWSER) },
+                    )
+                }
+            }
+
+            // 4. Completed Offline Library Section (with Dedicated Empty State!)
+            if (activeFilter != "下载中" && activeFilter != "文件") {
+                if (filteredCompleted.isNotEmpty() || (filteredFileTasks.isEmpty() && filteredActive.isEmpty())) {
                     item {
-                        KinoEmptyStateCard(
-                            icon = Icons.Rounded.CloudDownload,
-                            title = "暂无已保存的离线影片",
-                            description = "播放网页视频时，点击下载按钮即可保存到这里",
-                            actionLabel = "前往浏览发现视频",
-                            actionIcon = Icons.Rounded.Explore,
-                            onAction = { onNavigateRoute(AppRoute.BROWSER) },
+                        KinoSectionHeader(
+                            title = "已完成影片${if (filteredCompleted.isNotEmpty()) " · ${filteredCompleted.size}" else ""}",
+                            trailing = {
+                                if (filteredCompleted.isNotEmpty()) {
+                                    Surface(
+                                        onClick = {
+                                            if (selectionMode) {
+                                                selectionMode = false
+                                                selectedTaskIds = emptySet()
+                                            } else {
+                                                selectionMode = true
+                                                selectedTaskIds = emptySet()
+                                            }
+                                        },
+                                        shape = CircleShape,
+                                        color = if (selectionMode) colors.primary else colors.surfaceTrack,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Checklist,
+                                                contentDescription = null,
+                                                tint = if (selectionMode) colors.onPrimary else colors.textSecondary,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Text(
+                                                text = if (selectionMode) "完成" else "批量管理",
+                                                color = if (selectionMode) colors.onPrimary else colors.textSecondary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                        }
+                                    }
+                                }
+                            },
                         )
+                    }
+                }
+                if (filteredCompleted.isEmpty()) {
+                    if (filteredFileTasks.isEmpty() && filteredActive.isEmpty()) {
+                        item {
+                            KinoEmptyStateCard(
+                                icon = Icons.Rounded.CloudDownload,
+                                title = "暂无已保存的离线影片",
+                                description = "播放网页视频时，点击下载按钮即可保存到这里",
+                                actionLabel = "前往浏览发现视频",
+                                actionIcon = Icons.Rounded.Explore,
+                                onAction = { onNavigateRoute(AppRoute.BROWSER) },
+                            )
+                        }
                     }
                 } else {
                     item {
@@ -1298,6 +1381,209 @@ private fun formatBytesCompact(bytes: Long): String {
     val mb = bytes / (1024.0 * 1024.0)
     return if (mb >= 1024.0) String.format(Locale.US, "%.2f GB", mb / 1024.0)
     else String.format(Locale.US, "%.1f MB", mb)
+}
+
+@Composable
+private fun GenericFileDownloadCard(
+    task: GenericFileDownloadTask,
+    onInstallApk: () -> Unit,
+    onOpenFile: () -> Unit,
+    onShareFile: () -> Unit,
+    onCancel: () -> Unit,
+    onRetry: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val colors = KinoTheme.colors
+    val badgeBg = when {
+        task.status == FileDownloadStatus.FAILED || task.status == FileDownloadStatus.CANCELED -> colors.errorSoft
+        task.isApk -> colors.warningSoft
+        else -> colors.primarySoft
+    }
+    val badgeTint = when {
+        task.status == FileDownloadStatus.FAILED || task.status == FileDownloadStatus.CANCELED -> colors.error
+        task.isApk -> colors.warning
+        else -> colors.primary
+    }
+    val extLabel = File(task.fileName).extension.uppercase(Locale.US).ifBlank { "FILE" }
+
+    KinoCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 13.dp, vertical = 12.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(11.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(badgeBg)
+                        .border(0.7.dp, badgeTint.copy(alpha = 0.22f), RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (task.isApk) KinoIcons.SystemUpdate else KinoIcons.Download,
+                        contentDescription = null,
+                        tint = badgeTint,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        text = task.fileName,
+                        color = colors.textPrimary,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    when (task.status) {
+                        FileDownloadStatus.DOWNLOADING -> {
+                            val hasTotal = task.totalBytes > 0L
+                            val pct = if (hasTotal) ((task.downloadedBytes * 100L) / task.totalBytes).toInt().coerceIn(0, 100) else 0
+                            val speedKb = task.speedBytesPerSec / 1024.0
+                            val speedStr = if (speedKb >= 1024.0) String.format(Locale.US, "%.1f MB/s", speedKb / 1024.0)
+                            else String.format(Locale.US, "%.0f KB/s", speedKb)
+                            val dlStr = formatBytesCompact(task.downloadedBytes)
+                            val totalStr = if (hasTotal) " / ${formatBytesCompact(task.totalBytes)} ($pct%)" else ""
+                            Text(
+                                text = "$dlStr$totalStr · $speedStr",
+                                color = colors.textMuted,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                            )
+                        }
+                        FileDownloadStatus.COMPLETED -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                KinoBadgePill(
+                                    text = if (task.isApk) "安装包" else extLabel,
+                                    containerColor = if (task.isApk) colors.warningSoft else colors.primarySoft,
+                                    contentColor = if (task.isApk) colors.warning else colors.primaryDeep,
+                                )
+                                Text(
+                                    text = formatBytesCompact(task.downloadedBytes),
+                                    color = colors.textMuted,
+                                    fontSize = 11.5.sp,
+                                )
+                            }
+                        }
+                        FileDownloadStatus.FAILED, FileDownloadStatus.CANCELED -> {
+                            Text(
+                                text = task.errorMessage?.takeIf { it.isNotBlank() } ?: "下载未完成",
+                                color = colors.error,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                when (task.status) {
+                    FileDownloadStatus.DOWNLOADING -> {
+                        KinoIconButton(
+                            icon = KinoIcons.Close,
+                            contentDescription = "取消下载",
+                            tint = colors.textSecondary,
+                            visualSize = 32.dp,
+                            iconSize = 18.dp,
+                            onClick = onCancel,
+                        )
+                    }
+                    FileDownloadStatus.COMPLETED -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Surface(
+                                onClick = { if (task.isApk) onInstallApk() else onOpenFile() },
+                                shape = CircleShape,
+                                color = colors.primarySoft,
+                            ) {
+                                Text(
+                                    text = if (task.isApk) "安装" else "打开",
+                                    color = colors.primaryDeep,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            }
+                            KinoIconButton(
+                                icon = Icons.Rounded.Share,
+                                contentDescription = "分享",
+                                tint = colors.textSecondary,
+                                visualSize = 30.dp,
+                                iconSize = 17.dp,
+                                onClick = onShareFile,
+                            )
+                            KinoIconButton(
+                                icon = Icons.Rounded.DeleteOutline,
+                                contentDescription = "删除",
+                                tint = colors.textMuted,
+                                visualSize = 30.dp,
+                                iconSize = 17.dp,
+                                onClick = onDelete,
+                            )
+                        }
+                    }
+                    FileDownloadStatus.FAILED, FileDownloadStatus.CANCELED -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Surface(
+                                onClick = onRetry,
+                                shape = CircleShape,
+                                color = colors.primarySoft,
+                            ) {
+                                Text(
+                                    text = "重试",
+                                    color = colors.primaryDeep,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                )
+                            }
+                            KinoIconButton(
+                                icon = Icons.Rounded.DeleteOutline,
+                                contentDescription = "删除",
+                                tint = colors.textMuted,
+                                visualSize = 30.dp,
+                                iconSize = 17.dp,
+                                onClick = onDelete,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (task.status == FileDownloadStatus.DOWNLOADING) {
+                val fraction = if (task.totalBytes > 0L) {
+                    (task.downloadedBytes.toFloat() / task.totalBytes.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    null
+                }
+                KinoLinearProgressBar(
+                    progress = fraction,
+                    color = colors.primary,
+                    trackColor = colors.surfaceTrack,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(7.dp),
+                )
+            }
+        }
+    }
 }
 
 private fun formatEta(sec: Long): String {

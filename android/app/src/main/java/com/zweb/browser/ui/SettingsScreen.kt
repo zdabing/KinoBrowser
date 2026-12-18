@@ -92,6 +92,10 @@ fun SettingsScreen(
     val searchEngine by viewModel.searchEngine.collectAsState()
     val customSearchEngines by viewModel.customSearchEngines.collectAsState()
     val swipeGesturesEnabled by viewModel.swipeGesturesEnabled.collectAsState()
+    val pullToRefreshEnabled by viewModel.pullToRefreshEnabled.collectAsState()
+    val autoHideToolbar by viewModel.autoHideToolbar.collectAsState()
+    val searchSuggestionsEnabled by viewModel.searchSuggestionsEnabled.collectAsState()
+    val userScripts by viewModel.userScripts.collectAsState()
     val longPressSpeed by viewModel.longPressSpeed.collectAsState()
     val enableMediaPanel by viewModel.enableMediaPanel.collectAsState()
     val mediaPanelPosition by viewModel.mediaPanelPosition.collectAsState()
@@ -330,6 +334,47 @@ fun SettingsScreen(
                             modifier = Modifier.width(136.dp),
                         )
                     }
+                    KinoDivider()
+                    KinoSettingRow(
+                        title = "下拉刷新网页",
+                        subtitle = "页面顶部下拉触发刷新",
+                        icon = KinoIcons.Refresh,
+                        iconTint = colors.primary,
+                        iconBg = colors.primarySoft,
+                        checked = pullToRefreshEnabled,
+                        onCheckedChange = { viewModel.setPullToRefreshEnabled(it) },
+                    )
+                    KinoDivider()
+                    KinoSettingRow(
+                        title = "滑动隐藏工具栏",
+                        subtitle = "向下滚动网页时自动收起顶栏与底栏",
+                        icon = KinoIcons.Fullscreen,
+                        iconTint = colors.mediaAccent,
+                        iconBg = colors.mediaAccentSoft,
+                        checked = autoHideToolbar,
+                        onCheckedChange = { viewModel.setAutoHideToolbar(it) },
+                    )
+                    KinoDivider()
+                    KinoSettingRow(
+                        title = "搜索联想建议",
+                        subtitle = "输入关键词时获取在线搜索补全（无痕除外）",
+                        icon = KinoIcons.Search,
+                        iconTint = colors.primary,
+                        iconBg = colors.primarySoft,
+                        checked = searchSuggestionsEnabled,
+                        onCheckedChange = { viewModel.setSearchSuggestionsEnabled(it) },
+                    )
+                    KinoDivider()
+                    KinoSettingRow(
+                        title = "用户脚本（油猴）",
+                        subtitle = "支持导入 .user.js 与自定义页面增强",
+                        icon = KinoIcons.Code,
+                        iconTint = colors.mediaAccent,
+                        iconBg = colors.mediaAccentSoft,
+                        valueText = "${userScripts.count { it.enabled }}/${userScripts.size}",
+                        showChevron = true,
+                        onClick = { onNavigateRoute(AppRoute.USERSCRIPTS) },
+                    )
                     KinoDivider()
                     KinoSettingRow(
                         title = "设为默认浏览器",

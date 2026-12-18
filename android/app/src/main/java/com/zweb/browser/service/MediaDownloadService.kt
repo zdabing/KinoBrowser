@@ -14,6 +14,7 @@ import android.webkit.CookieManager
 import androidx.core.app.NotificationCompat
 import com.zweb.browser.bridge.CoreBridge
 import com.zweb.browser.browser.SilentTokenRelayManager
+import com.zweb.browser.model.FileDownloadStatus
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
@@ -45,6 +46,8 @@ class MediaDownloadService : Service() {
         super.onCreate()
         appContextRef = applicationContext
         createChannel()
+        GenericFileDownloadManager.onStateChanged = { syncCombinedActiveState() }
+        GenericFileDownloadManager.init(applicationContext)
         TsToMp4Remuxer.cleanupStaleScratch(File(cacheDir, "dl_scratch"))
         ensureForegroundNotification("准备下载任务…", 0)
         startPolling()
@@ -112,6 +115,7 @@ class MediaDownloadService : Service() {
                     runCatching { CoreBridge.engine.pauseTask(it.taskId) }
                 }
             }
+        GenericFileDownloadManager.cancelAllActive(applicationContext)
         refreshSnapshots()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf(startId)
@@ -223,6 +227,9 @@ class MediaDownloadService : Service() {
                         it.state == DownloadTaskState.RELAYING ||
                         it.state == DownloadTaskState.MUXING
                 }
+                val activeFile = GenericFileDownloadManager.tasks.value.firstOrNull {
+                    it.status == FileDownloadStatus.DOWNLOADING
+                }
                 if (active != null) {
                     val muxInfo = _muxProgress.value[active.taskId]
                     val pct = if (active.state == DownloadTaskState.MUXING && muxInfo != null) {
@@ -245,10 +252,22 @@ class MediaDownloadService : Service() {
                     }
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     nm.notify(NOTIFICATION_ID, buildNotification(statusText, pct))
+                } else if (activeFile != null) {
+                    val pct = if (activeFile.totalBytes > 0L) {
+                        ((activeFile.downloadedBytes * 100L) / activeFile.totalBytes).toInt().coerceIn(0, 100)
+                    } else {
+                        0
+                    }
+                    val speedKb = activeFile.speedBytesPerSec / 1024.0
+                    val speedStr = if (speedKb >= 1024.0) String.format(java.util.Locale.US, "%.1f MB/s", speedKb / 1024.0)
+                    else String.format(java.util.Locale.US, "%.0f KB/s", speedKb)
+                    val pctPart = if (activeFile.totalBytes > 0L) "$pct% · " else ""
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIFICATION_ID, buildNotification("${activeFile.fileName} · $pctPart$speedStr", pct))
                 } else if (snapshots.none {
                         it.state == DownloadTaskState.QUEUED ||
                             it.state == DownloadTaskState.REFRESHING_TOKEN
-                    }
+                    } && !GenericFileDownloadManager.hasActiveDownloads.value
                 ) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
@@ -294,6 +313,7 @@ class MediaDownloadService : Service() {
         private const val NOTIFICATION_ID = 2001
         const val ACTION_START = "com.zweb.browser.ACTION_START_DOWNLOAD"
         const val ACTION_PAUSE = "com.zweb.browser.ACTION_PAUSE_DOWNLOAD"
+        const val ACTION_GENERIC_KEEP_ALIVE = "com.zweb.browser.ACTION_GENERIC_KEEP_ALIVE"
         const val EXTRA_TASK_ID = "task_id"
 
         @Volatile
@@ -418,8 +438,27 @@ class MediaDownloadService : Service() {
                 }
                 val combined = (dbTasks + extras).sortedByDescending { it.createdAtMs }
                 _tasks.value = combined
-                _hasActiveDownloads.value = combined.any {
-                    it.state == DownloadTaskState.DOWNLOADING || it.state == DownloadTaskState.MUXING
+                syncCombinedActiveState()
+            }
+        }
+
+        private fun syncCombinedActiveState() {
+            val videoActive = _tasks.value.any {
+                it.state == DownloadTaskState.DOWNLOADING || it.state == DownloadTaskState.MUXING
+            }
+            _hasActiveDownloads.value = videoActive || GenericFileDownloadManager.hasActiveDownloads.value
+        }
+
+        fun ensureServiceRunningForGenericDownloads(context: Context) {
+            appContextRef = context.applicationContext
+            val intent = Intent(context, MediaDownloadService::class.java).apply {
+                action = ACTION_GENERIC_KEEP_ALIVE
+            }
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
                 }
             }
         }

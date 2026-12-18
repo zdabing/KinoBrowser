@@ -54,20 +54,15 @@ import com.zweb.browser.model.JsDialogPrompt
 import com.zweb.browser.model.PageTranslateMode
 import com.zweb.browser.model.PageTranslateState
 import com.zweb.browser.model.PrivacyShieldConfig
+import com.zweb.browser.model.ReaderBlock
+import com.zweb.browser.model.ReaderModeState
 import com.zweb.browser.model.SubtitleOption
 import com.zweb.browser.model.TranslateTargetLang
+import com.zweb.browser.model.UserScriptItem
 import com.zweb.browser.model.WebContextMenuTarget
 import com.zweb.browser.model.WebPageError
 import com.zweb.browser.model.WebPermissionPrompt
 import com.zweb.browser.proxy.MseStreamRecorder
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -107,6 +102,14 @@ interface SnifferCallbacks {
     fun onPageError(tabId: String, error: WebPageError?) {}
     fun onPageCommitted(tabId: String, url: String) {}
     fun onPageTranslateStatusChanged(tabId: String, state: PageTranslateState) {}
+    fun onElementPicked(
+        tabId: String,
+        host: String,
+        selector: String,
+        tagName: String,
+        matchCount: Int,
+        canExpandParent: Boolean,
+    ) {}
 }
 
 class ZWebViewController(
@@ -138,11 +141,8 @@ class ZWebViewController(
         val blockedCollapseScheduled = AtomicBoolean(false)
         @Volatile var translateNavGeneration: Int = 0
         @Volatile var translateActive: Boolean = false
-        val originScriptletHandlers: LinkedHashMap<String, ScriptHandler> = LinkedHashMap(8, 0.75f, true)
-        @Volatile var scriptletBundleVersion: Long = -1L
     }
 
-    private val json = Json { ignoreUnknownKeys = true }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val probeExecutor = ThreadPoolExecutor(
         3,
@@ -308,6 +308,40 @@ class ZWebViewController(
     private var defaultUserAgent: String = ""
     @Volatile
     private var activeUserAgent: String = ""
+    @Volatile
+    private var userScripts: List<UserScriptItem> = emptyList()
+    @Volatile
+    private var gmGetter: ((String, String) -> String?)? = null
+    @Volatile
+    private var gmSetter: ((String, String, String) -> Unit)? = null
+    @Volatile
+    private var gmDeleter: ((String, String) -> Unit)? = null
+
+    fun setUserScripts(scripts: List<UserScriptItem>) {
+        userScripts = scripts
+    }
+
+    fun setUserScriptStorage(
+        getter: (String, String) -> String?,
+        setter: (String, String, String) -> Unit,
+        deleter: (String, String) -> Unit,
+    ) {
+        gmGetter = getter
+        gmSetter = setter
+        gmDeleter = deleter
+    }
+
+    private val readerExtractorScript: String by lazy {
+        runCatching {
+            context.assets.open("scripts/reader_extractor.js").bufferedReader().use { it.readText() }
+        }.getOrDefault("")
+    }
+
+    private val elementPickerScript: String by lazy {
+        runCatching {
+            context.assets.open("scripts/element_picker.js").bufferedReader().use { it.readText() }
+        }.getOrDefault("")
+    }
 
     private val scriptAssets: List<String> by lazy {
         listOf(
@@ -337,50 +371,20 @@ class ZWebViewController(
     private val cosmeticJsCache = LruCache<String, String>(64)
     private val scriptletCache = LruCache<String, String>(96)
 
-    private fun clearTabScriptletHandlers(tab: TabContext) {
-        tab.originScriptletHandlers.values.forEach { handler ->
-            runCatching { handler.remove() }
+    private fun resolveScriptletForUrl(url: String): String {
+        if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+            return ""
         }
-        tab.originScriptletHandlers.clear()
-    }
-
-    private fun ensureOriginScriptletInstalled(tab: TabContext, url: String) {
-        if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) return
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post {
-                if (tabContexts.containsKey(tab.tabId)) {
-                    ensureOriginScriptletInstalled(tab, url)
-                }
-            }
-            return
-        }
-        if (!tabContexts.containsKey(tab.tabId)) return
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
         val origin = extractDocumentStartOrigin(url)
         val host = AdBlockFilter.extractHost(url)
-        if (origin.isEmpty() || host.isBlank()) return
+        if (origin.isEmpty() || host.isBlank()) return ""
 
         val shieldActive = adBlockEnabled && !AdBlockFilter.isHostInExemptList(host, privacyConfig.adExemptHosts)
-        if (!shieldActive) {
-            tab.originScriptletHandlers.remove(origin)?.let { h ->
-                runCatching { h.remove() }
-            }
-            return
-        }
+        if (!shieldActive) return ""
 
         val bundleVer = runCatching { CoreBridge.getAdblockBundleVersion() }.getOrDefault(0L)
-        if (tab.scriptletBundleVersion != bundleVer) {
-            clearTabScriptletHandlers(tab)
-            tab.scriptletBundleVersion = bundleVer
-        }
-        if (tab.originScriptletHandlers.containsKey(origin)) {
-            // Touch access-ordered LRU entry.
-            tab.originScriptletHandlers[origin]
-            return
-        }
-
         val cacheKey = "$origin|$bundleVer"
-        val wrappedScript = scriptletCache.get(cacheKey) ?: run {
+        return scriptletCache.get(cacheKey) ?: run {
             val raw = runCatching { CoreBridge.getInjectedScriptForUrl(url) }.getOrDefault("").trim()
             val wrapped = if (raw.isEmpty()) {
                 ""
@@ -390,23 +394,18 @@ class ZWebViewController(
             scriptletCache.put(cacheKey, wrapped)
             wrapped
         }
-        if (wrappedScript.isEmpty()) return
+    }
 
-        while (tab.originScriptletHandlers.size >= MAX_ORIGIN_SCRIPTLET_HANDLERS) {
-            val eldest = tab.originScriptletHandlers.entries.iterator().next()
-            runCatching { eldest.value.remove() }
-            tab.originScriptletHandlers.remove(eldest.key)
-        }
-        val handler = runCatching {
-            WebViewCompat.addDocumentStartJavaScript(
-                tab.webView,
-                wrappedScript,
-                setOf(origin),
-            )
-        }.getOrNull()
-        if (handler != null) {
-            tab.originScriptletHandlers[origin] = handler
-        }
+    private fun resolveUserScriptsForStage(url: String, stage: String, bridgeNonce: String): String {
+        val current = userScripts
+        if (current.isEmpty()) return ""
+        return UserScriptEngine.buildStagePayload(
+            scripts = current,
+            url = url,
+            stage = stage,
+            bridgeName = HOST_BRIDGE_NAME,
+            token = bridgeNonce,
+        )
     }
 
     private fun buildPrivacyConfigJson(config: PrivacyShieldConfig): String = JSONObject().apply {
@@ -422,15 +421,121 @@ class ZWebViewController(
         put("popupExemptHosts", JSONArray(config.popupExemptHosts))
     }.toString()
 
-    private fun buildPrivacyBootstrapJs(configJson: String, bridgeNonce: String): String {
+    private fun buildPrivacyBootstrapJs(initialConfigJson: String, bridgeNonce: String): String {
         val qNonce = JSONObject.quote(bridgeNonce)
-        return "window.__zbrowserPrivacyConfig = $configJson;" +
-            "window.__zbrowserPrivacyToken = $qNonce;" +
-            "window.__zbrowserAdShieldToken = $qNonce;" +
-            "window.__zbrowserDefuserToken = $qNonce;" +
-            "window.__zbrowserTranslateToken = $qNonce;" +
-            "window.__zbVideoCmdToken = $qNonce;" +
-            "window.__zbMseToken = $qNonce;"
+        return """
+            (function(){
+              var __zbToken = $qNonce;
+              var __zbBridge = window.$HOST_BRIDGE_NAME;
+              function readLivePrivacyConfig() {
+                try {
+                  if (__zbBridge && typeof __zbBridge.getPrivacyConfig === 'function') {
+                    var live = __zbBridge.getPrivacyConfig(__zbToken);
+                    if (live) return JSON.parse(live);
+                  }
+                } catch (_) {}
+                return $initialConfigJson;
+              }
+              window.__zbrowserPrivacyConfig = readLivePrivacyConfig();
+              window.__zbrowserPrivacyToken = __zbToken;
+              window.__zbrowserAdShieldToken = __zbToken;
+              window.__zbrowserDefuserToken = __zbToken;
+              window.__zbrowserTranslateToken = __zbToken;
+              window.__zbVideoCmdToken = __zbToken;
+              window.__zbMseToken = __zbToken;
+              try {
+                if (window === window.top && !window.__zbSpRan && __zbBridge && typeof __zbBridge.getInitScriptlet === 'function') {
+                  var __zbHref = String((window.location && window.location.href) || '');
+                  if (/^https?:\/\//i.test(__zbHref)) {
+                    var __zbSp = __zbBridge.getInitScriptlet(__zbHref, __zbToken);
+                    if (__zbSp) {
+                      try {
+                        (0, eval)(__zbSp);
+                      } catch (_) {
+                        if (typeof __zbBridge.requestScriptletFallback === 'function') {
+                          __zbBridge.requestScriptletFallback(__zbHref, __zbToken);
+                        }
+                      }
+                    }
+                  }
+                }
+              } catch (_) {}
+              if (!window.__zbBfcacheHooked) {
+                window.__zbBfcacheHooked = true;
+                window.addEventListener('pageshow', function(ev) {
+                  if (!ev || !ev.persisted) return;
+                  try {
+                    var cfg = readLivePrivacyConfig();
+                    window.__zbrowserPrivacyConfig = cfg;
+                    if (typeof window.__zbrowserUpdatePrivacyConfig === 'function') {
+                      window.__zbrowserUpdatePrivacyConfig(cfg, __zbToken);
+                    }
+                    if (typeof window.__zbrowserUpdateAdShieldConfig === 'function') {
+                      window.__zbrowserUpdateAdShieldConfig(cfg, __zbToken);
+                    }
+                    if (typeof window.__zbrowserUpdateAntiAdblockConfig === 'function') {
+                      window.__zbrowserUpdateAntiAdblockConfig(cfg, __zbToken);
+                    }
+                    if (window === window.top && __zbBridge && typeof __zbBridge.postMessage === 'function') {
+                      __zbBridge.postMessage(JSON.stringify({
+                        type: 'bfcacheRestored',
+                        token: __zbToken,
+                        data: {
+                          url: String((window.location && window.location.href) || ''),
+                          title: String(document.title || '')
+                        }
+                      }));
+                    }
+                  } catch (_) {}
+                });
+              }
+            })();
+        """.trimIndent()
+    }
+
+    private fun buildUserScriptBootstrapJs(bridgeNonce: String): String {
+        val qNonce = JSONObject.quote(bridgeNonce)
+        return """
+            (function(){
+              if (window !== window.top || window.__zbUsBootstrapped) return;
+              window.__zbUsBootstrapped = true;
+              var __zbToken = $qNonce;
+              var __zbBridge = window.$HOST_BRIDGE_NAME;
+              try { delete window.__zbrowserPrivacyToken; } catch (_) {}
+              try { delete window.__zbrowserAdShieldToken; } catch (_) {}
+              try { delete window.__zbrowserDefuserToken; } catch (_) {}
+              try { delete window.__zbrowserTranslateToken; } catch (_) {}
+              try { delete window.__zbVideoCmdToken; } catch (_) {}
+              try { delete window.__zbMseToken; } catch (_) {}
+              function runUserScripts(stage) {
+                try {
+                  if (window !== window.top || !__zbBridge || typeof __zbBridge.getUserScripts !== 'function') return;
+                  var href = String((window.location && window.location.href) || '');
+                  if (!/^https?:\/\//i.test(href)) return;
+                  var code = __zbBridge.getUserScripts(href, stage, __zbToken);
+                  if (!code) return;
+                  try {
+                    (0, eval)(code);
+                  } catch (_) {
+                    if (typeof __zbBridge.requestUserScriptFallback === 'function') {
+                      __zbBridge.requestUserScriptFallback(href, stage, __zbToken);
+                    }
+                  }
+                } catch (_) {}
+              }
+              runUserScripts('document-start');
+              if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', function() { runUserScripts('document-end'); }, { once: true });
+              } else {
+                runUserScripts('document-end');
+              }
+              if (document.readyState === 'complete') {
+                runUserScripts('document-idle');
+              } else {
+                window.addEventListener('load', function() { runUserScripts('document-idle'); }, { once: true });
+              }
+            })();
+        """.trimIndent()
     }
 
     fun getTabBridgeNonce(tabId: String): String = tabContexts[tabId]?.bridgeNonce.orEmpty()
@@ -447,7 +552,6 @@ class ZWebViewController(
         tab.translateActive = false
         tab.currentPageUrl = url
         tab.currentPageHost = AdBlockFilter.extractHost(url)
-        ensureOriginScriptletInstalled(tab, url)
         syncTabDesktopMode(tab, url)
     }
 
@@ -492,6 +596,7 @@ class ZWebViewController(
     }
 
     fun setWebDarkMode(enabled: Boolean) {
+        if (webDarkModeEnabled == enabled) return
         webDarkModeEnabled = enabled
         mainHandler.post {
             tabContexts.values.forEach { tab ->
@@ -502,10 +607,15 @@ class ZWebViewController(
 
     fun setWebTextZoom(percent: Int) {
         val clamped = percent.coerceIn(85, 150)
+        if (webTextZoomPercent == clamped) return
         webTextZoomPercent = clamped
         mainHandler.post {
             tabContexts.values.forEach { tab ->
-                runCatching { tab.webView.settings.textZoom = clamped }
+                runCatching {
+                    if (tab.webView.settings.textZoom != clamped) {
+                        tab.webView.settings.textZoom = clamped
+                    }
+                }
             }
         }
     }
@@ -557,7 +667,6 @@ class ZWebViewController(
             cleanupTabCustomView(removed, notifyHost = (tabId == activeTabId))
             runCatching { removed.privacyScriptHandler?.remove() }
             runCatching { removed.combinedScriptHandler?.remove() }
-            clearTabScriptletHandlers(removed)
             removed.privacyScriptHandler = null
             removed.combinedScriptHandler = null
             removed.webView.destroy()
@@ -574,7 +683,6 @@ class ZWebViewController(
             cleanupTabCustomView(ctx, notifyHost = false)
             runCatching { ctx.privacyScriptHandler?.remove() }
             runCatching { ctx.combinedScriptHandler?.remove() }
-            clearTabScriptletHandlers(ctx)
             ctx.privacyScriptHandler = null
             ctx.combinedScriptHandler = null
             ctx.webView.destroy()
@@ -603,39 +711,23 @@ class ZWebViewController(
     }
 
     fun applyPrivacyConfig(config: PrivacyShieldConfig) {
+        val changed = privacyConfig != config
+        val thirdPartyChanged = privacyConfig.blockThirdPartyCookies != config.blockThirdPartyCookies
         privacyConfig = config
         adBlockEnabled = config.adBlockEnabled
         val nextJson = buildPrivacyConfigJson(config)
         privacyConfigJson = nextJson
+        if (!changed) return
 
         mainHandler.post {
-            val docStartSupported = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
             tabContexts.values.forEach { tab ->
                 tab.lastCosmeticSyncKey = ""
-                if (docStartSupported) {
-                    runCatching { tab.privacyScriptHandler?.remove() }
-                    runCatching { tab.combinedScriptHandler?.remove() }
-                    tab.privacyScriptHandler = runCatching {
-                        WebViewCompat.addDocumentStartJavaScript(
-                            tab.webView,
-                            buildPrivacyBootstrapJs(nextJson, tab.bridgeNonce),
-                            setOf("*"),
-                        )
-                    }.getOrNull()
-                    if (combinedDocumentStartScript.isNotBlank()) {
-                        tab.combinedScriptHandler = runCatching {
-                            WebViewCompat.addDocumentStartJavaScript(
-                                tab.webView,
-                                combinedDocumentStartScript,
-                                setOf("*"),
-                            )
-                        }.getOrNull()
+                if (thirdPartyChanged) {
+                    val allowStorage = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) || !tab.isIncognito
+                    runCatching {
+                        cookieManagerFor(tab.webView, tab.isIncognito)
+                            .setAcceptThirdPartyCookies(tab.webView, allowStorage && !config.blockThirdPartyCookies)
                     }
-                }
-                val allowStorage = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) || !tab.isIncognito
-                runCatching {
-                    cookieManagerFor(tab.webView, tab.isIncognito)
-                        .setAcceptThirdPartyCookies(tab.webView, allowStorage && !config.blockThirdPartyCookies)
                 }
                 val qNonce = JSONObject.quote(tab.bridgeNonce)
                 tab.webView.evaluateJavascript(
@@ -645,10 +737,6 @@ class ZWebViewController(
                     null,
                 )
                 syncCosmeticAdHideCss(tab, tab.currentPageHost)
-                clearTabScriptletHandlers(tab)
-                if (tab.currentPageUrl.startsWith("http", ignoreCase = true)) {
-                    ensureOriginScriptletInstalled(tab, tab.currentPageUrl)
-                }
             }
         }
     }
@@ -832,19 +920,8 @@ class ZWebViewController(
 
         mainHandler.post { ensureServiceWorkerFilterInstalled() }
 
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-            WebViewCompat.addWebMessageListener(
-                webView,
-                HOST_BRIDGE_NAME,
-                setOf("*"),
-            ) { _, message, sourceOrigin, isMainFrame, _ ->
-                val raw = message.data ?: return@addWebMessageListener
-                handleHostMessage(tab, raw, isMainFrame, sourceOrigin.toString())
-            }
-        } else {
-            webView.addJavascriptInterface(LegacyJsBridge(tab), "ZBrowserBridge")
-            webView.addJavascriptInterface(LegacyAuthBridge(tab), "ZBrowserAuth")
-        }
+        // Register once before loading URLs so Chromium's Back-Forward Cache (BFCache) stays enabled.
+        webView.addJavascriptInterface(HostJsBridge(tab), HOST_BRIDGE_NAME)
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             tab.privacyScriptHandler = runCatching {
@@ -854,11 +931,15 @@ class ZWebViewController(
                     setOf("*"),
                 )
             }.getOrNull()
-            if (combinedDocumentStartScript.isNotBlank()) {
-                tab.combinedScriptHandler = runCatching {
-                    WebViewCompat.addDocumentStartJavaScript(webView, combinedDocumentStartScript, setOf("*"))
-                }.getOrNull()
+            val fullCombined = buildString {
+                if (combinedDocumentStartScript.isNotBlank()) {
+                    append(combinedDocumentStartScript).append("\n;")
+                }
+                append(buildUserScriptBootstrapJs(tab.bridgeNonce))
             }
+            tab.combinedScriptHandler = runCatching {
+                WebViewCompat.addDocumentStartJavaScript(webView, fullCombined, setOf("*"))
+            }.getOrNull()
         }
 
         var lastReportedProgress = -1
@@ -1112,9 +1193,6 @@ class ZWebViewController(
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val targetUrl = request?.url?.toString() ?: return false
                 if (oneShotAllowedUrls.remove(targetUrl)) {
-                    if (request.isForMainFrame) {
-                        ensureOriginScriptletInstalled(tab, targetUrl)
-                    }
                     return false
                 }
                 val colonIdx = targetUrl.indexOf(':')
@@ -1171,16 +1249,32 @@ class ZWebViewController(
                 }
                 if (cleanedApplied) {
                     allowOneShotUrl(effectiveTargetUrl)
-                    if (isMainFrame) {
-                        ensureOriginScriptletInstalled(tab, effectiveTargetUrl)
-                    }
                     view?.loadUrl(effectiveTargetUrl)
                     return true
                 }
-                if (isMainFrame) {
-                    ensureOriginScriptletInstalled(tab, effectiveTargetUrl)
-                }
                 return false
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                val safeUrl = url?.trim().orEmpty()
+                if (safeUrl.isEmpty() || safeUrl == "about:blank") return
+                tab.currentPageUrl = safeUrl
+                tab.currentPageHost = AdBlockFilter.extractHost(safeUrl)
+                val title = view?.title.orEmpty()
+                if (title.isNotBlank()) tab.currentPageTitle = title
+                if (tabContexts.containsKey(tab.tabId)) {
+                    val prog = view?.progress ?: 100
+                    callbacks.onPageStateChanged(
+                        tabId = tab.tabId,
+                        url = safeUrl,
+                        title = tab.currentPageTitle,
+                        progress = prog,
+                        isLoading = prog < 100,
+                        canBack = view?.canGoBack() == true,
+                        canForward = view?.canGoForward() == true,
+                    )
+                }
             }
 
             override fun shouldInterceptRequest(
@@ -1192,7 +1286,6 @@ class ZWebViewController(
                     if (reqUrl.startsWith("http", ignoreCase = true)) {
                         tab.currentPageUrl = reqUrl
                         tab.currentPageHost = AdBlockFilter.extractHost(reqUrl)
-                        ensureOriginScriptletInstalled(tab, reqUrl)
                     }
                     return super.shouldInterceptRequest(view, request)
                 }
@@ -1272,11 +1365,16 @@ class ZWebViewController(
                     if (combinedDocumentStartScript.isNotBlank()) {
                         view.evaluateJavascript(combinedDocumentStartScript, null)
                     }
+                    view.evaluateJavascript(buildUserScriptBootstrapJs(tab.bridgeNonce), null)
                 }
             }
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 val safeUrl = url.orEmpty()
+                if (safeUrl.isNotBlank() && safeUrl != "about:blank") {
+                    tab.currentPageUrl = safeUrl
+                    tab.currentPageHost = AdBlockFilter.extractHost(safeUrl)
+                }
                 if (tabContexts.containsKey(tab.tabId)) {
                     if (safeUrl.isNotBlank() && safeUrl != "about:blank") {
                         callbacks.onPageCommitted(tab.tabId, safeUrl)
@@ -1304,6 +1402,7 @@ class ZWebViewController(
                         if (combinedDocumentStartScript.isNotBlank()) {
                             view.evaluateJavascript(combinedDocumentStartScript, null)
                         }
+                        view.evaluateJavascript(buildUserScriptBootstrapJs(tab.bridgeNonce), null)
                     }
                     syncCosmeticAdHideCss(tab, tab.currentPageHost)
                 }
@@ -1481,16 +1580,33 @@ class ZWebViewController(
         )
     }
 
+    private fun customSelectorsForHost(pageHost: String): List<String> {
+        if (pageHost.isBlank()) return emptyList()
+        val domain = AdBlockFilter.extractRegistrableDomain(pageHost)
+        return buildList {
+            privacyConfig.customElementRules[pageHost]?.let(::addAll)
+            if (domain.isNotBlank() && domain != pageHost) {
+                privacyConfig.customElementRules[domain]?.let(::addAll)
+            }
+        }
+            .map { it.trim() }
+            .filter { it.length in 2..260 && !it.contains('{') && !it.contains('}') && !it.contains('\r') && !it.contains('\n') }
+            .distinct()
+            .take(120)
+    }
+
     private fun syncCosmeticAdHideCss(tab: TabContext, pageHost: String) {
         val shieldActive = adBlockEnabled &&
             pageHost.isNotBlank() &&
             !AdBlockFilter.isHostInExemptList(pageHost, privacyConfig.adExemptHosts)
+        val customUserSelectors = customSelectorsForHost(pageHost)
+        val customHash = customUserSelectors.hashCode()
         val bundleVer = runCatching { CoreBridge.getAdblockBundleVersion() }.getOrDefault(0L)
-        val syncKey = "$pageHost|$shieldActive|$bundleVer"
+        val syncKey = "$pageHost|$shieldActive|$bundleVer|$customHash"
         if (tab.lastCosmeticSyncKey == syncKey) return
         tab.lastCosmeticSyncKey = syncKey
 
-        if (!shieldActive) {
+        if (!shieldActive && customUserSelectors.isEmpty()) {
             val qNonce = JSONObject.quote(tab.bridgeNonce)
             val clearJs = """
                 (function() {
@@ -1511,7 +1627,7 @@ class ZWebViewController(
             return
         }
 
-        val cacheKey = "$pageHost|$bundleVer"
+        val cacheKey = "$pageHost|$shieldActive|$bundleVer|$customHash"
         cosmeticJsCache.get(cacheKey)?.let { cachedJs ->
             if (cachedJs.isNotEmpty()) {
                 mainHandler.post { runCatching { tab.webView.evaluateJavascript(cachedJs, null) } }
@@ -1523,8 +1639,10 @@ class ZWebViewController(
             val effectivePageUrl = tab.currentPageUrl.takeIf {
                 it.startsWith("http", ignoreCase = true) && AdBlockFilter.extractHost(it) == pageHost
             } ?: "https://$pageHost/"
-            val res = runCatching { CoreBridge.getCosmeticResourcesForUrl(effectivePageUrl) }.getOrNull()
-            val selectors = res?.hideSelectors
+            val res = if (shieldActive) {
+                runCatching { CoreBridge.getCosmeticResourcesForUrl(effectivePageUrl) }.getOrNull()
+            } else null
+            val baseSelectors = res?.hideSelectors
                 .orEmpty()
                 .asSequence()
                 .map { it.trim() }
@@ -1539,6 +1657,7 @@ class ZWebViewController(
                 .distinct()
                 .take(2500)
                 .toList()
+            val selectors = (customUserSelectors + baseSelectors).distinct()
             val styleRules = res?.styleRules
                 .orEmpty()
                 .asSequence()
@@ -1958,6 +2077,168 @@ class ZWebViewController(
                 "translateStatus" -> root.optJSONObject("data")?.let { obj ->
                     if (isMainFrame) handleTranslateStatus(tab, obj)
                 }
+
+                "bfcacheRestored" -> {
+                    if (!isMainFrame || root.optString("token") != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) {
+                        return
+                    }
+                    val obj = root.optJSONObject("data")
+                    val restoredUrl = obj?.optString("url")?.trim().orEmpty()
+                    val restoredTitle = obj?.optString("title")?.trim().orEmpty()
+                    tab.currentNavFailed = false
+                    tab.translateNavGeneration++
+                    tab.translateActive = false
+                    tab.lastCosmeticSyncKey = ""
+                    if (restoredUrl.startsWith("http://", ignoreCase = true) ||
+                        restoredUrl.startsWith("https://", ignoreCase = true)
+                    ) {
+                        tab.currentPageUrl = restoredUrl
+                        tab.currentPageHost = AdBlockFilter.extractHost(restoredUrl)
+                    }
+                    if (restoredTitle.isNotEmpty()) {
+                        tab.currentPageTitle = restoredTitle
+                    }
+                    mainHandler.post {
+                        if (!tabContexts.containsKey(tab.tabId)) return@post
+                        callbacks.onPageError(tab.tabId, null)
+                        callbacks.onPageStateChanged(
+                            tabId = tab.tabId,
+                            url = tab.currentPageUrl,
+                            title = tab.currentPageTitle,
+                            progress = 100,
+                            isLoading = false,
+                            canBack = tab.webView.canGoBack(),
+                            canForward = tab.webView.canGoForward(),
+                        )
+                        syncCosmeticAdHideCss(tab, tab.currentPageHost)
+                    }
+                }
+
+                "elementPicked" -> {
+                    if (!isMainFrame || root.optString("token") != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) {
+                        return
+                    }
+                    val obj = root.optJSONObject("data") ?: return
+                    val selector = obj.optString("selector").trim().take(260)
+                    val tagName = obj.optString("tagName").trim().take(24)
+                    val matchCount = obj.optInt("matchCount", 0).coerceAtLeast(0)
+                    val canExpand = obj.optBoolean("canExpandParent", false)
+                    val host = tab.currentPageHost.ifBlank { AdBlockFilter.extractHost(tab.currentPageUrl) }
+                    if (selector.isNotEmpty() && host.isNotBlank()) {
+                        mainHandler.post {
+                            callbacks.onElementPicked(
+                                tabId = tab.tabId,
+                                host = host,
+                                selector = selector,
+                                tagName = tagName,
+                                matchCount = matchCount,
+                                canExpandParent = canExpand,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun extractReaderMode(tabId: String, onResult: (ReaderModeState) -> Unit) {
+        val tab = tabContexts[tabId]
+        val script = readerExtractorScript
+        if (tab == null || script.isBlank()) {
+            mainHandler.post {
+                onResult(ReaderModeState(visible = false, errorMessage = "当前页面暂不支持阅读模式"))
+            }
+            return
+        }
+        val runJs = Runnable {
+            if (!tabContexts.containsKey(tabId)) {
+                onResult(ReaderModeState(visible = false, errorMessage = "标签页已关闭"))
+                return@Runnable
+            }
+            runCatching {
+                tab.webView.evaluateJavascript(script) { evalResult ->
+                    val parsed = parseReaderModeResult(evalResult, tab.currentPageUrl)
+                    onResult(parsed)
+                }
+            }.onFailure {
+                onResult(ReaderModeState(visible = false, errorMessage = "正文提取失败"))
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runJs.run()
+        } else {
+            mainHandler.post(runJs)
+        }
+    }
+
+    private fun parseReaderModeResult(evalResult: String?, sourceUrl: String): ReaderModeState {
+        if (evalResult.isNullOrBlank() || evalResult == "null") {
+            return ReaderModeState(visible = false, errorMessage = "当前页面无可提取的正文")
+        }
+        val innerJson = runCatching {
+            org.json.JSONTokener(evalResult).nextValue() as? String
+        }.getOrNull() ?: return ReaderModeState(visible = false, errorMessage = "正文解析失败")
+        val root = runCatching { JSONObject(innerJson) }.getOrNull()
+            ?: return ReaderModeState(visible = false, errorMessage = "正文解析失败")
+        if (!root.optBoolean("ok", false)) {
+            return ReaderModeState(
+                visible = false,
+                errorMessage = root.optString("reason", "当前页面暂不适合阅读模式"),
+            )
+        }
+        val blocksArr = root.optJSONArray("blocks")
+        val blocks = buildList {
+            if (blocksArr != null) {
+                for (i in 0 until blocksArr.length()) {
+                    val obj = blocksArr.optJSONObject(i) ?: continue
+                    val type = obj.optString("type").trim()
+                    val text = obj.optString("text")
+                    val src = obj.optString("src").trim()
+                    if (type.isNotEmpty() && (text.isNotEmpty() || src.isNotEmpty())) {
+                        add(ReaderBlock(type = type, text = text, src = src))
+                    }
+                }
+            }
+        }
+        if (blocks.isEmpty()) {
+            return ReaderModeState(visible = false, errorMessage = "当前页面正文内容较少")
+        }
+        return ReaderModeState(
+            visible = true,
+            loading = false,
+            title = root.optString("title").trim().ifBlank { sourceUrl },
+            byline = root.optString("byline").trim(),
+            siteName = root.optString("siteName").trim(),
+            sourceUrl = sourceUrl,
+            blocks = blocks,
+            errorMessage = null,
+        )
+    }
+
+    fun setElementPickerActive(tabId: String, active: Boolean) {
+        val tab = tabContexts[tabId] ?: return
+        val qNonce = JSONObject.quote(tab.bridgeNonce)
+        val pickerSource = elementPickerScript
+        val js = if (active) {
+            if (pickerSource.isBlank()) return
+            "$pickerSource\n;(function(){if(typeof window.__zbStartElementPicker==='function')window.__zbStartElementPicker($qNonce);})();"
+        } else {
+            "(function(){if(typeof window.__zbPickerExit==='function')window.__zbPickerExit($qNonce);})();"
+        }
+        mainHandler.post {
+            if (tabContexts.containsKey(tabId)) {
+                runCatching { tab.webView.evaluateJavascript(js, null) }
+            }
+        }
+    }
+
+    fun expandElementPickerParent(tabId: String) {
+        val tab = tabContexts[tabId] ?: return
+        val qNonce = JSONObject.quote(tab.bridgeNonce)
+        val js = "(function(){if(typeof window.__zbPickerExpandParent==='function')window.__zbPickerExpandParent($qNonce);})();"
+        mainHandler.post {
+            if (tabContexts.containsKey(tabId)) {
+                runCatching { tab.webView.evaluateJavascript(js, null) }
             }
         }
     }
@@ -2189,188 +2470,98 @@ class ZWebViewController(
         }
     }
 
-    private inner class LegacyJsBridge(private val tab: TabContext) {
+    private inner class HostJsBridge(private val tab: TabContext) {
         @JavascriptInterface
-        fun onMediaDetected(payloadJson: String) {
+        fun postMessage(rawJson: String) {
+            if (rawJson.isBlank() || rawJson.length > 768 * 1024 || !tabContexts.containsKey(tab.tabId)) return
             runCatching {
-                val obj = json.parseToJsonElement(payloadJson).jsonObject
-                val url = obj["url"]?.jsonPrimitive?.content?.trim().orEmpty()
-                if (!isAllowedMediaBridgeUrl(url, tab.currentPageUrl)) return
-                val isTop = obj["isTopFrame"]?.jsonPrimitive?.booleanOrNull ?: true
-                handleRawMediaUrl(
-                    tab = tab,
-                    rawUrl = url,
-                    pageUrl = tab.currentPageUrl,
-                    pageTitle = if (isTop) obj["pageTitle"]?.jsonPrimitive?.content.orEmpty() else "",
-                    poster = obj["poster"]?.jsonPrimitive?.content.orEmpty(),
-                    durationSec = obj["durationSec"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
-                    referer = obj["referer"]?.jsonPrimitive?.content ?: "",
-                    origin = obj["origin"]?.jsonPrimitive?.content.orEmpty(),
-                    userAgent = activeUserAgent.ifBlank { defaultUserAgent },
-                    explicitKind = obj["kind"]?.jsonPrimitive?.content.orEmpty(),
-                    videoWidth = obj["width"]?.jsonPrimitive?.intOrNull ?: 0,
-                    videoHeight = obj["height"]?.jsonPrimitive?.intOrNull ?: 0,
-                )
-            }
-        }
-
-        @JavascriptInterface
-        fun onSubtitlesDetected(payloadJson: String) {
-            if (!tabContexts.containsKey(tab.tabId)) return
-            runCatching {
-                val arr = json.parseToJsonElement(payloadJson).jsonArray
-                val list = arr.take(32).mapNotNull { elem ->
-                    val obj = elem.jsonObject
-                    val url = obj["url"]?.jsonPrimitive?.content?.trim().orEmpty()
-                    if (!isAllowedHttpUrl(url, tab.currentPageUrl)) null else SubtitleOption(
-                        url = url,
-                        label = (obj["label"]?.jsonPrimitive?.content ?: "Subtitles").take(80),
-                        lang = obj["lang"]?.jsonPrimitive?.content.orEmpty().take(24),
-                        isDefault = obj["isDefault"]?.jsonPrimitive?.booleanOrNull ?: false,
-                    )
+                val root = JSONObject(rawJson)
+                val dataObj = root.optJSONObject("data")
+                val isMainFrame = if (root.has("isTopFrame")) {
+                    root.optBoolean("isTopFrame", true)
+                } else {
+                    dataObj?.optBoolean("isTopFrame", true) ?: true
                 }
-                if (list.isNotEmpty()) callbacks.onSubtitlesDetected(tab.tabId, list)
+                val candidateUrl = dataObj?.let { d ->
+                    d.optString("origin").trim()
+                        .ifEmpty { d.optString("playerUrl").trim() }
+                        .ifEmpty { d.optString("pageUrl").trim() }
+                }.orEmpty()
+                val candidateOrigin = MediaSniffRules.extractOriginOrEmpty(candidateUrl)
+                val sourceOrigin = if (candidateOrigin.isNotEmpty() && isAllowedBridgeOrigin(candidateOrigin, tab.currentPageUrl)) {
+                    candidateOrigin
+                } else {
+                    MediaSniffRules.extractOriginOrEmpty(tab.currentPageUrl)
+                }
+                handleHostMessage(tab, rawJson, isMainFrame, sourceOrigin)
             }
         }
 
         @JavascriptInterface
-        fun onActiveVideoState(payloadJson: String) {
-            if (!tabContexts.containsKey(tab.tabId)) return
-            runCatching {
-                val obj = json.parseToJsonElement(payloadJson).jsonObject
-                val merged = tab.videoStateMerger.mergeState(
-                    hasVideo = obj["hasVideo"]?.jsonPrimitive?.booleanOrNull ?: false,
-                    isTopFrame = obj["isTopFrame"]?.jsonPrimitive?.booleanOrNull ?: true,
-                    playing = obj["playing"]?.jsonPrimitive?.booleanOrNull ?: false,
-                    currentSrc = obj["currentSrc"]?.jsonPrimitive?.content.orEmpty(),
-                    poster = obj["poster"]?.jsonPrimitive?.content.orEmpty(),
-                    rawTitle = obj["title"]?.jsonPrimitive?.content.orEmpty(),
-                    topPageTitle = tab.currentPageTitle,
-                    durationSec = obj["durationSec"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
-                    currentTimeSec = obj["currentTimeSec"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
-                    bufferedSec = obj["bufferedSec"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
-                    playbackRate = obj["playbackRate"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: 1.0f,
-                    isBuffering = obj["isBuffering"]?.jsonPrimitive?.booleanOrNull ?: false,
-                    videoWidth = obj["videoWidth"]?.jsonPrimitive?.intOrNull ?: 0,
-                    videoHeight = obj["videoHeight"]?.jsonPrimitive?.intOrNull ?: 0,
-                    rawTop = obj["rectTop"]?.jsonPrimitive?.intOrNull ?: 0,
-                    rawBottom = obj["rectBottom"]?.jsonPrimitive?.intOrNull ?: 0,
-                    rawLeft = obj["rectLeft"]?.jsonPrimitive?.intOrNull ?: 0,
-                    rawRight = obj["rectRight"]?.jsonPrimitive?.intOrNull ?: 0,
-                    viewportHeight = obj["viewportHeight"]?.jsonPrimitive?.intOrNull ?: 0,
-                viewportWidth = obj["viewportWidth"]?.jsonPrimitive?.intOrNull ?: 0,
-                ) ?: return
-                callbacks.onActiveVideoStateChanged(tab.tabId, merged)
-            }
+        fun getPrivacyConfig(token: String): String {
+            return if (token == tab.bridgeNonce && tabContexts.containsKey(tab.tabId)) privacyConfigJson else ""
         }
 
         @JavascriptInterface
-        fun onTokenSessionCaptured(sessionJson: String) {
-            if (sessionJson.isBlank() || sessionJson.length > 65_536 || !tabContexts.containsKey(tab.tabId)) return
-            val tabPageUrl = tab.currentPageUrl
-            if (!tabPageUrl.startsWith("http", ignoreCase = true)) return
-            val parsed = runCatching { JSONObject(sessionJson) }.getOrNull() ?: return
-            val reportedPageUrl = parsed.optString("pageUrl").trim()
-            if (reportedPageUrl.isNotEmpty() && !isAllowedHttpUrl(reportedPageUrl, tabPageUrl)) return
-            val reportedPlayerUrl = parsed.optString("playerUrl").trim()
-            if (reportedPlayerUrl.isNotEmpty() && !isAllowedHttpUrl(reportedPlayerUrl, tabPageUrl)) return
-            val verifiedOrigin = MediaSniffRules.extractOriginOrEmpty(
-                reportedPlayerUrl.ifEmpty { reportedPageUrl }.ifEmpty { tabPageUrl }
-            )
-            if (!isAllowedTokenSessionForOrigin(verifiedOrigin, reportedPlayerUrl, parsed.optString("origin"))) {
-                return
-            }
-            val enriched = runCatching {
-                enrichTokenSessionCookie(tab, parsed, verifiedOrigin)
-            }.getOrDefault(sessionJson)
-            callbacks.onTokenSessionCaptured(tab.tabId, enriched)
+        fun getInitScriptlet(url: String, token: String): String {
+            return if (token == tab.bridgeNonce && tabContexts.containsKey(tab.tabId)) resolveScriptletForUrl(url) else ""
         }
 
         @JavascriptInterface
-        fun onSignedTokenRefreshed(payloadJson: String) {
-            if (!tabContexts.containsKey(tab.tabId)) return
-            if (!tab.currentPageUrl.startsWith("http", ignoreCase = true)) return
-            runCatching {
-                val obj = json.parseToJsonElement(payloadJson).jsonObject
-                val token = obj["token"]?.jsonPrimitive?.content.orEmpty().trim()
-                val expires = obj["expires"]?.jsonPrimitive?.content.orEmpty().trim()
-                val tokenPath = obj["tokenPath"]?.jsonPrimitive?.content
-                    ?: obj["token_path"]?.jsonPrimitive?.content.orEmpty()
-                val vid = obj["vid"]?.jsonPrimitive?.content.orEmpty().trim()
-                if (token.isNotEmpty() && expires.isNotEmpty()) {
-                    callbacks.onSignedTokenRefreshed(tab.tabId, token, expires, tokenPath, vid)
+        fun requestScriptletFallback(url: String, token: String) {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return
+            val expectedHost = AdBlockFilter.extractHost(url)
+            if (expectedHost.isBlank()) return
+            val script = resolveScriptletForUrl(url)
+            if (script.isEmpty()) return
+            mainHandler.post {
+                if (tabContexts.containsKey(tab.tabId) &&
+                    tab.currentPageHost.equals(expectedHost, ignoreCase = true)
+                ) {
+                    runCatching { tab.webView.evaluateJavascript(script, null) }
                 }
             }
         }
 
         @JavascriptInterface
-        fun onMseRecordEnded() {
-            if (tabContexts.containsKey(tab.tabId) && tab.tabId == activeTabId) {
-                MseStreamRecorder.notifyPlaybackEnded()
-            }
+        fun getUserScripts(url: String, stage: String, token: String): String {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return ""
+            return resolveUserScriptsForStage(url, stage, tab.bridgeNonce)
         }
 
         @JavascriptInterface
-        fun onInlineM3u8Detected(content: String, pageTitle: String) {
-            if (!tab.currentPageUrl.startsWith("http", ignoreCase = true) || content.length > 512 * 1024) return
-            handleInlineM3u8(tab, content, pageTitle)
-        }
-
-        @JavascriptInterface
-        fun onPopupBlocked(url: String) {
-            val clean = url.trim()
-            if (clean.isNotEmpty() && tabContexts.containsKey(tab.tabId)) {
-                mainHandler.post { callbacks.onPopupBlocked(tab.tabId, clean) }
-            }
-        }
-
-        @JavascriptInterface
-        fun onAdBlocked(url: String) {
-            val clean = url.trim()
-            if (clean.isNotEmpty() && tabContexts.containsKey(tab.tabId)) {
-                mainHandler.post { callbacks.onAdBlocked(tab.tabId, clean) }
-            }
-        }
-
-        @JavascriptInterface
-        fun onCosmeticQuery(payloadJson: String) {
-            runCatching {
-                handleCosmeticQuery(tab, JSONObject(payloadJson))
-            }
-        }
-
-        @JavascriptInterface
-        fun onTranslateBatch(payloadJson: String) {
-            runCatching {
-                handleTranslateBatch(tab, JSONObject(payloadJson))
-            }
-        }
-
-        @JavascriptInterface
-        fun onTranslateStatus(payloadJson: String) {
-            runCatching {
-                handleTranslateStatus(tab, JSONObject(payloadJson))
-            }
-        }
-    }
-
-    private inner class LegacyAuthBridge(private val tab: TabContext) {
-        @JavascriptInterface
-        fun onTokenUpdated(payloadJson: String) {
-            runCatching {
-                val tabPageUrl = tab.currentPageUrl
-                if (!tabPageUrl.startsWith("http", ignoreCase = true) || !tabContexts.containsKey(tab.tabId)) return
-                val obj = json.parseToJsonElement(payloadJson).jsonObject
-                val streamUrl = obj["streamUrl"]?.jsonPrimitive?.content?.trim().orEmpty()
-                val expires = obj["expiresAtMs"]?.jsonPrimitive?.longOrNull ?: 0L
-                if (isAllowedHttpUrl(streamUrl, tabPageUrl)) {
-                    callbacks.onTokenUpdated(tab.tabId, tabPageUrl, streamUrl, expires)
+        fun requestUserScriptFallback(url: String, stage: String, token: String) {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return
+            val expectedHost = AdBlockFilter.extractHost(url)
+            if (expectedHost.isBlank()) return
+            val payload = resolveUserScriptsForStage(url, stage, tab.bridgeNonce)
+            if (payload.isEmpty()) return
+            mainHandler.post {
+                if (tabContexts.containsKey(tab.tabId) &&
+                    tab.currentPageHost.equals(expectedHost, ignoreCase = true)
+                ) {
+                    runCatching { tab.webView.evaluateJavascript(payload, null) }
                 }
             }
         }
 
         @JavascriptInterface
-        fun onTokenError(payloadJson: String) = Unit
+        fun gmGetValue(scriptId: String, key: String, token: String): String {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return ""
+            return gmGetter?.invoke(scriptId, key).orEmpty()
+        }
+
+        @JavascriptInterface
+        fun gmSetValue(scriptId: String, key: String, valueJson: String, token: String) {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return
+            gmSetter?.invoke(scriptId, key, valueJson)
+        }
+
+        @JavascriptInterface
+        fun gmDeleteValue(scriptId: String, key: String, token: String) {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return
+            gmDeleter?.invoke(scriptId, key)
+        }
     }
 
     companion object {
@@ -2462,7 +2653,6 @@ class ZWebViewController(
             """^[.#](?:adsbox|pub_300x250|pub_300x250m|pub_728x90|text-ad|textAd|text_ad|text_ads|text-ads|afs_ads|ad-bait|ad_bait)$""",
             RegexOption.IGNORE_CASE,
         )
-        private const val MAX_ORIGIN_SCRIPTLET_HANDLERS = 8
 
         internal fun extractDocumentStartOrigin(rawUrl: String): String {
             val clean = rawUrl.trim()

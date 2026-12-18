@@ -387,6 +387,8 @@ class MainActivity : ComponentActivity() {
                                         onAddManualDownloads = { rawUrls, ref, grp ->
                                             viewModel.enqueueManualDownloads(rawUrls, ref, grp)
                                         },
+                                        onInstallApk = triggerApkInstall,
+                                        onOpenLocalTxt = { file -> viewModel.openLocalTxtFile(file) },
                                         onNavigateRoute = { viewModel.navigateRoute(it) },
                                         onOpenTabs = {
                                             viewModel.captureActiveTabThumbnail()
@@ -415,6 +417,11 @@ class MainActivity : ComponentActivity() {
                                         },
                                     )
 
+                                    AppRoute.USERSCRIPTS -> UserScriptsScreen(
+                                        viewModel = viewModel,
+                                        onBack = { viewModel.navigateRoute(AppRoute.BROWSER) },
+                                    )
+
                                     AppRoute.PLAYER -> Unit
                                 }
                             }
@@ -427,12 +434,16 @@ class MainActivity : ComponentActivity() {
                             exit = fadeOut(tween(KinoMotion.Fast, easing = KinoMotion.Easing)),
                         ) {
                             val bookmarks by viewModel.bookmarks.collectAsState()
+                            val recentlyClosed by viewModel.recentlyClosedTabs.collectAsState()
                             TabsOverlayScreen(
                                 tabs = tabs,
                                 activeIndex = activeIndex,
                                 bookmarks = bookmarks,
                                 closedTabUndo = closedTabUndo,
+                                recentlyClosedTabs = recentlyClosed,
                                 onUndoCloseTab = { viewModel.undoCloseTab() },
+                                onRestoreRecentlyClosed = { viewModel.restoreRecentlyClosedTab(it) },
+                                onClearRecentlyClosed = { viewModel.clearRecentlyClosedTabs() },
                                 onDismiss = { showTabsOverlay = false },
                                 onSelectTab = { viewModel.switchTab(it) },
                                 onCloseTab = { viewModel.closeTab(it) },
@@ -631,18 +642,36 @@ class MainActivity : ComponentActivity() {
                 val mime = incoming.type.orEmpty().trim().lowercase()
                 val scheme = uri.scheme.orEmpty().lowercase()
                 val lowerPath = uri.path.orEmpty().substringBefore('?').lowercase()
+                val isTextFileIntent = (scheme == "content" || scheme == "file") && (
+                    mime == "text/plain" ||
+                        mime == "text/markdown" ||
+                        lowerPath.endsWith(".txt") ||
+                        lowerPath.endsWith(".md")
+                    )
                 val hasVideoExt = listOf(
                     ".mp4", ".mkv", ".webm", ".mov", ".m4v",
                     ".ts", ".avi", ".flv", ".m3u8", ".mpd",
                 ).any { lowerPath.endsWith(it) }
-                val isVideoIntent = mime.startsWith("video/") ||
-                    mime == "application/vnd.apple.mpegurl" ||
-                    mime == "application/x-mpegurl" ||
-                    mime == "application/dash+xml" ||
-                    scheme == "content" ||
-                    scheme == "file" ||
-                    hasVideoExt
-                if (isVideoIntent) {
+                val isVideoIntent = !isTextFileIntent && (
+                    mime.startsWith("video/") ||
+                        mime == "application/vnd.apple.mpegurl" ||
+                        mime == "application/x-mpegurl" ||
+                        mime == "application/dash+xml" ||
+                        scheme == "content" ||
+                        scheme == "file" ||
+                        hasVideoExt
+                    )
+                if (isTextFileIntent) {
+                    if (scheme == "content") {
+                        runCatching {
+                            contentResolver.takePersistableUriPermission(
+                                uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                            )
+                        }
+                    }
+                    viewModel.openLocalTxtUri(uri)
+                } else if (isVideoIntent) {
                     if (scheme == "content") {
                         runCatching {
                             contentResolver.takePersistableUriPermission(

@@ -28,6 +28,7 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -117,11 +118,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -143,6 +147,7 @@ import com.zweb.browser.model.AppRoute
 import com.zweb.browser.model.AspectRatioMode
 import com.zweb.browser.model.BookmarkItem
 import com.zweb.browser.model.BrowserTab
+import com.zweb.browser.model.ElementPickerState
 import com.zweb.browser.model.HistoryEntry
 import com.zweb.browser.model.MediaKind
 import com.zweb.browser.model.MediaPanelPosition
@@ -224,11 +229,23 @@ fun BrowserScreen(
     val translateState by viewModel.pageTranslateState.collectAsState()
     val webTextZoom by viewModel.webTextZoom.collectAsState()
     val committedTabIds by viewModel.committedTabIds.collectAsState()
+    val autoHideToolbar by viewModel.autoHideToolbar.collectAsState()
+    val readerState by viewModel.readerModeState.collectAsState()
+    val readerFontSizeSp by viewModel.readerFontSizeSp.collectAsState()
+    val readerLineHeight by viewModel.readerLineHeight.collectAsState()
+    val readerTheme by viewModel.readerTheme.collectAsState()
+    val elementPickerState by viewModel.elementPickerState.collectAsState()
 
     var omniboxOpen by remember { mutableStateOf(false) }
     var quickMenuOpen by remember { mutableStateOf(false) }
     var addShortcutOpen by remember { mutableStateOf(false) }
     var findInPageOpen by remember { mutableStateOf(false) }
+    var qrScannerOpen by remember { mutableStateOf(false) }
+    var screenshotChoiceOpen by remember { mutableStateOf(false) }
+    var toolbarCollapsed by remember { mutableStateOf(false) }
+    var lastToolbarToggleMs by remember { mutableLongStateOf(0L) }
+    var scrollDownAccum by remember { mutableIntStateOf(0) }
+    var scrollUpAccum by remember { mutableIntStateOf(0) }
     val findFieldState = rememberTextFieldState(initialText = "")
     val findScrollState = rememberScrollState()
 
@@ -245,6 +262,15 @@ fun BrowserScreen(
     val hideBrowserChrome = isSeamlessFullscreen
     val isTopAddressBar = addressBarPosition == AddressBarPosition.TOP
 
+    LaunchedEffect(activeTab.id, isHomePage, autoHideToolbar, findInPageOpen, elementPickerState.active, readerState.visible) {
+        if (!autoHideToolbar || isHomePage || findInPageOpen || elementPickerState.active || readerState.visible) {
+            toolbarCollapsed = false
+            lastToolbarToggleMs = 0L
+            scrollDownAccum = 0
+            scrollUpAccum = 0
+        }
+    }
+
     LaunchedEffect(uiToast) {
         uiToast?.let { msg ->
             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
@@ -258,10 +284,11 @@ fun BrowserScreen(
         }
     }
 
-    BackHandler(enabled = omniboxOpen || findInPageOpen || quickMenuOpen) {
+    BackHandler(enabled = omniboxOpen || findInPageOpen || quickMenuOpen || elementPickerState.active) {
         when {
             quickMenuOpen -> quickMenuOpen = false
             omniboxOpen -> omniboxOpen = false
+            elementPickerState.active -> viewModel.cancelElementPicker()
             findInPageOpen -> {
                 findInPageOpen = false
                 findFieldState.clearText()
@@ -359,15 +386,17 @@ fun BrowserScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .collapseWithoutDisposal(hideBrowserChrome || findInPageOpen),
+                        .collapseWithoutDisposal(hideBrowserChrome || findInPageOpen || (toolbarCollapsed && autoHideToolbar && !isHomePage)),
                 ) {
                     TopAddressBar(
                         activeTab = activeTab,
                         isHomePage = isHomePage,
                         searchEngine = searchEngine,
+                        tabCount = tabs.size,
                         onOpenOmnibox = { omniboxOpen = true },
                         onOpenSiteInfo = { viewModel.openSiteInfo() },
                         onReloadOrStop = { viewModel.reloadOrStopCurrentTab() },
+                        onSwitchAdjacentTab = { delta -> viewModel.switchAdjacentTab(delta) },
                     )
                 }
             }
@@ -385,11 +414,12 @@ fun BrowserScreen(
             }
 
             // Persistent status-bar spacer (keeps WebView layout and chrome tree alive without disposal)
+            val topBarHiddenByScroll = isTopAddressBar && toolbarCollapsed && autoHideToolbar && !isHomePage
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .collapseWithoutDisposal(
-                        hideBrowserChrome || findInPageOpen || isTopAddressBar ||
+                        hideBrowserChrome || findInPageOpen || (isTopAddressBar && !topBarHiddenByScroll) ||
                             (translateState.barVisible && !isHomePage),
                     )
                     .windowInsetsPadding(WindowInsets.statusBarsIgnoringVisibility),
@@ -409,6 +439,7 @@ fun BrowserScreen(
                     )
                 } else {
                     val pullState = remember(activeTab.id) { PullRefreshState() }
+                    val densityPx = LocalDensity.current.density
                     var webViewMountReady by remember(activeTab.id, activeTab.surfaceGeneration) {
                         mutableStateOf(viewModel.hasLiveWebView(activeTab.id))
                     }
@@ -435,8 +466,35 @@ fun BrowserScreen(
                                         viewModel.createBrowserSurfaceView(
                                             context = ctx,
                                             tab = activeTab,
-                                            onScrollDelta = {},
+                                            onScrollDelta = { dy ->
+                                                if (autoHideToolbar && !isHomePage && !findInPageOpen && !elementPickerState.active && !readerState.visible) {
+                                                    val hideThreshPx = (48f * densityPx).toInt()
+                                                    val showThreshPx = (24f * densityPx).toInt()
+                                                    val now = SystemClock.uptimeMillis()
+                                                    if (dy > 0) {
+                                                        scrollUpAccum = 0
+                                                        scrollDownAccum = (scrollDownAccum + dy).coerceAtMost(hideThreshPx * 2)
+                                                        if (!toolbarCollapsed && scrollDownAccum >= hideThreshPx && (now - lastToolbarToggleMs) >= 250L) {
+                                                            toolbarCollapsed = true
+                                                            lastToolbarToggleMs = now
+                                                            scrollDownAccum = 0
+                                                        }
+                                                    } else if (dy < 0) {
+                                                        scrollDownAccum = 0
+                                                        scrollUpAccum = (scrollUpAccum - dy).coerceAtMost(showThreshPx * 2)
+                                                        if (toolbarCollapsed && scrollUpAccum >= showThreshPx && (now - lastToolbarToggleMs) >= 250L) {
+                                                            toolbarCollapsed = false
+                                                            lastToolbarToggleMs = now
+                                                            scrollUpAccum = 0
+                                                        }
+                                                    }
+                                                }
+                                            },
                                             onPullProgress = { progress, active ->
+                                                if (active && toolbarCollapsed) {
+                                                    toolbarCollapsed = false
+                                                    scrollDownAccum = 0
+                                                }
                                                 pullState.progress = progress
                                                 pullState.active = active
                                             },
@@ -631,7 +689,7 @@ fun BrowserScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .collapseWithoutDisposal(hideBrowserChrome),
+                    .collapseWithoutDisposal(hideBrowserChrome || (toolbarCollapsed && autoHideToolbar && !isHomePage)),
             ) {
                 if (isTopAddressBar) {
                     TopModeBottomNavBar(
@@ -652,6 +710,7 @@ fun BrowserScreen(
                             onOpenTabsSheet()
                         },
                         onOpenMenu = { quickMenuOpen = true },
+                        onSwitchAdjacentTab = { delta -> viewModel.switchAdjacentTab(delta) },
                     )
                 } else {
                     OneHandedBottomDock(
@@ -673,9 +732,23 @@ fun BrowserScreen(
                             onOpenTabsSheet()
                         },
                         onOpenMenu = { quickMenuOpen = true },
+                        onSwitchAdjacentTab = { delta -> viewModel.switchAdjacentTab(delta) },
                     )
                 }
             }
+        }
+
+        if (elementPickerState.active && !isHomePage) {
+            ElementPickerBar(
+                state = elementPickerState,
+                onExpandParent = { viewModel.expandElementPickerParent() },
+                onConfirmBlock = { viewModel.confirmBlockPickedElement() },
+                onCancel = { viewModel.cancelElementPicker() },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+            )
         }
 
         // Full-Screen Focused Omnibox Overlay (mirrored for TOP / BOTTOM address bar)
@@ -690,11 +763,39 @@ fun BrowserScreen(
                 addressBarPosition = addressBarPosition,
                 searchEngine = searchEngine,
                 customSearchEngines = customSearchEngines,
+                onOpenQrScanner = {
+                    omniboxOpen = false
+                    qrScannerOpen = true
+                },
                 onDismiss = { omniboxOpen = false },
                 onSubmit = { query ->
                     omniboxOpen = false
                     viewModel.navigateTo(query)
                 },
+            )
+        }
+
+        ReaderModeOverlay(
+            state = readerState,
+            fontSizeSp = readerFontSizeSp,
+            lineHeightRatio = readerLineHeight,
+            theme = readerTheme,
+            onChangeFontSize = { viewModel.setReaderFontSize(it) },
+            onChangeLineHeight = { viewModel.setReaderLineHeight(it) },
+            onChangeTheme = { viewModel.setReaderTheme(it) },
+            onSelectChapter = { chIdx, blockIdx -> viewModel.selectReaderChapter(chIdx, blockIdx) },
+            onSaveProgress = { firstIdx -> viewModel.saveCurrentTxtProgress(firstIdx) },
+            onSearch = { q -> viewModel.searchInReader(q) },
+            onDismiss = { viewModel.closeReaderMode() },
+        )
+
+        if (qrScannerOpen) {
+            QrScannerOverlay(
+                onResult = { scanned ->
+                    qrScannerOpen = false
+                    viewModel.handleScannedQrResult(scanned)
+                },
+                onDismiss = { qrScannerOpen = false },
             )
         }
 
@@ -718,8 +819,47 @@ fun BrowserScreen(
                 webTextZoom = webTextZoom,
                 hasActiveDownloads = hasActiveDownloads,
                 onOpenFindInPage = { findInPageOpen = true },
+                onOpenQrScanner = { qrScannerOpen = true },
+                onOpenScreenshotSheet = { screenshotChoiceOpen = true },
                 onDismiss = { quickMenuOpen = false },
             )
+        }
+
+        if (screenshotChoiceOpen) {
+            KinoModalBottomSheet(
+                onDismiss = { screenshotChoiceOpen = false },
+                title = "网页截图",
+            ) { hide ->
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    KinoCard(modifier = Modifier.fillMaxWidth()) {
+                        KinoSettingRow(
+                            title = "截取当前屏幕",
+                            subtitle = "保存当前可见区域为高清 PNG",
+                            icon = KinoIcons.Screenshot,
+                            iconTint = colors.primary,
+                            iconBg = colors.primarySoft,
+                            showChevron = true,
+                            onClick = {
+                                hide()
+                                viewModel.captureCurrentPageScreenshot(fullPage = false)
+                            },
+                        )
+                        KinoDivider()
+                        KinoSettingRow(
+                            title = "整页长截图",
+                            subtitle = "自动滚动拼接完整网页图片",
+                            icon = KinoIcons.Gallery,
+                            iconTint = colors.mediaAccent,
+                            iconBg = colors.mediaAccentSoft,
+                            showChevron = true,
+                            onClick = {
+                                hide()
+                                viewModel.captureCurrentPageScreenshot(fullPage = true)
+                            },
+                        )
+                    }
+                }
+            }
         }
 
     // Add Custom Speed-Dial Shortcut Sheet
@@ -788,18 +928,23 @@ private fun FocusedOmniboxHost(
     addressBarPosition: AddressBarPosition,
     searchEngine: String,
     customSearchEngines: List<Pair<String, String>>,
+    onOpenQrScanner: () -> Unit,
     onDismiss: () -> Unit,
     onSubmit: (String) -> Unit,
 ) {
     val bookmarks by viewModel.bookmarks.collectAsState()
+    val searchSuggestionsEnabled by viewModel.searchSuggestionsEnabled.collectAsState()
     FocusedOmniboxOverlay(
         activeTab = activeTab,
         addressBarPosition = addressBarPosition,
         bookmarks = bookmarks,
         searchEngine = searchEngine,
         customSearchEngines = customSearchEngines,
+        searchSuggestionsEnabled = searchSuggestionsEnabled,
         onSelectSearchEngine = { viewModel.setSearchEngine(it) },
         suggest = { viewModel.suggestOmnibox(it) },
+        fetchRemoteSuggest = { q -> viewModel.fetchSearchSuggestions(q, activeTab.isIncognito) },
+        onOpenQrScanner = onOpenQrScanner,
         onDismiss = onDismiss,
         onSubmit = onSubmit,
     )
@@ -814,6 +959,8 @@ private fun QuickMenuSheetHost(
     webTextZoom: Int,
     hasActiveDownloads: Boolean,
     onOpenFindInPage: () -> Unit,
+    onOpenQrScanner: () -> Unit,
+    onOpenScreenshotSheet: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -829,6 +976,16 @@ private fun QuickMenuSheetHost(
         currentHost !in privacy.exemptHosts
     val isBookmarked = remember(activeTab.url, bookmarks) {
         BrowserRepository.isUrlBookmarked(activeTab.url, bookmarks)
+    }
+    var pendingTxtLaunch by remember { mutableStateOf(false) }
+    val localTxtLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        pendingTxtLaunch = false
+        if (uri != null) {
+            onDismiss()
+            viewModel.openLocalTxtUri(uri)
+        }
     }
 
     KinoModalBottomSheet(
@@ -1003,6 +1160,181 @@ private fun QuickMenuSheetHost(
                     }
                 }
             }
+        }
+
+        val toolActions = listOf(
+            QuickMenuItem(
+                label = "阅读模式",
+                icon = KinoIcons.ReaderMode,
+                iconTint = colors.primary,
+                iconBg = colors.primarySoft,
+                enabled = !isHomePage,
+            ) {
+                hide()
+                viewModel.openReaderMode()
+            },
+            QuickMenuItem(
+                label = "手选屏蔽",
+                icon = KinoIcons.ElementPicker,
+                iconTint = colors.error,
+                iconBg = colors.errorSoft,
+                enabled = !isHomePage,
+            ) {
+                hide()
+                viewModel.startElementPicker()
+            },
+            QuickMenuItem(
+                label = "扫一扫",
+                icon = KinoIcons.QrCodeScanner,
+                iconTint = colors.shield,
+                iconBg = colors.shieldSoft,
+            ) {
+                hide()
+                onOpenQrScanner()
+            },
+            QuickMenuItem(
+                label = "用户脚本",
+                icon = KinoIcons.Code,
+                iconTint = colors.mediaAccent,
+                iconBg = colors.mediaAccentSoft,
+            ) {
+                hide()
+                viewModel.navigateRoute(AppRoute.USERSCRIPTS)
+            },
+            QuickMenuItem(
+                label = "保存离线页",
+                icon = KinoIcons.SaveOffline,
+                iconTint = colors.primary,
+                iconBg = colors.primarySoft,
+                enabled = !isHomePage,
+            ) {
+                hide()
+                viewModel.saveCurrentPageOffline()
+            },
+            QuickMenuItem(
+                label = "网页截图",
+                icon = KinoIcons.Screenshot,
+                iconTint = colors.mediaAccent,
+                iconBg = colors.mediaAccentSoft,
+                enabled = !isHomePage,
+            ) {
+                hide()
+                onOpenScreenshotSheet()
+            },
+            QuickMenuItem(
+                label = "打印 / PDF",
+                icon = KinoIcons.Print,
+                iconTint = colors.warning,
+                iconBg = colors.warningSoft,
+                enabled = !isHomePage,
+            ) {
+                hide()
+                viewModel.printCurrentPage(context)
+            },
+            QuickMenuItem(
+                label = "添至桌面",
+                icon = KinoIcons.AddToHomeScreen,
+                iconTint = colors.shield,
+                iconBg = colors.shieldSoft,
+                enabled = !isHomePage,
+            ) {
+                hide()
+                viewModel.pinCurrentPageToHomeScreen(context)
+            },
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+        KinoCard(
+            modifier = Modifier.fillMaxWidth(),
+            containerColor = colors.surfaceSubtle,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                toolActions.chunked(4).forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        rowItems.forEach { item ->
+                            val badgeShape = RoundedCornerShape(13.dp)
+                            val resolvedBg = if (item.enabled) item.iconBg else colors.surfaceTrack
+                            val resolvedTint = if (item.enabled) item.iconTint else colors.textMuted.copy(alpha = 0.6f)
+                            val resolvedLabelColor = when {
+                                !item.enabled -> colors.textMuted.copy(alpha = 0.7f)
+                                item.active -> item.iconTint
+                                else -> colors.textPrimary
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable(enabled = item.enabled, onClick = item.onClick)
+                                    .padding(vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .clip(badgeShape)
+                                        .background(resolvedBg)
+                                        .then(
+                                            if (item.enabled) {
+                                                Modifier.border(
+                                                    width = 0.7.dp,
+                                                    color = item.iconTint.copy(alpha = 0.14f),
+                                                    shape = badgeShape,
+                                                )
+                                            } else Modifier,
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = item.icon,
+                                        contentDescription = item.label,
+                                        tint = resolvedTint,
+                                        modifier = Modifier.size(21.dp),
+                                    )
+                                }
+                                Text(
+                                    text = item.label,
+                                    color = resolvedLabelColor,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+        KinoCard(modifier = Modifier.fillMaxWidth()) {
+            KinoSettingRow(
+                title = "打开本地 TXT 阅读",
+                subtitle = "自动识别 UTF-8 / GBK，支持分章与搜索",
+                icon = KinoIcons.ReaderMode,
+                iconTint = colors.primary,
+                iconBg = colors.primarySoft,
+                showChevron = true,
+                onClick = {
+                    if (!pendingTxtLaunch) {
+                        pendingTxtLaunch = true
+                        runCatching {
+                            localTxtLauncher.launch(arrayOf("text/plain", "text/*"))
+                        }.onFailure {
+                            pendingTxtLaunch = false
+                            Toast.makeText(context, "未找到可用的文件选择器", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+            )
         }
 
         if (activeTab.canGoForward || currentHost.isNotBlank()) {
@@ -1215,6 +1547,119 @@ private fun QuickMenuSheetHost(
 }
 
 @Composable
+private fun ElementPickerBar(
+    state: ElementPickerState,
+    onExpandParent: () -> Unit,
+    onConfirmBlock: () -> Unit,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = KinoTheme.colors
+    val hasSelection = state.selectedSelector.isNotBlank()
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = colors.surfaceCard,
+        shadowElevation = 8.dp,
+        border = BorderStroke(0.8.dp, colors.borderHairline),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = KinoIcons.ElementPicker,
+                        contentDescription = null,
+                        tint = colors.error,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = if (hasSelection) {
+                            "已选中 ${state.tagName.ifBlank { "元素" }}（匹配 ${state.matchCount} 处）"
+                        } else {
+                            "请点击网页上要屏蔽的广告或浮窗"
+                        },
+                        color = colors.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                KinoIconButton(
+                    icon = KinoIcons.Close,
+                    contentDescription = "退出",
+                    tint = colors.textSecondary,
+                    visualSize = 28.dp,
+                    iconSize = 16.dp,
+                    onClick = onCancel,
+                )
+            }
+            if (hasSelection) {
+                Text(
+                    text = state.selectedSelector,
+                    color = colors.textMuted,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        onClick = onExpandParent,
+                        enabled = state.canExpandParent,
+                        shape = CircleShape,
+                        color = colors.surfaceSubtle,
+                        border = BorderStroke(0.6.dp, colors.borderHairline),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "扩大一层",
+                                color = if (state.canExpandParent) colors.textPrimary else colors.textMuted,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = onConfirmBlock,
+                        shape = CircleShape,
+                        color = colors.error,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "屏蔽该元素",
+                                color = Color.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun PullRefreshIndicatorOverlay(
     state: PullRefreshState,
     hidden: Boolean,
@@ -1222,9 +1667,11 @@ private fun PullRefreshIndicatorOverlay(
 ) {
     val pullActive = state.active
     val pullProgress = state.progress
-    if (!pullActive || pullProgress <= 0.05f || hidden) return
+    if (!pullActive || pullProgress <= 0.14f || hidden) return
     val colors = KinoTheme.colors
     val ready = pullProgress >= 1.0f
+    val enterAlpha = ((pullProgress - 0.14f) / 0.22f).coerceIn(0f, 1f)
+    val enterScale = 0.92f + 0.08f * enterAlpha
     Surface(
         shape = CircleShape,
         color = if (ready) colors.primary else colors.surfaceCard,
@@ -1234,7 +1681,12 @@ private fun PullRefreshIndicatorOverlay(
             color = if (ready) colors.primary else colors.borderHairline,
         ),
         modifier = modifier
-            .padding(top = (10f + pullProgress.coerceIn(0f, 1.3f) * 38f).dp),
+            .padding(top = (10f + pullProgress.coerceIn(0f, 1.3f) * 38f).dp)
+            .graphicsLayer {
+                alpha = enterAlpha
+                scaleX = enterScale
+                scaleY = enterScale
+            },
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
@@ -1250,7 +1702,7 @@ private fun PullRefreshIndicatorOverlay(
                     .graphicsLayer { rotationZ = pullProgress * 220f },
             )
             Text(
-                text = if (ready) "松手刷新" else "下拉刷新",
+                text = if (ready) "松开立即刷新" else "继续下拉刷新",
                 color = if (ready) Color.White else colors.textPrimary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -1585,11 +2037,18 @@ private fun TopAddressBar(
     activeTab: BrowserTab,
     isHomePage: Boolean,
     searchEngine: String,
+    tabCount: Int,
     onOpenOmnibox: () -> Unit,
     onOpenSiteInfo: () -> Unit,
     onReloadOrStop: () -> Unit,
+    onSwitchAdjacentTab: (Int) -> Boolean,
 ) {
     val colors = KinoTheme.colors
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current.density
+    var dragOffsetPx by remember { mutableFloatStateOf(0f) }
+    val latestTabCount by rememberUpdatedState(tabCount)
+    val latestSwitch by rememberUpdatedState(onSwitchAdjacentTab)
     val displayLabel = remember(activeTab.url, isHomePage) {
         if (isHomePage) {
             "搜索或输入网址"
@@ -1607,7 +2066,30 @@ private fun TopAddressBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.surfaceCard)
-            .windowInsetsPadding(WindowInsets.statusBarsIgnoringVisibility),
+            .windowInsetsPadding(WindowInsets.statusBarsIgnoringVisibility)
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onHorizontalDrag = { change, dragAmount ->
+                        if (latestTabCount <= 1) return@detectHorizontalDragGestures
+                        change.consume()
+                        dragOffsetPx = (dragOffsetPx + dragAmount * 0.45f).coerceIn(-96f * density, 96f * density)
+                    },
+                    onDragEnd = {
+                        val threshold = 54f * density
+                        when {
+                            dragOffsetPx < -threshold -> {
+                                if (latestSwitch(1)) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            dragOffsetPx > threshold -> {
+                                if (latestSwitch(-1)) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        }
+                        dragOffsetPx = 0f
+                    },
+                    onDragCancel = { dragOffsetPx = 0f },
+                )
+            }
+            .graphicsLayer { translationX = dragOffsetPx },
     ) {
         Box(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -1717,13 +2199,42 @@ private fun TopModeBottomNavBar(
     onGoHome: () -> Unit,
     onOpenTabs: () -> Unit,
     onOpenMenu: () -> Unit,
+    onSwitchAdjacentTab: (Int) -> Boolean,
 ) {
     val colors = KinoTheme.colors
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current.density
+    var dragOffsetPx by remember { mutableFloatStateOf(0f) }
+    val latestTabCount by rememberUpdatedState(tabCount)
+    val latestSwitch by rememberUpdatedState(onSwitchAdjacentTab)
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.surfaceCard)
-            .windowInsetsPadding(WindowInsets.navigationBarsIgnoringVisibility),
+            .windowInsetsPadding(WindowInsets.navigationBarsIgnoringVisibility)
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onHorizontalDrag = { change, dragAmount ->
+                        if (latestTabCount <= 1) return@detectHorizontalDragGestures
+                        change.consume()
+                        dragOffsetPx = (dragOffsetPx + dragAmount * 0.45f).coerceIn(-96f * density, 96f * density)
+                    },
+                    onDragEnd = {
+                        val threshold = 54f * density
+                        when {
+                            dragOffsetPx < -threshold -> {
+                                if (latestSwitch(1)) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            dragOffsetPx > threshold -> {
+                                if (latestSwitch(-1)) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        }
+                        dragOffsetPx = 0f
+                    },
+                    onDragCancel = { dragOffsetPx = 0f },
+                )
+            }
+            .graphicsLayer { translationX = dragOffsetPx },
     ) {
         Box(
             modifier = Modifier
@@ -1816,8 +2327,14 @@ private fun OneHandedBottomDock(
     onGoHome: () -> Unit,
     onOpenTabs: () -> Unit,
     onOpenMenu: () -> Unit,
+    onSwitchAdjacentTab: (Int) -> Boolean,
 ) {
     val colors = KinoTheme.colors
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current.density
+    var dragOffsetPx by remember { mutableFloatStateOf(0f) }
+    val latestTabCount by rememberUpdatedState(tabCount)
+    val latestSwitch by rememberUpdatedState(onSwitchAdjacentTab)
     val displayLabel = remember(activeTab.url, isHomePage) {
         if (isHomePage) "搜索或输入网址"
         else runCatching { Uri.parse(activeTab.url).host.orEmpty().removePrefix("www.") }
@@ -1829,7 +2346,30 @@ private fun OneHandedBottomDock(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.surfaceCard)
-            .windowInsetsPadding(WindowInsets.navigationBarsIgnoringVisibility),
+            .windowInsetsPadding(WindowInsets.navigationBarsIgnoringVisibility)
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onHorizontalDrag = { change, dragAmount ->
+                        if (latestTabCount <= 1) return@detectHorizontalDragGestures
+                        change.consume()
+                        dragOffsetPx = (dragOffsetPx + dragAmount * 0.45f).coerceIn(-96f * density, 96f * density)
+                    },
+                    onDragEnd = {
+                        val threshold = 54f * density
+                        when {
+                            dragOffsetPx < -threshold -> {
+                                if (latestSwitch(1)) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            dragOffsetPx > threshold -> {
+                                if (latestSwitch(-1)) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        }
+                        dragOffsetPx = 0f
+                    },
+                    onDragCancel = { dragOffsetPx = 0f },
+                )
+            }
+            .graphicsLayer { translationX = dragOffsetPx },
     ) {
         Box(modifier = Modifier.fillMaxWidth()) {
             // Visible 4dp loading progress overlaid on top edge without shifting bar height
@@ -2442,8 +2982,11 @@ private fun FocusedOmniboxOverlay(
     bookmarks: List<BookmarkItem>,
     searchEngine: String,
     customSearchEngines: List<Pair<String, String>>,
+    searchSuggestionsEnabled: Boolean,
     onSelectSearchEngine: (String) -> Unit,
     suggest: (String) -> List<OmniboxSuggestion>,
+    fetchRemoteSuggest: suspend (String) -> List<OmniboxSuggestion>,
+    onOpenQrScanner: () -> Unit,
     onDismiss: () -> Unit,
     onSubmit: (String) -> Unit,
 ) {
@@ -2495,13 +3038,27 @@ private fun FocusedOmniboxOverlay(
         }
     }
 
-    LaunchedEffect(textFieldState) {
+    LaunchedEffect(textFieldState, searchSuggestionsEnabled, activeTab.isIncognito) {
         snapshotFlow { textFieldState.text.toString() }.collectLatest { q ->
-            if (q.isBlank()) {
+            val trimmed = q.trim()
+            if (trimmed.isEmpty()) {
                 suggestions = emptyList()
             } else {
-                delay(90L)
-                suggestions = withContext(Dispatchers.Default) { suggest(q) }
+                delay(80L)
+                val local = withContext(Dispatchers.Default) { suggest(trimmed) }
+                suggestions = local
+                if (searchSuggestionsEnabled && !activeTab.isIncognito && trimmed.length >= 2) {
+                    delay(120L)
+                    val remote = fetchRemoteSuggest(trimmed)
+                    if (remote.isNotEmpty()) {
+                        val existingTitles = local.map { it.title.lowercase() }.toHashSet()
+                        val existingUrls = local.map { it.url.lowercase() }.toHashSet()
+                        val extra = remote.filter {
+                            it.title.lowercase() !in existingTitles && it.url.lowercase() !in existingUrls
+                        }
+                        suggestions = local + extra
+                    }
+                }
             }
         }
     }
@@ -2563,6 +3120,7 @@ private fun FocusedOmniboxOverlay(
                 onToggleEngineStrip = { engineStripVisible = !engineStripVisible },
                 onSelectSearchEngine = onSelectSearchEngine,
                 focusRequester = focusRequester,
+                onOpenQrScanner = onOpenQrScanner,
                 onDismiss = onDismiss,
                 onSubmit = onSubmit,
             )
@@ -2661,6 +3219,7 @@ private fun FocusedOmniboxOverlay(
                 onToggleEngineStrip = { engineStripVisible = !engineStripVisible },
                 onSelectSearchEngine = onSelectSearchEngine,
                 focusRequester = focusRequester,
+                onOpenQrScanner = onOpenQrScanner,
                 onDismiss = onDismiss,
                 onSubmit = onSubmit,
             )
@@ -2836,8 +3395,13 @@ private fun OmniboxSuggestionsCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                val leadingIcon = when {
+                    sug.isSearchSuggestion -> KinoIcons.Search
+                    sug.isBookmark -> Icons.Rounded.Bookmark
+                    else -> Icons.Rounded.History
+                }
                 Icon(
-                    imageVector = if (sug.isBookmark) Icons.Rounded.Bookmark else Icons.Rounded.History,
+                    imageVector = leadingIcon,
                     contentDescription = null,
                     tint = if (sug.isBookmark) colors.primary else colors.textMuted,
                     modifier = Modifier.size(18.dp),
@@ -2851,13 +3415,15 @@ private fun OmniboxSuggestionsCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = sug.url,
-                        color = colors.textMuted,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    if (!sug.isSearchSuggestion) {
+                        Text(
+                            text = sug.url,
+                            color = colors.textMuted,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 KinoIconButton(
                     icon = Icons.Rounded.NorthWest,
@@ -2882,6 +3448,7 @@ private fun OmniboxInputBar(
     onToggleEngineStrip: () -> Unit,
     onSelectSearchEngine: (String) -> Unit,
     focusRequester: FocusRequester,
+    onOpenQrScanner: () -> Unit,
     onDismiss: () -> Unit,
     onSubmit: (String) -> Unit,
 ) {
@@ -2904,6 +3471,7 @@ private fun OmniboxInputBar(
                     allEngines = allEngines,
                     onToggleEngineStrip = onToggleEngineStrip,
                     focusRequester = focusRequester,
+                    onOpenQrScanner = onOpenQrScanner,
                     onDismiss = onDismiss,
                     onSubmit = onSubmit,
                 )
@@ -2929,6 +3497,7 @@ private fun OmniboxInputBar(
                     allEngines = allEngines,
                     onToggleEngineStrip = onToggleEngineStrip,
                     focusRequester = focusRequester,
+                    onOpenQrScanner = onOpenQrScanner,
                     onDismiss = onDismiss,
                     onSubmit = onSubmit,
                 )
@@ -2993,6 +3562,7 @@ private fun OmniboxInputFieldRow(
     allEngines: List<Pair<String, String>>,
     onToggleEngineStrip: () -> Unit,
     focusRequester: FocusRequester,
+    onOpenQrScanner: () -> Unit,
     onDismiss: () -> Unit,
     onSubmit: (String) -> Unit,
 ) {
@@ -3086,6 +3656,21 @@ private fun OmniboxInputFieldRow(
                         contentDescription = "清除",
                         tint = colors.textMuted,
                         modifier = Modifier.size(16.dp),
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenQrScanner),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = KinoIcons.QrCodeScanner,
+                        contentDescription = "扫一扫",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }

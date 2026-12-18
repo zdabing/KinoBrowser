@@ -6,11 +6,15 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AddToHomeScreen
+import androidx.compose.material.icons.rounded.AdsClick
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Bookmarks
+import androidx.compose.material.icons.rounded.ChromeReaderMode
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Cookie
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -18,11 +22,14 @@ import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FindInPage
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.FlashlightOff
+import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.FormatSize
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Lock
@@ -31,8 +38,12 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.Screenshot
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
@@ -101,4 +112,15 @@ object KinoIcons {
     val Cookie: ImageVector get() = Icons.Rounded.Cookie
     val SystemUpdate: ImageVector get() = Icons.Rounded.SystemUpdate
     val Translate: ImageVector get() = Icons.Rounded.Translate
+    val QrCodeScanner: ImageVector get() = Icons.Rounded.QrCodeScanner
+    val ReaderMode: ImageVector get() = Icons.Rounded.ChromeReaderMode
+    val Code: ImageVector get() = Icons.Rounded.Code
+    val Print: ImageVector get() = Icons.Rounded.Print
+    val AddToHomeScreen: ImageVector get() = Icons.Rounded.AddToHomeScreen
+    val SaveOffline: ImageVector get() = Icons.Rounded.SaveAlt
+    val Screenshot: ImageVector get() = Icons.Rounded.Screenshot
+    val ElementPicker: ImageVector get() = Icons.Rounded.AdsClick
+    val FlashOn: ImageVector get() = Icons.Rounded.FlashlightOn
+    val FlashOff: ImageVector get() = Icons.Rounded.FlashlightOff
+    val Gallery: ImageVector get() = Icons.Rounded.Image
 }

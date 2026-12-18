@@ -372,4 +372,11 @@
         scanDom();
         scanCreatePlayerTokenSession();
     }, { once: true });
+    window.addEventListener('pageshow', function (ev) {
+        if (!ev || !ev.persisted) return;
+        seenUrls.clear();
+        lastSubtitleJson = '';
+        scanDom();
+        scanCreatePlayerTokenSession();
+    });
 })();

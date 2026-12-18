@@ -268,6 +268,7 @@ data class PrivacyShieldConfig(
     val adExemptHosts: List<String> = emptyList(),
     val popupExemptHosts: List<String> = emptyList(),
     val customAdRules: List<String> = emptyList(),
+    val customElementRules: Map<String, List<String>> = emptyMap(),
     val blockedAdsCount: Long = 0L,
     val blockedPopupsCount: Long = 0L,
     val blockedTrackersCount: Long = 0L,
@@ -284,6 +285,7 @@ data class OmniboxSuggestion(
     val title: String,
     val url: String,
     val isBookmark: Boolean,
+    val isSearchSuggestion: Boolean = false,
 )
 
 enum class AspectRatioMode(val label: String) {
@@ -342,7 +344,90 @@ enum class AppRoute {
     HISTORY,
     PRIVACY,
     SETTINGS,
+    USERSCRIPTS,
 }
+
+@Immutable
+@Serializable
+data class RecentlyClosedTab(
+    val id: String,
+    val title: String,
+    val url: String,
+    val closedAtMs: Long = System.currentTimeMillis(),
+)
+
+enum class ReaderTheme(val label: String) {
+    PAPER("纸白"),
+    SEPIA("护眼"),
+    DARK("深灰"),
+    AMOLED("纯黑"),
+}
+
+@Immutable
+data class ReaderBlock(
+    val type: String,
+    val text: String = "",
+    val src: String = "",
+)
+
+@Immutable
+data class ReaderChapterItem(
+    val index: Int,
+    val title: String,
+)
+
+@Immutable
+@Serializable
+data class LocalTxtProgress(
+    val bookKey: String,
+    val chapterIndex: Int = 0,
+    val firstVisibleItemIndex: Int = 0,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+)
+
+@Immutable
+data class ReaderModeState(
+    val visible: Boolean = false,
+    val loading: Boolean = false,
+    val title: String = "",
+    val byline: String = "",
+    val siteName: String = "",
+    val sourceUrl: String = "",
+    val blocks: List<ReaderBlock> = emptyList(),
+    val errorMessage: String? = null,
+    val isLocalTxt: Boolean = false,
+    val bookKey: String = "",
+    val charsetName: String = "",
+    val chapters: List<ReaderChapterItem> = emptyList(),
+    val currentChapterIndex: Int = 0,
+    val initialScrollBlockIndex: Int = 0,
+    val scrollNonce: Int = 0,
+)
+
+@Immutable
+data class ElementPickerState(
+    val active: Boolean = false,
+    val host: String = "",
+    val selectedSelector: String = "",
+    val tagName: String = "",
+    val matchCount: Int = 0,
+    val canExpandParent: Boolean = false,
+)
+
+@Immutable
+@Serializable
+data class UserScriptItem(
+    val id: String,
+    val name: String,
+    val version: String = "1.0",
+    val description: String = "",
+    val matches: List<String> = listOf("*://*/*"),
+    val excludes: List<String> = emptyList(),
+    val runAt: String = "document-end",
+    val enabled: Boolean = true,
+    val code: String = "",
+    val updatedAtMs: Long = System.currentTimeMillis(),
+)
 
 enum class PageTranslateMode {
     OFF,
@@ -378,4 +463,31 @@ data class PageTranslateState(
     val translatedBlocks: Int = 0,
     val totalBlocks: Int = 0,
     val errorMessage: String? = null,
+)
+
+@Serializable
+enum class FileDownloadStatus {
+    DOWNLOADING,
+    COMPLETED,
+    FAILED,
+    CANCELED,
+}
+
+@Immutable
+@Serializable
+data class GenericFileDownloadTask(
+    val id: String,
+    val fileName: String,
+    val url: String,
+    val pageUrl: String = "",
+    val mimeType: String = "",
+    val isApk: Boolean = false,
+    val localPath: String = "",
+    val publicPath: String = "",
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val speedBytesPerSec: Long = 0L,
+    val status: FileDownloadStatus = FileDownloadStatus.DOWNLOADING,
+    val errorMessage: String? = null,
+    val createdAtMs: Long = System.currentTimeMillis(),
 )

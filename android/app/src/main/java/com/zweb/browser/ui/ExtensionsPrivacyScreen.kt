@@ -68,6 +68,7 @@ fun PrivacyShieldScreen(
     val adblockUpdating by viewModel.adblockUpdating.collectAsState()
 
     var rulesSheetOpen by remember { mutableStateOf(false) }
+    var elementRulesSheetOpen by remember { mutableStateOf(false) }
     var advancedExpanded by remember { mutableStateOf(false) }
 
     val totalBlocked = privacy.blockedAdsCount + privacy.blockedTrackersCount + privacy.blockedPopupsCount
@@ -219,6 +220,18 @@ fun PrivacyShieldScreen(
                         iconBg = colors.warningSoft,
                         showChevron = true,
                         onClick = { rulesSheetOpen = true },
+                    )
+                    KinoDivider()
+                    val customElCount = privacy.customElementRules.values.sumOf { it.size }
+                    KinoSettingRow(
+                        title = "手选元素屏蔽规则",
+                        subtitle = if (customElCount > 0) "已为 ${privacy.customElementRules.size} 个站点标记 $customElCount 条元素" else "可在网页快捷菜单中点选广告元素屏蔽",
+                        icon = KinoIcons.ElementPicker,
+                        iconTint = colors.error,
+                        iconBg = colors.errorSoft,
+                        valueText = "$customElCount 条",
+                        showChevron = true,
+                        onClick = { elementRulesSheetOpen = true },
                     )
                     KinoDivider()
                     val advancedEnabledCount = listOf(
@@ -409,6 +422,66 @@ fun PrivacyShieldScreen(
                                 ) {
                                     Text(rule, color = colors.textPrimary, fontSize = 12.sp)
                                     Icon(KinoIcons.Close, contentDescription = "移除", tint = colors.textMuted, modifier = Modifier.size(13.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (elementRulesSheetOpen) {
+        KinoModalBottomSheet(
+            onDismiss = { elementRulesSheetOpen = false },
+            title = "手选元素屏蔽规则",
+        ) { _ ->
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (privacy.customElementRules.isEmpty()) {
+                    Text(
+                        text = "暂无手选屏蔽规则。浏览网页时点击「更多 -> 手选屏蔽」即可点选要隐藏的页面元素。",
+                        color = colors.textSecondary,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                    )
+                } else {
+                    privacy.customElementRules.forEach { (host, selectors) ->
+                        KinoCard(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = host,
+                                    color = colors.textPrimary,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                selectors.forEach { sel ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = sel,
+                                            color = colors.textMuted,
+                                            fontSize = 11.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                        )
+                                        KinoIconButton(
+                                            icon = KinoIcons.Close,
+                                            contentDescription = "删除规则",
+                                            tint = colors.error,
+                                            visualSize = 28.dp,
+                                            iconSize = 15.dp,
+                                            onClick = { viewModel.removeCustomElementRule(host, sel) },
+                                        )
+                                    }
                                 }
                             }
                         }

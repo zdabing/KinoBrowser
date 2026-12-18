@@ -1,12 +1,15 @@
 package com.zweb.browser.engine
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import android.view.View
 import com.zweb.browser.browser.SnifferCallbacks
 import com.zweb.browser.model.PageTranslateMode
 import com.zweb.browser.model.PrivacyShieldConfig
+import com.zweb.browser.model.ReaderModeState
 import com.zweb.browser.model.TranslateTargetLang
+import com.zweb.browser.model.UserScriptItem
 
 interface BrowserEngineAdapter {
     val engineName: String
@@ -33,6 +36,7 @@ interface BrowserEngineAdapter {
     fun applyPrivacyConfig(config: PrivacyShieldConfig)
     fun setWebDarkMode(enabled: Boolean) {}
     fun setWebTextZoom(percent: Int) {}
+    fun setPullToRefreshEnabled(enabled: Boolean) {}
     fun setDesktopModeHosts(hosts: Set<String>) {}
     fun setDesktopMode(tabId: String, enabled: Boolean)
     fun respondJsDialog(confirm: Boolean, promptValue: String?, suppressFuture: Boolean) {}
@@ -64,6 +68,20 @@ interface BrowserEngineAdapter {
         mode: PageTranslateMode,
         targetLang: TranslateTargetLang,
     ) {}
+    fun setUserScripts(scripts: List<UserScriptItem>) {}
+    fun setUserScriptStorage(
+        getter: (String, String) -> String?,
+        setter: (String, String, String) -> Unit,
+        deleter: (String, String) -> Unit,
+    ) {}
+    fun extractReaderMode(tabId: String, onResult: (ReaderModeState) -> Unit) {
+        onResult(ReaderModeState(visible = false, errorMessage = "当前页面暂不支持阅读模式"))
+    }
+    fun setElementPickerActive(tabId: String, active: Boolean) {}
+    fun expandElementPickerParent(tabId: String) {}
+    fun printCurrentPage(context: Context, tabId: String, jobName: String): Boolean = false
+    fun saveWebArchive(tabId: String, targetPath: String, onDone: (String?) -> Unit) { onDone(null) }
+    fun captureWebScreenshot(tabId: String, fullPage: Boolean, onDone: (Bitmap?) -> Unit) { onDone(null) }
     fun releaseAll()
 }
 

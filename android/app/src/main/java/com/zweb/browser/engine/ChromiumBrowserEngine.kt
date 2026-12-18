@@ -1,10 +1,15 @@
 package com.zweb.browser.engine
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.print.PrintAttributes
+import android.print.PrintManager
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -16,7 +21,9 @@ import com.zweb.browser.browser.SnifferCallbacks
 import com.zweb.browser.browser.ZWebViewController
 import com.zweb.browser.model.PageTranslateMode
 import com.zweb.browser.model.PrivacyShieldConfig
+import com.zweb.browser.model.ReaderModeState
 import com.zweb.browser.model.TranslateTargetLang
+import com.zweb.browser.model.UserScriptItem
 import com.zweb.browser.network.CronetHttpClient
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -51,13 +58,11 @@ class ChromiumBrowserEngine(
 
     private class PullAwareWebView(
         context: Context,
-        private val onScrolledOutOfTopPull: () -> Unit,
+        private val onOverScrollUpdate: (Int, Boolean) -> Unit,
     ) : WebView(context) {
         override fun onOverScrolled(scrollX: Int, scrollY: Int, clampedX: Boolean, clampedY: Boolean) {
             super.onOverScrolled(scrollX, scrollY, clampedX, clampedY)
-            if (scrollY > 0 || !clampedY) {
-                onScrolledOutOfTopPull()
-            }
+            onOverScrollUpdate(scrollY, clampedY)
         }
     }
 
@@ -65,9 +70,14 @@ class ChromiumBrowserEngine(
     private val webViews = ConcurrentHashMap<String, WebView>()
     private val tabCallbacks = ConcurrentHashMap<String, TabCallbacks>()
     private val pendingUrls = ConcurrentHashMap<String, String>()
+    private val fullscreenTabs = ConcurrentHashMap.newKeySet<String>()
+    private val activeScreenshotTabs = ConcurrentHashMap.newKeySet<String>()
+    private val pullCancelHooks = ConcurrentHashMap<String, () -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var currentActiveTabId: String? = null
+    @Volatile
+    private var pullToRefreshEnabled: Boolean = true
 
     override fun createBrowserSurfaceView(
         context: Context,
@@ -86,93 +96,81 @@ class ChromiumBrowserEngine(
         }
 
         val wv = webViews.getOrPut(tabId) {
-            val density = context.resources.displayMetrics.density
-            val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat().coerceAtLeast(16f * density)
-            val triggerPx = 110f * density
-            val topEdgeExclusionPx = 28f * density
-            var downX = 0f
-            var downY = 0f
-            var pullEligible = false
-            var pullActive = false
-            var lastPullProgress = 0f
-            var lastEmittedProgress = 0f
-
-            fun cancelActivePull() {
-                if (pullActive) {
+            val pullTracker = PullRefreshGestureTracker(
+                density = context.resources.displayMetrics.density,
+                scaledTouchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat(),
+            )
+            pullCancelHooks[tabId] = {
+                if (pullTracker.cancel()) {
                     cbHolder.onPullProgress(0f, false)
                 }
-                pullEligible = false
-                pullActive = false
-                lastPullProgress = 0f
-                lastEmittedProgress = 0f
             }
 
-            PullAwareWebView(context) { cancelActivePull() }.apply {
+            PullAwareWebView(context) { scrollY, clampedY ->
+                if (pullTracker.onOverScrolled(scrollY, clampedY)) {
+                    cbHolder.onPullProgress(0f, false)
+                }
+            }.apply {
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 )
                 controller.configureWebView(tabId, this, isIncognito)
                 setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
-                    if (scrollY > 4) cancelActivePull()
+                    if (pullTracker.onScrollChanged(scrollY, SystemClock.uptimeMillis())) {
+                        cbHolder.onPullProgress(0f, false)
+                    }
                     cbHolder.onScrollDelta(scrollY - oldScrollY)
                 }
 
                 setOnTouchListener { view, ev ->
                     when (ev.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
-                            downX = ev.x
-                            downY = ev.y
-                            pullEligible = view.scrollY <= 2 &&
-                                url != "about:blank" &&
-                                ev.pointerCount == 1 &&
-                                downY > topEdgeExclusionPx
-                            pullActive = false
-                            lastPullProgress = 0f
-                            lastEmittedProgress = 0f
+                            pullTracker.onTouchDown(
+                                x = ev.x,
+                                y = ev.y,
+                                viewWidth = view.width,
+                                viewHeight = view.height,
+                                scrollY = view.scrollY,
+                                canScrollUp = view.canScrollVertically(-1),
+                                pointerCount = ev.pointerCount,
+                                uptimeMs = SystemClock.uptimeMillis(),
+                                enabled = pullToRefreshEnabled,
+                                blockedContext = url.isNullOrBlank() ||
+                                    url == "about:blank" ||
+                                    fullscreenTabs.contains(tabId),
+                            )
                         }
                         MotionEvent.ACTION_POINTER_DOWN -> {
-                            cancelActivePull()
+                            if (pullTracker.onPointerDown()) {
+                                cbHolder.onPullProgress(0f, false)
+                            }
                         }
                         MotionEvent.ACTION_MOVE -> {
-                            if (ev.pointerCount > 1 || view.scrollY > 4) {
-                                cancelActivePull()
-                            } else if (pullEligible) {
-                                val dx = ev.x - downX
-                                val dy = ev.y - downY
-                                if (!pullActive) {
-                                    if (dy < -12f || kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.15f) {
-                                        pullEligible = false
-                                    } else if (dy > touchSlop && dy > kotlin.math.abs(dx) * 1.4f) {
-                                        pullActive = true
-                                    }
-                                }
-                                if (pullActive) {
-                                    val rawPull = (dy - touchSlop).coerceAtLeast(0f)
-                                    val damped = if (rawPull <= triggerPx) {
-                                        rawPull / triggerPx
-                                    } else {
-                                        1f + ((rawPull - triggerPx) / (triggerPx * 3f)).coerceAtMost(0.32f)
-                                    }
-                                    lastPullProgress = damped
-                                    if (rawPull <= 0f) {
-                                        cancelActivePull()
-                                    } else {
-                                        val crossedReady = (damped >= 1.0f) != (lastEmittedProgress >= 1.0f)
-                                        if (crossedReady || kotlin.math.abs(damped - lastEmittedProgress) >= 0.045f || lastEmittedProgress == 0f) {
-                                            lastEmittedProgress = damped
-                                            cbHolder.onPullProgress(damped, true)
-                                        }
-                                    }
-                                }
+                            val res = pullTracker.onTouchMove(
+                                x = ev.x,
+                                y = ev.y,
+                                scrollY = view.scrollY,
+                                canScrollUp = view.canScrollVertically(-1),
+                                pointerCount = ev.pointerCount,
+                                uptimeMs = SystemClock.uptimeMillis(),
+                            )
+                            if (res.emitUpdate) {
+                                cbHolder.onPullProgress(res.progress, res.active)
+                            }
+                            if (res.triggerReadyHaptic) {
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             }
                         }
                         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                            val shouldRefresh = pullActive &&
-                                ev.actionMasked == MotionEvent.ACTION_UP &&
-                                lastPullProgress >= 1.0f
-                            cancelActivePull()
-                            if (shouldRefresh) {
+                            val up = pullTracker.onTouchUp(
+                                isCancel = ev.actionMasked == MotionEvent.ACTION_CANCEL,
+                                scrollY = view.scrollY,
+                            )
+                            if (up.resetUi) {
+                                cbHolder.onPullProgress(0f, false)
+                            }
+                            if (up.shouldRefresh) {
                                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 cbHolder.onPullRefreshTriggered()
                             }
@@ -267,6 +265,15 @@ class ChromiumBrowserEngine(
         controller.setWebTextZoom(percent)
     }
 
+    override fun setPullToRefreshEnabled(enabled: Boolean) {
+        pullToRefreshEnabled = enabled
+        if (!enabled) {
+            mainHandler.post {
+                pullCancelHooks.values.forEach { it() }
+            }
+        }
+    }
+
     override fun setDesktopModeHosts(hosts: Set<String>) {
         controller.setDesktopModeHosts(hosts)
     }
@@ -336,6 +343,9 @@ class ChromiumBrowserEngine(
         val removed = webViews.remove(tabId)
         tabCallbacks.remove(tabId)
         pendingUrls.remove(tabId)
+        pullCancelHooks.remove(tabId)
+        fullscreenTabs.remove(tabId)
+        activeScreenshotTabs.remove(tabId)
         if (removed != null) {
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 (removed.parent as? ViewGroup)?.removeView(removed)
@@ -356,8 +366,16 @@ class ChromiumBrowserEngine(
     }
 
     override fun setFullscreenSurface(tabId: String, active: Boolean) {
+        if (active) {
+            fullscreenTabs.add(tabId)
+        } else {
+            fullscreenTabs.remove(tabId)
+        }
         val bgColor = if (active) Color.BLACK else Color.WHITE
         mainHandler.post {
+            if (active) {
+                pullCancelHooks[tabId]?.invoke()
+            }
             webViews[tabId]?.setBackgroundColor(bgColor)
         }
     }
@@ -441,10 +459,153 @@ class ChromiumBrowserEngine(
         controller.controlPageTranslate(tabId, action, mode, targetLang)
     }
 
+    override fun setUserScripts(scripts: List<UserScriptItem>) {
+        controller.setUserScripts(scripts)
+    }
+
+    override fun setUserScriptStorage(
+        getter: (String, String) -> String?,
+        setter: (String, String, String) -> Unit,
+        deleter: (String, String) -> Unit,
+    ) {
+        controller.setUserScriptStorage(getter, setter, deleter)
+    }
+
+    override fun extractReaderMode(tabId: String, onResult: (ReaderModeState) -> Unit) {
+        controller.extractReaderMode(tabId, onResult)
+    }
+
+    override fun setElementPickerActive(tabId: String, active: Boolean) {
+        controller.setElementPickerActive(tabId, active)
+    }
+
+    override fun expandElementPickerParent(tabId: String) {
+        controller.expandElementPickerParent(tabId)
+    }
+
+    override fun printCurrentPage(context: Context, tabId: String, jobName: String): Boolean {
+        val wv = webViews[tabId] ?: return false
+        val pm = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return false
+        val safeName = jobName.ifBlank { "KinoBrowser" }.take(80)
+        return runCatching {
+            val adapter = wv.createPrintDocumentAdapter(safeName)
+            pm.print(safeName, adapter, PrintAttributes.Builder().build())
+            true
+        }.getOrDefault(false)
+    }
+
+    override fun saveWebArchive(tabId: String, targetPath: String, onDone: (String?) -> Unit) {
+        val wv = webViews[tabId]
+        if (wv == null) {
+            mainHandler.post { onDone(null) }
+            return
+        }
+        mainHandler.post {
+            runCatching {
+                wv.saveWebArchive(targetPath, false) { saved ->
+                    onDone(saved)
+                }
+            }.onFailure {
+                onDone(null)
+            }
+        }
+    }
+
+    override fun captureWebScreenshot(tabId: String, fullPage: Boolean, onDone: (Bitmap?) -> Unit) {
+        if (!activeScreenshotTabs.add(tabId)) {
+            mainHandler.post { onDone(null) }
+            return
+        }
+        var finished = false
+        fun finish(bmp: Bitmap?) {
+            if (finished) return
+            finished = true
+            activeScreenshotTabs.remove(tabId)
+            onDone(bmp)
+        }
+        val wv = webViews[tabId]
+        if (wv == null) {
+            mainHandler.post { finish(null) }
+            return
+        }
+        mainHandler.post {
+            val w = wv.width
+            val h = wv.height
+            if (w <= 0 || h <= 0 || webViews[tabId] !== wv) {
+                finish(null)
+                return@post
+            }
+            if (!fullPage) {
+                val bmp = runCatching {
+                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { canvasBmp ->
+                        val c = Canvas(canvasBmp)
+                        c.translate(-wv.scrollX.toFloat(), -wv.scrollY.toFloat())
+                        wv.draw(c)
+                    }
+                }.getOrNull()
+                finish(bmp)
+                return@post
+            }
+
+            @Suppress("DEPRECATION")
+            val contentPx = (wv.contentHeight * wv.scale).toInt().coerceAtLeast(h)
+            val totalHeight = minOf(contentPx, 12_000)
+            val stitched = runCatching { Bitmap.createBitmap(w, totalHeight, Bitmap.Config.ARGB_8888) }.getOrNull()
+            if (stitched == null) {
+                finish(null)
+                return@post
+            }
+            val origX = wv.scrollX
+            val origY = wv.scrollY
+            val canvas = Canvas(stitched)
+
+            fun captureSlice(offsetY: Int) {
+                if (webViews[tabId] !== wv) {
+                    runCatching { stitched.recycle() }
+                    finish(null)
+                    return
+                }
+                if (offsetY >= totalHeight) {
+                    runCatching { wv.scrollTo(origX, origY) }
+                    finish(stitched)
+                    return
+                }
+                val maxScrollY = (contentPx - h).coerceAtLeast(0)
+                val scrollTarget = minOf(offsetY, maxScrollY)
+                wv.scrollTo(origX, scrollTarget)
+                mainHandler.postDelayed({
+                    if (webViews[tabId] !== wv) {
+                        runCatching { stitched.recycle() }
+                        finish(null)
+                        return@postDelayed
+                    }
+                    runCatching {
+                        canvas.save()
+                        canvas.clipRect(0f, offsetY.toFloat(), w.toFloat(), minOf(offsetY + h, totalHeight).toFloat())
+                        canvas.translate(-origX.toFloat(), 0f)
+                        wv.draw(canvas)
+                        canvas.restore()
+                    }
+                    val nextY = offsetY + h
+                    if (nextY >= totalHeight || scrollTarget >= maxScrollY && offsetY + h >= totalHeight) {
+                        runCatching { wv.scrollTo(origX, origY) }
+                        finish(stitched)
+                    } else {
+                        captureSlice(nextY)
+                    }
+                }, 75L)
+            }
+            captureSlice(0)
+        }
+    }
+
     override fun releaseAll() {
         webViews.clear()
         tabCallbacks.clear()
         pendingUrls.clear()
+        pullCancelHooks.clear()
+        fullscreenTabs.clear()
+        activeScreenshotTabs.clear()
         controller.destroyAll()
     }
 }

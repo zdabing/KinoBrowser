@@ -7,6 +7,9 @@ import android.net.Uri
 import android.os.Build
 import android.util.Log
 import android.view.View
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
@@ -19,11 +22,15 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MimeTypes
 import com.zweb.browser.BuildConfig
+import com.zweb.browser.R
 import com.zweb.browser.bridge.CoreBridge
 import com.zweb.browser.browser.AdBlockFilter
+import com.zweb.browser.browser.LocalTxtReaderEngine
 import com.zweb.browser.browser.MediaProbePipeline
 import com.zweb.browser.browser.MediaSniffRules
+import com.zweb.browser.browser.SearchSuggestionClient
 import com.zweb.browser.browser.SnifferCallbacks
+import com.zweb.browser.browser.UserScriptEngine
 import com.zweb.browser.data.BrowserRepository
 import com.zweb.browser.engine.BrowserEngineAdapter
 import com.zweb.browser.engine.BrowserEngineFactory
@@ -37,6 +44,7 @@ import com.zweb.browser.model.BookmarkItem
 import com.zweb.browser.model.BrowserTab
 import com.zweb.browser.model.ClosedTabUndo
 import com.zweb.browser.model.DetectedMedia
+import com.zweb.browser.model.ElementPickerState
 import com.zweb.browser.model.ExternalSchemePrompt
 import com.zweb.browser.model.FileChooserPrompt
 import com.zweb.browser.model.FindInPageState
@@ -52,11 +60,16 @@ import com.zweb.browser.model.PageTranslateState
 import com.zweb.browser.model.PendingRedirectPrompt
 import com.zweb.browser.model.PrivacyShieldConfig
 import com.zweb.browser.model.QualityOption
+import com.zweb.browser.model.ReaderChapterItem
+import com.zweb.browser.model.ReaderModeState
+import com.zweb.browser.model.ReaderTheme
+import com.zweb.browser.model.RecentlyClosedTab
 import com.zweb.browser.model.RemoteDownloaderConfig
 import com.zweb.browser.model.RemoteDownloaderType
 import com.zweb.browser.model.SubtitleOption
 import com.zweb.browser.model.SubtitleStyleConfig
 import com.zweb.browser.model.TranslateTargetLang
+import com.zweb.browser.model.UserScriptItem
 import com.zweb.browser.model.WebContextMenuTarget
 import com.zweb.browser.model.WebPageError
 import com.zweb.browser.model.WebPermissionPrompt
@@ -66,6 +79,7 @@ import com.zweb.browser.player.DlnaDevice
 import com.zweb.browser.proxy.LocalMediaProxy
 import com.zweb.browser.proxy.MseRecordingState
 import com.zweb.browser.proxy.MseStreamRecorder
+import com.zweb.browser.service.GenericFileDownloadManager
 import com.zweb.browser.service.MediaDownloadService
 import com.zweb.browser.service.MediaExportHelper
 import com.zweb.browser.service.MediaPlaybackService
@@ -189,6 +203,34 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _swipeGesturesEnabled = MutableStateFlow(true)
     val swipeGesturesEnabled: StateFlow<Boolean> = _swipeGesturesEnabled.asStateFlow()
 
+    private val _pullToRefreshEnabled = MutableStateFlow(true)
+    val pullToRefreshEnabled: StateFlow<Boolean> = _pullToRefreshEnabled.asStateFlow()
+
+    private val _autoHideToolbar = MutableStateFlow(true)
+    val autoHideToolbar: StateFlow<Boolean> = _autoHideToolbar.asStateFlow()
+
+    private val _searchSuggestionsEnabled = MutableStateFlow(true)
+    val searchSuggestionsEnabled: StateFlow<Boolean> = _searchSuggestionsEnabled.asStateFlow()
+
+    private val _readerFontSizeSp = MutableStateFlow(18f)
+    val readerFontSizeSp: StateFlow<Float> = _readerFontSizeSp.asStateFlow()
+
+    private val _readerLineHeight = MutableStateFlow(1.75f)
+    val readerLineHeight: StateFlow<Float> = _readerLineHeight.asStateFlow()
+
+    private val _readerTheme = MutableStateFlow(ReaderTheme.PAPER)
+    val readerTheme: StateFlow<ReaderTheme> = _readerTheme.asStateFlow()
+
+    private val _readerModeState = MutableStateFlow(ReaderModeState())
+    val readerModeState: StateFlow<ReaderModeState> = _readerModeState.asStateFlow()
+
+    @Volatile
+    private var activeTxtBook: LocalTxtReaderEngine.TxtBook? = null
+    private val readerChapterSeq = AtomicInteger(0)
+
+    private val _elementPickerState = MutableStateFlow(ElementPickerState())
+    val elementPickerState: StateFlow<ElementPickerState> = _elementPickerState.asStateFlow()
+
     private val _longPressSpeed = MutableStateFlow(2.0f)
     val longPressSpeed: StateFlow<Float> = _longPressSpeed.asStateFlow()
 
@@ -304,6 +346,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val bookmarks: StateFlow<List<BookmarkItem>> = repository.bookmarks
     val history: StateFlow<List<HistoryEntry>> = repository.history
     val privacyConfig: StateFlow<PrivacyShieldConfig> = repository.privacyConfig
+    val recentlyClosedTabs: StateFlow<List<RecentlyClosedTab>> = repository.recentlyClosedTabs
+    val userScripts: StateFlow<List<UserScriptItem>> = repository.userScripts
     val mseRecording: StateFlow<MseRecordingState> = MseStreamRecorder.state
 
     val playerController = CinemaPlayerController(appContext, viewModelScope)
@@ -752,6 +796,25 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             if (!cur.barVisible) return
             _pageTranslateState.value = state.copy(barVisible = true)
         }
+
+        override fun onElementPicked(
+            tabId: String,
+            host: String,
+            selector: String,
+            tagName: String,
+            matchCount: Int,
+            canExpandParent: Boolean,
+        ) {
+            if (currentTab().id != tabId || !_elementPickerState.value.active) return
+            _elementPickerState.value = ElementPickerState(
+                active = true,
+                host = host,
+                selectedSelector = selector,
+                tagName = tagName,
+                matchCount = matchCount,
+                canExpandParent = canExpandParent,
+            )
+        }
     }
 
     private val engineAdapter: BrowserEngineAdapter = BrowserEngineFactory.create(
@@ -790,6 +853,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         loadPreferences()
+        engineAdapter.setUserScriptStorage(
+            getter = { sid, key -> repository.getUserScriptValue(sid, key) },
+            setter = { sid, key, valueJson -> repository.setUserScriptValue(sid, key, valueJson) },
+            deleter = { sid, key -> repository.deleteUserScriptValue(sid, key) },
+        )
+        viewModelScope.launch {
+            repository.userScripts.collect { scripts ->
+                engineAdapter.setUserScripts(scripts)
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { engineAdapter.preloadAssets() }
         }
@@ -816,6 +889,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             runCatching {
                 val dbDir = File(appContext.filesDir, "downloads_db").apply { mkdirs() }
                 CoreBridge.initStorage(dbDir.absolutePath)
+                GenericFileDownloadManager.init(appContext)
                 MediaDownloadService.refreshNow(appContext)
                 MediaDownloadService.resumePendingMuxesIfNeeded(appContext)
                 MseStreamRecorder.cleanupStaleRecordings(appContext)
@@ -870,6 +944,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 val search = prefs[KEY_SEARCH] ?: "https://www.google.com/search?q=%s"
                 val concurrency = prefs[KEY_CONCURRENCY] ?: 8
                 val swipe = prefs[KEY_SWIPE_GESTURES] ?: true
+                val pullToRefresh = prefs[KEY_PULL_TO_REFRESH] ?: true
+                val autoHide = prefs[KEY_AUTO_HIDE_TOOLBAR] ?: true
+                val searchSuggest = prefs[KEY_SEARCH_SUGGESTIONS] ?: true
+                val readerSize = (prefs[KEY_READER_FONT_SIZE] ?: 18f).coerceIn(14f, 26f)
+                val readerLH = (prefs[KEY_READER_LINE_HEIGHT] ?: 1.75f).coerceIn(1.35f, 2.2f)
+                val readerThemeVal = prefs[KEY_READER_THEME]?.let {
+                    runCatching { ReaderTheme.valueOf(it) }.getOrNull()
+                } ?: ReaderTheme.PAPER
                 val longSpeed = prefs[KEY_LONG_PRESS_SPEED] ?: 2.0f
                 val mediaPanel = prefs[KEY_ENABLE_MEDIA_PANEL] ?: true
                 val mediaPos = prefs[KEY_MEDIA_PANEL_POS]?.let { runCatching { MediaPanelPosition.valueOf(it) }.getOrNull() }
@@ -902,6 +984,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 _searchEngine.value = search
                 _downloadConcurrency.value = concurrency
                 _swipeGesturesEnabled.value = swipe
+                _pullToRefreshEnabled.value = pullToRefresh
+                _autoHideToolbar.value = autoHide
+                _searchSuggestionsEnabled.value = searchSuggest
+                _readerFontSizeSp.value = readerSize
+                _readerLineHeight.value = readerLH
+                _readerTheme.value = readerThemeVal
                 _longPressSpeed.value = longSpeed
                 _enableMediaPanel.value = mediaPanel
                 _mediaPanelPosition.value = mediaPos
@@ -924,6 +1012,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 engineAdapter.setWebTextZoom(webZoom)
                 engineAdapter.setDesktopModeHosts(desktopHosts)
                 engineAdapter.setWebDarkMode(resolvedAppDarkTheme && webDark)
+                engineAdapter.setPullToRefreshEnabled(pullToRefresh)
                 refreshActiveTabDesktopMode()
                 playerController.applyGesturePreferences(swipe, longSpeed)
                 playerController.applySubtitleStyle(
@@ -1205,6 +1294,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val removedIds = toRemove.map { it.id }.toSet()
         _committedTabIds.update { it - removedIds }
         toRemove.forEach {
+            if (!it.isIncognito && it.url != "about:blank") {
+                repository.recordRecentlyClosed(it.title, it.url)
+            }
             TabThumbnailStore.remove(it.id)
             engineAdapter.destroyTab(it.id)
         }
@@ -1464,6 +1556,51 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setPullToRefreshEnabled(enabled: Boolean) {
+        _pullToRefreshEnabled.value = enabled
+        engineAdapter.setPullToRefreshEnabled(enabled)
+        viewModelScope.launch {
+            appContext.settingsDataStore.edit { it[KEY_PULL_TO_REFRESH] = enabled }
+        }
+    }
+
+    fun setAutoHideToolbar(enabled: Boolean) {
+        _autoHideToolbar.value = enabled
+        viewModelScope.launch {
+            appContext.settingsDataStore.edit { it[KEY_AUTO_HIDE_TOOLBAR] = enabled }
+        }
+    }
+
+    fun setSearchSuggestionsEnabled(enabled: Boolean) {
+        _searchSuggestionsEnabled.value = enabled
+        viewModelScope.launch {
+            appContext.settingsDataStore.edit { it[KEY_SEARCH_SUGGESTIONS] = enabled }
+        }
+    }
+
+    fun setReaderFontSize(sizeSp: Float) {
+        val clamped = sizeSp.coerceIn(14f, 26f)
+        _readerFontSizeSp.value = clamped
+        viewModelScope.launch {
+            appContext.settingsDataStore.edit { it[KEY_READER_FONT_SIZE] = clamped }
+        }
+    }
+
+    fun setReaderLineHeight(ratio: Float) {
+        val clamped = ratio.coerceIn(1.35f, 2.2f)
+        _readerLineHeight.value = clamped
+        viewModelScope.launch {
+            appContext.settingsDataStore.edit { it[KEY_READER_LINE_HEIGHT] = clamped }
+        }
+    }
+
+    fun setReaderTheme(theme: ReaderTheme) {
+        _readerTheme.value = theme
+        viewModelScope.launch {
+            appContext.settingsDataStore.edit { it[KEY_READER_THEME] = theme.name }
+        }
+    }
+
     fun setLongPressSpeed(speed: Float) {
         _longPressSpeed.value = speed
         playerController.applyGesturePreferences(_swipeGesturesEnabled.value, speed)
@@ -1581,6 +1718,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun suggestOmnibox(query: String): List<OmniboxSuggestion> = repository.suggestOmnibox(query)
 
+    suspend fun fetchSearchSuggestions(query: String, isIncognito: Boolean): List<OmniboxSuggestion> {
+        if (isIncognito || !_searchSuggestionsEnabled.value) return emptyList()
+        val remote = SearchSuggestionClient.fetchSuggestions(
+            query = query,
+            searchEngineTemplate = _searchEngine.value,
+            limit = 5,
+        )
+        return remote.map { text ->
+            OmniboxSuggestion(
+                title = text,
+                url = text,
+                isBookmark = false,
+                isSearchSuggestion = true,
+            )
+        }
+    }
+
     fun updatePrivacyConfig(transform: (PrivacyShieldConfig) -> PrivacyShieldConfig) {
         val next = repository.updatePrivacy(transform)
         engineAdapter.applyPrivacyConfig(next)
@@ -1652,6 +1806,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val tab = currentTab()
         _liveVideoState.value = ActivePageVideoState()
         _downloaderMedia.value = null
+        activeTxtBook = null
+        _readerModeState.value = ReaderModeState()
+        if (_elementPickerState.value.active) {
+            _elementPickerState.value = ElementPickerState()
+            engineAdapter.setElementPickerActive(tab.id, false)
+        }
         updateCurrentTab {
             it.copy(
                 url = target,
@@ -1704,6 +1864,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val tab = currentTab()
         _liveVideoState.value = ActivePageVideoState()
         _downloaderMedia.value = null
+        activeTxtBook = null
+        _readerModeState.value = ReaderModeState()
+        if (_elementPickerState.value.active) {
+            _elementPickerState.value = ElementPickerState()
+            engineAdapter.setElementPickerActive(tab.id, false)
+        }
         _pendingRedirect.value = null
         playerController.clearWebSubtitle()
         engineAdapter.stopAndBlank(tab.id)
@@ -1725,6 +1891,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         TabThumbnailStore.remove(tab.id)
         _findInPageState.value = FindInPageState()
+        activeTxtBook = null
+        _readerModeState.value = ReaderModeState()
+        if (_elementPickerState.value.active) {
+            _elementPickerState.value = ElementPickerState()
+        }
         resetPageTranslateUiState()
         refreshActiveTabDesktopMode()
         repository.saveTabSession(_tabs.value, _activeTabIndex.value)
@@ -1951,6 +2122,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun switchTab(index: Int) {
         if (index in _tabs.value.indices) {
+            if (_elementPickerState.value.active) {
+                engineAdapter.setElementPickerActive(currentTab().id, false)
+                _elementPickerState.value = ElementPickerState()
+            }
+            _readerModeState.value = ReaderModeState()
+            activeTxtBook = null
             _activeTabIndex.value = index
             val nextTab = _tabs.value[index]
             _liveVideoState.value = nextTab.activeVideoState
@@ -2002,6 +2179,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         TabThumbnailStore.remove(removed.id)
         _committedTabIds.update { it - removed.id }
         if (!removed.isIncognito && removed.url != "about:blank") {
+            repository.recordRecentlyClosed(removed.title, removed.url)
             _closedTabUndo.value = ClosedTabUndo(index = index, tab = removed)
             undoCloseJob?.cancel()
             undoCloseJob = viewModelScope.launch {
@@ -2050,6 +2228,406 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         undoCloseJob?.cancel()
     }
 
+    fun switchAdjacentTab(delta: Int): Boolean {
+        val list = _tabs.value
+        if (list.size <= 1) return false
+        val target = _activeTabIndex.value + delta
+        if (target !in list.indices) return false
+        switchTab(target)
+        return true
+    }
+
+    fun restoreRecentlyClosedTab(id: String) {
+        val entry = repository.recentlyClosedTabs.value.firstOrNull { it.id == id } ?: return
+        repository.removeRecentlyClosed(id)
+        openUrlInNewTab(entry.url, isIncognito = false)
+    }
+
+    fun clearRecentlyClosedTabs() {
+        repository.clearRecentlyClosed()
+    }
+
+    fun openReaderMode() {
+        val tab = currentTab()
+        if (tab.url.isBlank() || tab.url == "about:blank") {
+            _uiToast.value = "请先打开网页或选择本地 TXT"
+            return
+        }
+        activeTxtBook = null
+        _readerModeState.value = ReaderModeState(visible = false, loading = true)
+        engineAdapter.extractReaderMode(tab.id) { state ->
+            if (state.errorMessage != null) {
+                _readerModeState.value = ReaderModeState()
+                _uiToast.value = state.errorMessage
+            } else {
+                _readerModeState.value = state
+            }
+        }
+    }
+
+    fun closeReaderMode() {
+        readerChapterSeq.incrementAndGet()
+        activeTxtBook = null
+        _readerModeState.value = ReaderModeState()
+    }
+
+    fun openLocalTxtUri(uri: Uri, displayNameOverride: String? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val rawName = displayNameOverride?.takeIf { it.isNotBlank() }
+                ?: resolveUriDisplayName(uri, "本地文档.txt")
+            val bytesResult = runCatching {
+                appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > LocalTxtReaderEngine.MAX_TXT_BYTES) {
+                            error("文档超过 ${LocalTxtReaderEngine.MAX_TXT_BYTES / (1024 * 1024)} MB 上限")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                } ?: error("无法读取该文件")
+            }
+            bytesResult.onSuccess { bytes ->
+                openParsedTxtBytes(
+                    bookKey = "${rawName}|${bytes.size}",
+                    rawName = rawName,
+                    bytes = bytes,
+                )
+            }.onFailure { err ->
+                _uiToast.value = "TXT 打开失败：${err.message ?: "无法读取文件"}"
+            }
+        }
+    }
+
+    fun openLocalTxtFile(file: File) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!file.isFile) {
+                _uiToast.value = "文件不存在或已被移除"
+                return@launch
+            }
+            if (file.length() > LocalTxtReaderEngine.MAX_TXT_BYTES) {
+                _uiToast.value = "文档超过 ${LocalTxtReaderEngine.MAX_TXT_BYTES / (1024 * 1024)} MB 上限"
+                return@launch
+            }
+            val bytes = runCatching { file.readBytes() }.getOrElse { err ->
+                _uiToast.value = "TXT 读取失败：${err.message ?: "未知错误"}"
+                return@launch
+            }
+            openParsedTxtBytes(
+                bookKey = "${file.name}|${bytes.size}",
+                rawName = file.name,
+                bytes = bytes,
+            )
+        }
+    }
+
+    private suspend fun openParsedTxtBytes(
+        bookKey: String,
+        rawName: String,
+        bytes: ByteArray,
+    ) {
+        if (bytes.isEmpty()) {
+            _uiToast.value = "该文本文件为空"
+            return
+        }
+        val book = kotlinx.coroutines.withContext(Dispatchers.Default) {
+            LocalTxtReaderEngine.parseBook(
+                bookKey = bookKey,
+                rawTitle = rawName,
+                bytes = bytes,
+            )
+        }
+        val saved = repository.getTxtProgress(book.bookKey)
+        val chapterIdx = (saved?.chapterIndex ?: 0).coerceIn(0, book.chapters.lastIndex)
+        val savedBlockIdx = if (saved != null && saved.chapterIndex == chapterIdx) {
+            saved.firstVisibleItemIndex.coerceAtLeast(0)
+        } else 0
+        val blocks = LocalTxtReaderEngine.buildBlocksForChapter(book, chapterIdx)
+        val chapterItems = book.chapters.map { ReaderChapterItem(index = it.index, title = it.title) }
+        val activeChapterTitle = chapterItems.getOrNull(chapterIdx)?.title ?: book.title
+        readerChapterSeq.incrementAndGet()
+        activeTxtBook = book
+        _route.value = AppRoute.BROWSER
+        _readerModeState.value = ReaderModeState(
+            visible = true,
+            loading = false,
+            title = book.title,
+            byline = activeChapterTitle,
+            siteName = "本地 TXT · ${book.charsetName}",
+            sourceUrl = book.bookKey,
+            blocks = blocks,
+            errorMessage = null,
+            isLocalTxt = true,
+            bookKey = book.bookKey,
+            charsetName = book.charsetName,
+            chapters = chapterItems,
+            currentChapterIndex = chapterIdx,
+            initialScrollBlockIndex = savedBlockIdx,
+            scrollNonce = _readerModeState.value.scrollNonce + 1,
+        )
+    }
+
+    fun selectReaderChapter(chapterIndex: Int, targetBlockIndex: Int = 0) {
+        val book = activeTxtBook ?: return
+        val clamped = chapterIndex.coerceIn(0, book.chapters.lastIndex)
+        val safeTarget = targetBlockIndex.coerceAtLeast(0)
+        val seq = readerChapterSeq.incrementAndGet()
+        viewModelScope.launch {
+            val blocks = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                LocalTxtReaderEngine.buildBlocksForChapter(book, clamped)
+            }
+            if (readerChapterSeq.get() != seq || activeTxtBook !== book) return@launch
+            val cur = _readerModeState.value
+            val chapterTitle = book.chapters.getOrNull(clamped)?.title ?: book.title
+            _readerModeState.value = cur.copy(
+                byline = chapterTitle,
+                blocks = blocks,
+                currentChapterIndex = clamped,
+                initialScrollBlockIndex = safeTarget,
+                scrollNonce = cur.scrollNonce + 1,
+            )
+            repository.saveTxtProgress(book.bookKey, clamped, safeTarget)
+        }
+    }
+
+    fun saveCurrentTxtProgress(firstVisibleItemIndex: Int) {
+        val cur = _readerModeState.value
+        if (!cur.isLocalTxt || cur.bookKey.isBlank()) return
+        repository.saveTxtProgress(cur.bookKey, cur.currentChapterIndex, firstVisibleItemIndex)
+    }
+
+    suspend fun searchInReader(query: String): List<LocalTxtReaderEngine.ReaderSearchMatch> {
+        val clean = query.trim()
+        if (clean.isEmpty()) return emptyList()
+        val cur = _readerModeState.value
+        val book = activeTxtBook
+        return kotlinx.coroutines.withContext(Dispatchers.Default) {
+            if (cur.isLocalTxt && book != null) {
+                LocalTxtReaderEngine.searchTxtBook(book, clean)
+            } else {
+                LocalTxtReaderEngine.searchBlocks(
+                    blocks = cur.blocks,
+                    query = clean,
+                    chapterIndex = 0,
+                    chapterTitle = cur.title,
+                )
+            }
+        }
+    }
+
+    fun startElementPicker() {
+        val tab = currentTab()
+        val host = AdBlockFilter.extractHost(tab.url)
+        if (host.isBlank() || tab.url == "about:blank") {
+            _uiToast.value = "请先打开网页再标记拦截元素"
+            return
+        }
+        _elementPickerState.value = ElementPickerState(active = true, host = host)
+        engineAdapter.setElementPickerActive(tab.id, true)
+    }
+
+    fun expandElementPickerParent() {
+        if (!_elementPickerState.value.active) return
+        engineAdapter.expandElementPickerParent(currentTab().id)
+    }
+
+    fun cancelElementPicker() {
+        if (_elementPickerState.value.active) {
+            engineAdapter.setElementPickerActive(currentTab().id, false)
+        }
+        _elementPickerState.value = ElementPickerState()
+    }
+
+    fun confirmBlockPickedElement() {
+        val st = _elementPickerState.value
+        val host = st.host.trim()
+        val sel = st.selectedSelector.trim()
+        if (host.isBlank() || sel.isBlank()) {
+            _uiToast.value = "请先在网页上点击要屏蔽的元素"
+            return
+        }
+        val next = repository.updatePrivacy { cfg ->
+            val curForHost = cfg.customElementRules[host].orEmpty()
+            val updatedForHost = (listOf(sel) + curForHost).distinct().take(60)
+            cfg.copy(customElementRules = cfg.customElementRules + (host to updatedForHost))
+        }
+        cancelElementPicker()
+        engineAdapter.applyPrivacyConfig(next)
+        _uiToast.value = "已添加 $host 元素屏蔽规则"
+    }
+
+    fun removeCustomElementRule(host: String, selector: String) {
+        val next = repository.updatePrivacy { cfg ->
+            val curForHost = cfg.customElementRules[host].orEmpty().filterNot { it == selector }
+            val nextMap = if (curForHost.isEmpty()) {
+                cfg.customElementRules - host
+            } else {
+                cfg.customElementRules + (host to curForHost)
+            }
+            cfg.copy(customElementRules = nextMap)
+        }
+        engineAdapter.applyPrivacyConfig(next)
+    }
+
+    fun saveUserScript(code: String, existingId: String? = null): Result<UserScriptItem> = runCatching {
+        val trimmed = code.trim()
+        if (trimmed.isEmpty()) error("脚本内容不能为空")
+        val meta = UserScriptEngine.parseMetadata(trimmed)
+        val existing = existingId?.let { id -> repository.userScripts.value.firstOrNull { it.id == id } }
+        val item = UserScriptItem(
+            id = existing?.id ?: UUID.randomUUID().toString(),
+            name = meta.name,
+            version = meta.version,
+            description = meta.description,
+            matches = meta.matches,
+            excludes = meta.excludes,
+            runAt = meta.runAt,
+            enabled = existing?.enabled ?: true,
+            code = trimmed,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        repository.saveUserScript(item)
+        item
+    }
+
+    fun toggleUserScript(id: String, enabled: Boolean) {
+        repository.toggleUserScript(id, enabled)
+    }
+
+    fun deleteUserScript(id: String) {
+        repository.deleteUserScript(id)
+    }
+
+    fun printCurrentPage(context: Context) {
+        val tab = currentTab()
+        if (tab.url.isBlank() || tab.url == "about:blank") {
+            _uiToast.value = "请先打开网页再打印或导出 PDF"
+            return
+        }
+        val ok = engineAdapter.printCurrentPage(
+            context = context,
+            tabId = tab.id,
+            jobName = tab.title.ifBlank { AdBlockFilter.extractHost(tab.url) }.ifBlank { "KinoBrowser" },
+        )
+        if (!ok) {
+            _uiToast.value = "当前页面暂不支持打印"
+        }
+    }
+
+    fun pinCurrentPageToHomeScreen(context: Context) {
+        val tab = currentTab()
+        val url = tab.url.trim()
+        if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+            _uiToast.value = "仅支持将网页添加到桌面"
+            return
+        }
+        if (!ShortcutManagerCompat.isRequestPinShortcutSupported(context)) {
+            _uiToast.value = "当前桌面启动器不支持固定快捷方式"
+            return
+        }
+        val label = tab.title.ifBlank { AdBlockFilter.extractHost(url) }.ifBlank { "网页快捷方式" }.take(32)
+        val launchIntent = android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            setClass(context, com.zweb.browser.MainActivity::class.java)
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val shortcut = ShortcutInfoCompat.Builder(context, "pin_${url.hashCode()}")
+            .setShortLabel(label)
+            .setLongLabel(label)
+            .setIcon(IconCompat.createWithResource(context, R.mipmap.ic_launcher))
+            .setIntent(launchIntent)
+            .build()
+        val requested = ShortcutManagerCompat.requestPinShortcut(context, shortcut, null)
+        _uiToast.value = if (requested) "已请求添加「$label」到桌面" else "添加桌面快捷方式失败"
+    }
+
+    fun saveCurrentPageOffline() {
+        val tab = currentTab()
+        val url = tab.url.trim()
+        if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+            _uiToast.value = "请先打开网页再保存离线页"
+            return
+        }
+        val dir = GenericFileDownloadManager.filesDownloadDir(appContext)
+        val rawTitle = tab.title.ifBlank { AdBlockFilter.extractHost(url) }.ifBlank { "webpage" }
+        val base = GenericFileDownloadManager.sanitizeFileName(rawTitle).removeSuffix(".mht").removeSuffix(".mhtml")
+        val unique = GenericFileDownloadManager.resolveUniqueFileName(dir.list()?.toSet().orEmpty(), "$base.mht")
+        val targetFile = File(dir, unique)
+        engineAdapter.saveWebArchive(tab.id, targetFile.absolutePath) { savedPath ->
+            if (savedPath.isNullOrBlank() || !File(savedPath).isFile || File(savedPath).length() == 0L) {
+                _uiToast.value = "离线网页保存失败"
+                return@saveWebArchive
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                val savedFile = File(savedPath)
+                val exported = MediaExportHelper.exportFileToPublicDownloads(
+                    context = appContext,
+                    sourceFile = savedFile,
+                    displayName = savedFile.name,
+                    mimeType = "multipart/related",
+                ).getOrDefault("")
+                GenericFileDownloadManager.registerLocalCompletedFile(
+                    context = appContext,
+                    file = savedFile,
+                    sourceUrl = url,
+                    mimeType = "multipart/related",
+                    exportedPath = exported,
+                )
+                _uiToast.value = if (exported.isNotBlank()) {
+                    "已保存离线网页：$exported"
+                } else {
+                    "已保存到下载列表：${savedFile.name}"
+                }
+            }
+        }
+    }
+
+    fun captureCurrentPageScreenshot(fullPage: Boolean) {
+        val tab = currentTab()
+        if (tab.url.isBlank() || tab.url == "about:blank") {
+            _uiToast.value = "请先打开网页再截图"
+            return
+        }
+        _uiToast.value = if (fullPage) "正在拼接整页长截图…" else "正在截取当前页面…"
+        engineAdapter.captureWebScreenshot(tab.id, fullPage) { bmp ->
+            if (bmp == null) {
+                _uiToast.value = "网页截图失败"
+                return@captureWebScreenshot
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val host = AdBlockFilter.extractHost(tab.url).ifBlank { "page" }
+                    val fileName = "kino_${host}_${System.currentTimeMillis()}.png"
+                    val res = MediaExportHelper.saveBitmapToGallery(appContext, bmp, fileName)
+                    res.onSuccess { path ->
+                        _uiToast.value = "已保存截图到相册：$path"
+                    }.onFailure { err ->
+                        _uiToast.value = "截图保存失败：${err.message ?: "未知错误"}"
+                    }
+                } finally {
+                    runCatching { bmp.recycle() }
+                }
+            }
+        }
+    }
+
+    fun handleScannedQrResult(rawText: String) {
+        val clean = rawText.trim()
+        if (clean.isEmpty()) return
+        val extractedUrl = extractFirstHttpUrl(clean)
+        if (extractedUrl != null) {
+            navigateRoute(AppRoute.BROWSER)
+            navigateTo(extractedUrl)
+        } else {
+            navigateRoute(AppRoute.BROWSER)
+            navigateTo(clean)
+        }
+    }
+
     fun captureActiveTabThumbnail() {
         val tab = currentTab()
         if (tab.url != "about:blank") {
@@ -2092,8 +2670,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun confirmGenericDownload() {
         val prompt = _genericDownloadPrompt.value ?: return
         _genericDownloadPrompt.value = null
-        MediaExportHelper.enqueueSystemDownload(appContext, prompt)
-            .onSuccess { _uiToast.value = "已加入系统下载：${prompt.suggestedFileName}" }
+        GenericFileDownloadManager.enqueue(appContext, prompt)
+            .onSuccess { task -> _uiToast.value = "已开始下载：${task.fileName}" }
             .onFailure { err -> _uiToast.value = "下载启动失败：${err.message ?: "未知错误"}" }
     }
 
@@ -3132,6 +3710,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         private val KEY_SEARCH = stringPreferencesKey("search_engine")
         private val KEY_CONCURRENCY = intPreferencesKey("download_concurrency")
         private val KEY_SWIPE_GESTURES = booleanPreferencesKey("swipe_gestures")
+        private val KEY_PULL_TO_REFRESH = booleanPreferencesKey("pull_to_refresh")
+        private val KEY_AUTO_HIDE_TOOLBAR = booleanPreferencesKey("auto_hide_toolbar")
+        private val KEY_SEARCH_SUGGESTIONS = booleanPreferencesKey("search_suggestions")
+        private val KEY_READER_FONT_SIZE = floatPreferencesKey("reader_font_size")
+        private val KEY_READER_LINE_HEIGHT = floatPreferencesKey("reader_line_height")
+        private val KEY_READER_THEME = stringPreferencesKey("reader_theme")
         private val KEY_LONG_PRESS_SPEED = floatPreferencesKey("long_press_speed")
         private val KEY_ENABLE_MEDIA_PANEL = booleanPreferencesKey("enable_media_panel")
         private val KEY_MEDIA_PANEL_POS = stringPreferencesKey("media_panel_pos")
