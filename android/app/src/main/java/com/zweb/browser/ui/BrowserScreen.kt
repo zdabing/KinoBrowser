@@ -457,7 +457,7 @@ fun BrowserScreen(
                         val showFirstPaintCover = (!webViewMountReady || activeTab.id !in committedTabIds) &&
                             activeTab.pageError == null &&
                             activeTab.url.startsWith("http", ignoreCase = true)
-                        AnimatedVisibility(
+                        androidx.compose.animation.AnimatedVisibility(
                             visible = showFirstPaintCover,
                             enter = fadeIn(tween(80)),
                             exit = fadeOut(tween(180)),
@@ -3409,7 +3409,7 @@ private fun PageTranslateBar(
                     onClick = { langMenuOpen = true },
                     shape = RoundedCornerShape(10.dp),
                     color = colors.surfaceSubtle,
-                    border = BorderStroke(0.6.dp, colors.borderSubtle),
+                    border = BorderStroke(0.6.dp, colors.borderHairline),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
