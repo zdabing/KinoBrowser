@@ -2884,7 +2884,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             sourceUrlOverride = pending.sourceUrl,
         ).onSuccess { saved ->
             val verb = if (pending.existingScriptId != null) "已更新" else "已安装"
-            _uiToast.value = "$verb脚本：${saved.name} v${saved.version}"
+            _uiToast.value = "${verb}脚本：${saved.name} v${saved.version}"
         }.onFailure { err ->
             _uiToast.value = "脚本安装失败：${err.message ?: "格式异常"}"
         }
