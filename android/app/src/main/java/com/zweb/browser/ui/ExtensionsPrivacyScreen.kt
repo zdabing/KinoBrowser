@@ -442,7 +442,7 @@ fun PrivacyShieldScreen(
             ) {
                 if (privacy.customElementRules.isEmpty()) {
                     Text(
-                        text = "暂无手选屏蔽规则。浏览网页时点击「更多 -> 手选屏蔽」即可点选要隐藏的页面元素。",
+                        text = "暂无手选屏蔽规则。浏览网页时点击「更多 -> 工具箱 -> 手选屏蔽」即可点选要隐藏的页面元素。",
                         color = colors.textSecondary,
                         fontSize = 13.sp,
                         lineHeight = 19.sp,

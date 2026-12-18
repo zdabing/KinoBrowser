@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.util.Log
 import android.view.View
+import android.webkit.CookieManager
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
@@ -31,6 +32,7 @@ import com.zweb.browser.browser.MediaSniffRules
 import com.zweb.browser.browser.SearchSuggestionClient
 import com.zweb.browser.browser.SnifferCallbacks
 import com.zweb.browser.browser.UserScriptEngine
+import com.zweb.browser.browser.WebTocParser
 import com.zweb.browser.data.BrowserRepository
 import com.zweb.browser.engine.BrowserEngineAdapter
 import com.zweb.browser.engine.BrowserEngineFactory
@@ -58,10 +60,12 @@ import com.zweb.browser.model.OmniboxSuggestion
 import com.zweb.browser.model.PageTranslateMode
 import com.zweb.browser.model.PageTranslateState
 import com.zweb.browser.model.PendingRedirectPrompt
+import com.zweb.browser.model.PendingUserScriptInstall
 import com.zweb.browser.model.PrivacyShieldConfig
 import com.zweb.browser.model.QualityOption
 import com.zweb.browser.model.ReaderChapterItem
 import com.zweb.browser.model.ReaderModeState
+import com.zweb.browser.model.ReaderOfferBanner
 import com.zweb.browser.model.ReaderTheme
 import com.zweb.browser.model.RecentlyClosedTab
 import com.zweb.browser.model.RemoteDownloaderConfig
@@ -224,6 +228,22 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _readerModeState = MutableStateFlow(ReaderModeState())
     val readerModeState: StateFlow<ReaderModeState> = _readerModeState.asStateFlow()
 
+    private val _readerOffer = MutableStateFlow<ReaderOfferBanner?>(null)
+    val readerOffer: StateFlow<ReaderOfferBanner?> = _readerOffer.asStateFlow()
+
+    private val dismissedOfferUrls = HashSet<String>()
+    private val mutedOfferHosts = HashSet<String>()
+
+    @Volatile
+    private var pendingReaderTabId: String? = null
+    private var pendingReaderJob: Job? = null
+    private var pendingProbeJob: Job? = null
+
+    @Volatile
+    private var cachedWebTocUrl: String = ""
+    @Volatile
+    private var cachedWebTocChapters: List<ReaderChapterItem> = emptyList()
+
     @Volatile
     private var activeTxtBook: LocalTxtReaderEngine.TxtBook? = null
     private val readerChapterSeq = AtomicInteger(0)
@@ -298,6 +318,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _genericDownloadPrompt = MutableStateFlow<GenericDownloadPrompt?>(null)
     val genericDownloadPrompt: StateFlow<GenericDownloadPrompt?> = _genericDownloadPrompt.asStateFlow()
 
+    private val _pendingUserScriptInstall = MutableStateFlow<PendingUserScriptInstall?>(null)
+    val pendingUserScriptInstall: StateFlow<PendingUserScriptInstall?> = _pendingUserScriptInstall.asStateFlow()
+
     private val _externalSchemePrompt = MutableStateFlow<ExternalSchemePrompt?>(null)
     val externalSchemePrompt: StateFlow<ExternalSchemePrompt?> = _externalSchemePrompt.asStateFlow()
 
@@ -337,6 +360,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     @Volatile
     private var skippedUpdateVersion: String = ""
+    @Volatile
+    private var lastUpdateCheckAtMs: Long = 0L
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
     private val updateDownloadCancelFlag = AtomicBoolean(false)
@@ -747,6 +772,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
+        override fun onUserScriptUrlIntercepted(tabId: String, url: String) {
+            if (currentTab().id == tabId) {
+                previewUserScriptFromUrl(url)
+            }
+        }
+
         override fun onExternalAppSchemeRequested(tabId: String, prompt: ExternalSchemePrompt) {
             if (currentTab().id == tabId) {
                 _externalSchemePrompt.value = prompt
@@ -788,6 +819,62 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             if (url.isNotBlank() && url != "about:blank") {
                 _committedTabIds.update { it + tabId }
             }
+            if (currentTab().id == tabId && pendingReaderTabId != tabId) {
+                val curOffer = _readerOffer.value
+                if (curOffer != null && curOffer.url != url) {
+                    _readerOffer.value = null
+                }
+            }
+        }
+
+        override fun onPageFinishedForReader(tabId: String, url: String) {
+            val curReader = _readerModeState.value
+            if (pendingReaderTabId == tabId && curReader.visible && !curReader.isLocalTxt) {
+                pendingReaderJob?.cancel()
+                pendingReaderJob = viewModelScope.launch {
+                    delay(260L)
+                    if (pendingReaderTabId != tabId || currentTab().id != tabId) return@launch
+                    engineAdapter.extractReaderMode(tabId) { extracted ->
+                        pendingReaderTabId = null
+                        if (extracted.errorMessage != null || !extracted.visible) {
+                            _readerModeState.update { it.copy(loading = false) }
+                            _uiToast.value = extracted.errorMessage ?: "章节正文提取失败"
+                        } else {
+                            applyExtractedWebReaderState(extracted)
+                        }
+                    }
+                }
+                return
+            }
+            if (tabId == currentTab().id && !_readerModeState.value.visible) {
+                pendingProbeJob?.cancel()
+                pendingProbeJob = viewModelScope.launch {
+                    delay(480L)
+                    if (tabId == currentTab().id && !_readerModeState.value.visible) {
+                        engineAdapter.probeReadablePage(tabId)
+                    }
+                }
+            }
+        }
+
+        override fun onReadablePageDetected(
+            tabId: String,
+            url: String,
+            title: String,
+            isNovel: Boolean,
+            hasNextChapter: Boolean,
+        ) {
+            if (tabId != currentTab().id || _readerModeState.value.visible) return
+            val host = AdBlockFilter.extractHost(url)
+            if (url in dismissedOfferUrls || (host.isNotBlank() && host in mutedOfferHosts)) return
+            _readerOffer.value = ReaderOfferBanner(
+                tabId = tabId,
+                url = url,
+                host = host,
+                title = title,
+                isNovel = isNovel,
+                hasNextChapter = hasNextChapter,
+            )
         }
 
         override fun onPageTranslateStatusChanged(tabId: String, state: PageTranslateState) {
@@ -999,6 +1086,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 _webTextZoom.value = webZoom
                 _desktopModeHosts.value = desktopHosts
                 _autoCheckUpdates.value = autoUpdates
+                lastUpdateCheckAtMs = lastUpdateCheckMs
                 skippedUpdateVersion = skippedVer
                 _remoteDownloaderConfig.value = RemoteDownloaderConfig(
                     type = remoteType,
@@ -1053,12 +1141,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 viewModelScope.launch(Dispatchers.IO) {
                     runCatching { AppUpdateManager.cleanupOldUpdateApks(appContext, BuildConfig.VERSION_NAME) }
                 }
-                if (onboardingDone &&
-                    autoUpdates &&
-                    System.currentTimeMillis() - lastUpdateCheckMs >= AppUpdateManager.AUTO_CHECK_INTERVAL_MS
-                ) {
+                if (onboardingDone && autoUpdates) {
                     viewModelScope.launch {
-                        delay(2_500L)
+                        delay(1_500L)
                         checkForAppUpdate(manual = false)
                     }
                 }
@@ -1114,6 +1199,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun checkForAppUpdateIfDue() {
+        if (!_prefsLoaded.value || !_onboardingCompleted.value || !_autoCheckUpdates.value) return
+        val now = System.currentTimeMillis()
+        if (now - lastUpdateCheckAtMs >= AppUpdateManager.AUTO_CHECK_INTERVAL_MS) {
+            checkForAppUpdate(manual = false)
+        }
+    }
+
     fun checkForAppUpdate(manual: Boolean) {
         val cur = _updateState.value
         if (cur is AppUpdateUiState.Checking ||
@@ -1131,6 +1224,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _updateState.value = AppUpdateUiState.Checking
         updateCheckJob?.cancel()
         updateCheckJob = viewModelScope.launch(Dispatchers.IO) {
+            CronetHttpClient.init(appContext)
             val result = runCatching {
                 AppUpdateManager.fetchLatestUpdate(
                     currentVersionName = BuildConfig.VERSION_NAME,
@@ -1139,6 +1233,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
             result.onSuccess { checkResult ->
                 val now = System.currentTimeMillis()
+                lastUpdateCheckAtMs = now
                 runCatching {
                     appContext.settingsDataStore.edit { it[KEY_LAST_UPDATE_CHECK_MS] = now }
                 }
@@ -1807,6 +1902,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _liveVideoState.value = ActivePageVideoState()
         _downloaderMedia.value = null
         activeTxtBook = null
+        pendingReaderTabId = null
+        pendingReaderJob?.cancel()
+        _readerOffer.value = null
         _readerModeState.value = ReaderModeState()
         if (_elementPickerState.value.active) {
             _elementPickerState.value = ElementPickerState()
@@ -1865,6 +1963,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _liveVideoState.value = ActivePageVideoState()
         _downloaderMedia.value = null
         activeTxtBook = null
+        pendingReaderTabId = null
+        pendingReaderJob?.cancel()
+        _readerOffer.value = null
         _readerModeState.value = ReaderModeState()
         if (_elementPickerState.value.active) {
             _elementPickerState.value = ElementPickerState()
@@ -1904,6 +2005,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun goBack(): Boolean {
         val moved = engineAdapter.goBack(currentTab().id)
         if (moved) {
+            pendingReaderTabId = null
+            pendingReaderJob?.cancel()
+            _readerOffer.value = null
             _liveVideoState.value = ActivePageVideoState()
             _downloaderMedia.value = null
             updateCurrentTab {
@@ -1920,6 +2024,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun goForward(): Boolean {
         val moved = engineAdapter.goForward(currentTab().id)
         if (moved) {
+            pendingReaderTabId = null
+            pendingReaderJob?.cancel()
+            _readerOffer.value = null
             _liveVideoState.value = ActivePageVideoState()
             _downloaderMedia.value = null
             updateCurrentTab {
@@ -2127,6 +2234,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 _elementPickerState.value = ElementPickerState()
             }
             _readerModeState.value = ReaderModeState()
+            _readerOffer.value = null
+            pendingReaderTabId = null
+            pendingReaderJob?.cancel()
             activeTxtBook = null
             _activeTabIndex.value = index
             val nextTab = _tabs.value[index]
@@ -2247,6 +2357,41 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         repository.clearRecentlyClosed()
     }
 
+    fun dismissReaderOffer(muteHost: Boolean = false) {
+        val offer = _readerOffer.value ?: return
+        _readerOffer.value = null
+        if (muteHost && offer.host.isNotBlank()) {
+            mutedOfferHosts.add(offer.host)
+        } else if (offer.url.isNotBlank()) {
+            dismissedOfferUrls.add(offer.url)
+        }
+    }
+
+    private fun applyExtractedWebReaderState(extracted: ReaderModeState) {
+        val cachedMatches = cachedWebTocChapters.isNotEmpty() && (
+            (extracted.tocUrl.isNotBlank() && extracted.tocUrl == cachedWebTocUrl) ||
+                cachedWebTocChapters.any {
+                    WebTocParser.normalizeChapterUrl(it.url) == WebTocParser.normalizeChapterUrl(extracted.sourceUrl)
+                }
+            )
+        val finalChapters = if (cachedMatches) cachedWebTocChapters else extracted.chapters
+        val finalChapterIndex = if (cachedMatches) {
+            finalChapters.indexOfFirst {
+                WebTocParser.normalizeChapterUrl(it.url) == WebTocParser.normalizeChapterUrl(extracted.sourceUrl)
+            }.coerceAtLeast(0)
+        } else {
+            0
+        }
+        val finalTocUrl = extracted.tocUrl.ifBlank { if (cachedMatches) cachedWebTocUrl else "" }
+        _readerModeState.value = extracted.copy(
+            chapters = finalChapters,
+            currentChapterIndex = finalChapterIndex,
+            tocUrl = finalTocUrl,
+            initialScrollBlockIndex = 0,
+            scrollNonce = _readerModeState.value.scrollNonce + 1,
+        )
+    }
+
     fun openReaderMode() {
         val tab = currentTab()
         if (tab.url.isBlank() || tab.url == "about:blank") {
@@ -2254,13 +2399,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         activeTxtBook = null
+        pendingReaderTabId = null
+        pendingReaderJob?.cancel()
+        _readerOffer.value = null
         _readerModeState.value = ReaderModeState(visible = false, loading = true)
         engineAdapter.extractReaderMode(tab.id) { state ->
             if (state.errorMessage != null) {
                 _readerModeState.value = ReaderModeState()
                 _uiToast.value = state.errorMessage
             } else {
-                _readerModeState.value = state
+                applyExtractedWebReaderState(state)
             }
         }
     }
@@ -2268,7 +2416,90 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun closeReaderMode() {
         readerChapterSeq.incrementAndGet()
         activeTxtBook = null
+        pendingReaderTabId = null
+        pendingReaderJob?.cancel()
         _readerModeState.value = ReaderModeState()
+    }
+
+    fun navigateReaderWebUrl(targetUrl: String) {
+        val clean = targetUrl.trim()
+        if (!clean.startsWith("http://", ignoreCase = true) && !clean.startsWith("https://", ignoreCase = true)) {
+            return
+        }
+        val tab = currentTab()
+        pendingReaderTabId = tab.id
+        pendingReaderJob?.cancel()
+        _readerModeState.update { it.copy(loading = true) }
+        engineAdapter.loadUrl(tab.id, clean)
+        pendingReaderJob = viewModelScope.launch {
+            delay(10_000L)
+            if (pendingReaderTabId == tab.id) {
+                pendingReaderTabId = null
+                _readerModeState.update { it.copy(loading = false) }
+                _uiToast.value = "章节加载超时，请重试"
+            }
+        }
+    }
+
+    fun loadWebReaderToc() {
+        val cur = _readerModeState.value
+        if (cur.isLocalTxt || cur.tocUrl.isBlank() || cur.tocLoading) return
+        if (cachedWebTocUrl == cur.tocUrl && cachedWebTocChapters.isNotEmpty()) {
+            val idx = cachedWebTocChapters.indexOfFirst {
+                WebTocParser.normalizeChapterUrl(it.url) == WebTocParser.normalizeChapterUrl(cur.sourceUrl)
+            }.coerceAtLeast(0)
+            _readerModeState.update {
+                it.copy(
+                    chapters = cachedWebTocChapters,
+                    currentChapterIndex = idx,
+                )
+            }
+            return
+        }
+        val tocUrl = cur.tocUrl
+        val curChapterUrl = cur.sourceUrl
+        _readerModeState.update { it.copy(tocLoading = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val parsedResult = runCatching {
+                CronetHttpClient.init(appContext)
+                val cookie = runCatching { CookieManager.getInstance().getCookie(tocUrl).orEmpty() }.getOrDefault("")
+                val fetched = CronetHttpClient.fetchBytesWithFinalUrl(
+                    startUrl = tocUrl,
+                    referer = curChapterUrl,
+                    userAgent = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36",
+                    cookie = cookie,
+                    timeoutMs = 10_000,
+                    maxBytes = 4 * 1024 * 1024,
+                )
+                val (html, _) = LocalTxtReaderEngine.decodeText(fetched.bytes)
+                WebTocParser.parseChapterLinks(
+                    html = html,
+                    tocBaseUrl = fetched.finalUrl,
+                    currentChapterUrl = curChapterUrl,
+                )
+            }
+            parsedResult.onSuccess { (items, curIdx) ->
+                if (items.isNotEmpty()) {
+                    cachedWebTocUrl = tocUrl
+                    cachedWebTocChapters = items
+                    _readerModeState.update { st ->
+                        if (st.isLocalTxt || st.tocUrl != tocUrl) st
+                        else st.copy(chapters = items, currentChapterIndex = curIdx, tocLoading = false)
+                    }
+                } else {
+                    _readerModeState.update { it.copy(tocLoading = false) }
+                }
+            }.onFailure {
+                _readerModeState.update { it.copy(tocLoading = false) }
+            }
+        }
+    }
+
+    fun openWebTocInPage() {
+        val tocUrl = _readerModeState.value.tocUrl.trim()
+        if (tocUrl.isBlank()) return
+        closeReaderMode()
+        navigateTo(tocUrl)
     }
 
     fun openLocalTxtUri(uri: Uri, displayNameOverride: String? = null) {
@@ -2474,11 +2705,26 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         engineAdapter.applyPrivacyConfig(next)
     }
 
-    fun saveUserScript(code: String, existingId: String? = null): Result<UserScriptItem> = runCatching {
+    fun saveUserScript(
+        code: String,
+        existingId: String? = null,
+        sourceUrlOverride: String? = null,
+    ): Result<UserScriptItem> = runCatching {
         val trimmed = code.trim()
         if (trimmed.isEmpty()) error("脚本内容不能为空")
         val meta = UserScriptEngine.parseMetadata(trimmed)
         val existing = existingId?.let { id -> repository.userScripts.value.firstOrNull { it.id == id } }
+        val overrideUrl = sourceUrlOverride?.trim()?.takeIf {
+            (it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)) &&
+                !UserScriptEngine.isMetaOnlyUrl(it)
+        }
+        val effectiveSourceUrl = overrideUrl
+            ?: UserScriptEngine.resolveDownloadSourceUrl(
+                sourceUrl = "",
+                meta = meta,
+            ).ifBlank {
+                existing?.sourceUrl?.trim()?.takeIf { !UserScriptEngine.isMetaOnlyUrl(it) }.orEmpty()
+            }
         val item = UserScriptItem(
             id = existing?.id ?: UUID.randomUUID().toString(),
             name = meta.name,
@@ -2489,10 +2735,163 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             runAt = meta.runAt,
             enabled = existing?.enabled ?: true,
             code = trimmed,
+            sourceUrl = effectiveSourceUrl,
             updatedAtMs = System.currentTimeMillis(),
         )
         repository.saveUserScript(item)
         item
+    }
+
+    private suspend fun fetchUserScriptText(rawUrl: String): Pair<String, String> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val cleanUrl = rawUrl.trim()
+        if (!cleanUrl.startsWith("http://", ignoreCase = true) &&
+            !cleanUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            error("请输入 http:// 或 https:// 开头的脚本链接")
+        }
+        CronetHttpClient.init(appContext)
+        val cookie = runCatching { CookieManager.getInstance().getCookie(cleanUrl).orEmpty() }.getOrDefault("")
+        val (body, finalUrl) = CronetHttpClient.fetchTextWithRedirects(
+            startUrl = cleanUrl,
+            referer = "",
+            userAgent = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36",
+            cookie = cookie,
+            timeoutMs = 12_000,
+            maxBytes = 1024 * 1024,
+        )
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) error("脚本内容为空")
+        if (trimmed.startsWith("<!DOCTYPE html", ignoreCase = true) ||
+            trimmed.startsWith("<html", ignoreCase = true)
+        ) {
+            error("目标链接返回的是网页而非 .user.js 脚本文件")
+        }
+        if (!UserScriptEngine.hasExecutableBody(trimmed)) {
+            error("目标文件仅包含脚本头（如 .meta.js），缺少可执行代码")
+        }
+        trimmed to finalUrl.ifBlank { cleanUrl }
+    }
+
+    private fun normalizeScriptUrl(raw: String): String =
+        raw.trim().substringBefore('#').trimEnd('/')
+
+    private fun findExistingUserScript(sourceUrl: String, parsedName: String): UserScriptItem? {
+        val normSource = normalizeScriptUrl(sourceUrl)
+        val list = repository.userScripts.value
+        if (normSource.isNotEmpty()) {
+            list.firstOrNull { normalizeScriptUrl(it.sourceUrl) == normSource }?.let { return it }
+        }
+        val cleanName = parsedName.trim()
+        if (cleanName.isNotEmpty() && cleanName != "未命名脚本") {
+            return list.firstOrNull { it.name.trim() == cleanName && it.sourceUrl.isNotBlank() }
+        }
+        return null
+    }
+
+    suspend fun installUserScriptFromUrl(rawUrl: String): Result<UserScriptItem> = runCatching {
+        val (code, finalUrl) = fetchUserScriptText(rawUrl)
+        val meta = UserScriptEngine.parseMetadata(code)
+        val preferredSource = UserScriptEngine.resolveDownloadSourceUrl("", meta).ifBlank { finalUrl }
+        val existing = findExistingUserScript(preferredSource, meta.name)
+            ?: findExistingUserScript(finalUrl, meta.name)
+        saveUserScript(
+            code = code,
+            existingId = existing?.id,
+            sourceUrlOverride = preferredSource,
+        ).getOrThrow()
+    }
+
+    suspend fun updateUserScriptFromUrl(scriptId: String): Result<Pair<UserScriptItem, Boolean>> = runCatching {
+        val existing = repository.userScripts.value.firstOrNull { it.id == scriptId }
+            ?: error("脚本不存在")
+        val parsedExisting = UserScriptEngine.parseMetadata(existing.code)
+        val fetchUrl = UserScriptEngine.resolveDownloadSourceUrl(existing.sourceUrl, parsedExisting)
+        if (fetchUrl.isBlank()) error("该脚本未记录可用的完整更新地址")
+        val (remoteCode, finalUrl) = fetchUserScriptText(fetchUrl)
+        if (remoteCode.trim() == existing.code.trim()) {
+            return@runCatching existing to false
+        }
+        val meta = UserScriptEngine.parseMetadata(remoteCode)
+        val nextSource = UserScriptEngine.resolveDownloadSourceUrl("", meta)
+            .ifBlank { existing.sourceUrl.trim().takeIf { !UserScriptEngine.isMetaOnlyUrl(it) }.orEmpty() }
+            .ifBlank { finalUrl }
+        val updated = saveUserScript(
+            code = remoteCode,
+            existingId = existing.id,
+            sourceUrlOverride = nextSource,
+        ).getOrThrow()
+        updated to true
+    }
+
+    suspend fun updateAllUserScripts(): Triple<Int, Int, Int> {
+        val snapshot = repository.userScripts.value.toList()
+        var updatedCount = 0
+        var upToDateCount = 0
+        var failedCount = 0
+        for (item in snapshot) {
+            val meta = UserScriptEngine.parseMetadata(item.code)
+            val hasRemote = UserScriptEngine.resolveDownloadSourceUrl(item.sourceUrl, meta).isNotBlank()
+            if (!hasRemote) continue
+            updateUserScriptFromUrl(item.id)
+                .onSuccess { (_, changed) ->
+                    if (changed) updatedCount++ else upToDateCount++
+                }
+                .onFailure {
+                    failedCount++
+                }
+        }
+        return Triple(updatedCount, upToDateCount, failedCount)
+    }
+
+    fun previewUserScriptFromUrl(url: String) {
+        val clean = url.trim()
+        if (!clean.startsWith("http://", ignoreCase = true) && !clean.startsWith("https://", ignoreCase = true)) {
+            return
+        }
+        _uiToast.value = "正在读取用户脚本…"
+        viewModelScope.launch {
+            runCatching {
+                val (code, finalUrl) = fetchUserScriptText(clean)
+                val meta = UserScriptEngine.parseMetadata(code)
+                val sourceUrl = UserScriptEngine.resolveDownloadSourceUrl("", meta).ifBlank { finalUrl }
+                val existing = findExistingUserScript(sourceUrl, meta.name)
+                    ?: findExistingUserScript(finalUrl, meta.name)
+                PendingUserScriptInstall(
+                    sourceUrl = sourceUrl,
+                    name = meta.name,
+                    version = meta.version,
+                    description = meta.description,
+                    matches = meta.matches,
+                    runAt = meta.runAt,
+                    code = code,
+                    existingScriptId = existing?.id,
+                    existingVersion = existing?.version.orEmpty(),
+                )
+            }.onSuccess { pending ->
+                _pendingUserScriptInstall.value = pending
+            }.onFailure { err ->
+                _uiToast.value = "脚本读取失败：${err.message ?: "请检查链接"}"
+            }
+        }
+    }
+
+    fun confirmPendingUserScriptInstall() {
+        val pending = _pendingUserScriptInstall.value ?: return
+        _pendingUserScriptInstall.value = null
+        saveUserScript(
+            code = pending.code,
+            existingId = pending.existingScriptId,
+            sourceUrlOverride = pending.sourceUrl,
+        ).onSuccess { saved ->
+            val verb = if (pending.existingScriptId != null) "已更新" else "已安装"
+            _uiToast.value = "$verb脚本：${saved.name} v${saved.version}"
+        }.onFailure { err ->
+            _uiToast.value = "脚本安装失败：${err.message ?: "格式异常"}"
+        }
+    }
+
+    fun dismissPendingUserScriptInstall() {
+        _pendingUserScriptInstall.value = null
     }
 
     fun toggleUserScript(id: String, enabled: Boolean) {

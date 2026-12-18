@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -70,6 +72,7 @@ import com.zweb.browser.ui.components.KinoCard
 import com.zweb.browser.ui.components.KinoDivider
 import com.zweb.browser.ui.components.KinoIconButton
 import com.zweb.browser.ui.components.KinoIcons
+import com.zweb.browser.ui.components.KinoLinearProgressBar
 import com.zweb.browser.ui.components.KinoModalBottomSheet
 import com.zweb.browser.ui.components.KinoTextField
 import com.zweb.browser.ui.theme.KinoTheme
@@ -136,6 +139,9 @@ fun ReaderModeOverlay(
     onChangeLineHeight: (Float) -> Unit,
     onChangeTheme: (ReaderTheme) -> Unit,
     onSelectChapter: (chapterIndex: Int, targetBlockIndex: Int) -> Unit = { _, _ -> },
+    onOpenWebChapter: (String) -> Unit = {},
+    onRequestWebToc: () -> Unit = {},
+    onOpenTocInBrowser: () -> Unit = {},
     onSaveProgress: (firstVisibleItemIndex: Int) -> Unit = {},
     onSearch: suspend (String) -> List<LocalTxtReaderEngine.ReaderSearchMatch> = { emptyList() },
     onDismiss: () -> Unit,
@@ -149,11 +155,15 @@ fun ReaderModeOverlay(
     var stylePanelOpen by remember { mutableStateOf(false) }
     var searchOpen by remember { mutableStateOf(false) }
     var tocOpen by remember { mutableStateOf(false) }
+    var tocReversed by remember { mutableStateOf(false) }
     val searchFieldState = rememberTextFieldState(initialText = "")
     var searchMatches by remember { mutableStateOf<List<LocalTxtReaderEngine.ReaderSearchMatch>>(emptyList()) }
     var activeMatchIdx by remember { mutableIntStateOf(0) }
     var activeSearchQuery by remember { mutableStateOf("") }
+    var searchResultsListOpen by remember { mutableStateOf(false) }
+    var isSearching by remember { mutableStateOf(false) }
     var chapterFilter by remember { mutableStateOf("") }
+    val searchResultsListState = rememberLazyListState()
 
     val latestSaveProgress by rememberUpdatedState(onSaveProgress)
     val latestOnSearch by rememberUpdatedState(onSearch)
@@ -179,6 +189,8 @@ fun ReaderModeOverlay(
             searchMatches = emptyList()
             activeMatchIdx = 0
             activeSearchQuery = ""
+            isSearching = false
+            searchResultsListOpen = false
             return@LaunchedEffect
         }
         snapshotFlow { searchFieldState.text.toString() }.collectLatest { raw ->
@@ -187,35 +199,37 @@ fun ReaderModeOverlay(
                 searchMatches = emptyList()
                 activeMatchIdx = 0
                 activeSearchQuery = ""
+                isSearching = false
+                searchResultsListOpen = false
             } else {
+                isSearching = true
                 delay(180L)
                 activeSearchQuery = q
                 val hits = latestOnSearch(q)
                 searchMatches = hits
+                isSearching = false
                 if (hits.isNotEmpty()) {
                     val curCh = latestChapterIndex
                     val curChIdx = hits.indexOfFirst { it.chapterIndex == curCh }
                     val targetIdx = if (curChIdx >= 0) curChIdx else 0
                     activeMatchIdx = targetIdx
-                    val hit = hits[targetIdx]
-                    if (state.isLocalTxt && hit.chapterIndex != curCh) {
-                        latestOnSelectChapter(hit.chapterIndex, hit.blockIndex + 1)
-                    } else {
-                        listState.animateScrollToItem((hit.blockIndex + 1).coerceAtLeast(0))
-                    }
                 } else {
                     activeMatchIdx = 0
                 }
+                searchResultsListOpen = true
             }
         }
     }
 
-    fun jumpToMatch(delta: Int) {
+    fun selectMatch(index: Int, closeList: Boolean = true) {
         val hits = searchMatches
         if (hits.isEmpty()) return
-        val nextIdx = (activeMatchIdx + delta + hits.size) % hits.size
-        activeMatchIdx = nextIdx
-        val hit = hits[nextIdx]
+        val safeIdx = index.coerceIn(0, hits.lastIndex)
+        activeMatchIdx = safeIdx
+        if (closeList) {
+            searchResultsListOpen = false
+        }
+        val hit = hits[safeIdx]
         if (state.isLocalTxt && hit.chapterIndex != state.currentChapterIndex) {
             onSelectChapter(hit.chapterIndex, hit.blockIndex + 1)
         } else {
@@ -225,11 +239,20 @@ fun ReaderModeOverlay(
         }
     }
 
+    fun jumpToMatch(delta: Int) {
+        val hits = searchMatches
+        if (hits.isEmpty()) return
+        val nextIdx = (activeMatchIdx + delta + hits.size) % hits.size
+        selectMatch(nextIdx, closeList = true)
+    }
+
     BackHandler {
         when {
             tocOpen -> tocOpen = false
+            searchResultsListOpen -> searchResultsListOpen = false
             searchOpen -> {
                 searchOpen = false
+                searchResultsListOpen = false
                 searchFieldState.clearText()
             }
             stylePanelOpen -> stylePanelOpen = false
@@ -286,8 +309,10 @@ fun ReaderModeOverlay(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            val subtitleText = if (state.isLocalTxt && state.chapters.isNotEmpty()) {
-                                "第 ${state.currentChapterIndex + 1}/${state.chapters.size} 章 · ${state.charsetName}"
+                            val subtitleText = if (state.chapters.size > 1) {
+                                val extra = if (state.isLocalTxt) state.charsetName else state.siteName
+                                if (extra.isNotBlank()) "第 ${state.currentChapterIndex + 1}/${state.chapters.size} 章 · $extra"
+                                else "第 ${state.currentChapterIndex + 1}/${state.chapters.size} 章"
                             } else {
                                 state.siteName
                             }
@@ -310,12 +335,16 @@ fun ReaderModeOverlay(
                             iconSize = 19.dp,
                             onClick = {
                                 searchOpen = !searchOpen
-                                if (searchOpen) stylePanelOpen = false
-                                else searchFieldState.clearText()
+                                if (searchOpen) {
+                                    stylePanelOpen = false
+                                } else {
+                                    searchResultsListOpen = false
+                                    searchFieldState.clearText()
+                                }
                             },
                         )
 
-                        if (state.chapters.size > 1) {
+                        if (state.chapters.size > 1 || state.tocUrl.isNotBlank()) {
                             KinoIconButton(
                                 icon = Icons.AutoMirrored.Rounded.FormatListBulleted,
                                 contentDescription = "章节目录",
@@ -325,6 +354,7 @@ fun ReaderModeOverlay(
                                 onClick = {
                                     chapterFilter = ""
                                     tocOpen = true
+                                    onRequestWebToc()
                                 },
                             )
                         }
@@ -399,19 +429,38 @@ fun ReaderModeOverlay(
                                     }
                                 },
                             )
-                            if (activeSearchQuery.isNotEmpty()) {
-                                val countLabel = if (searchMatches.isEmpty()) {
-                                    "0/0"
-                                } else {
-                                    "${activeMatchIdx + 1}/${searchMatches.size}"
+                            if (activeSearchQuery.isNotEmpty() || isSearching) {
+                                val countLabel = when {
+                                    isSearching -> "…"
+                                    searchMatches.isEmpty() -> "0/0"
+                                    else -> "${activeMatchIdx + 1}/${searchMatches.size}${if (searchResultsListOpen) " ▴" else " ▾"}"
                                 }
-                                Text(
-                                    text = countLabel,
-                                    color = if (searchMatches.isEmpty()) colors.error else palette.muted,
-                                    fontSize = 11.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
-                                )
+                                Surface(
+                                    onClick = {
+                                        if (searchMatches.isNotEmpty()) {
+                                            searchResultsListOpen = !searchResultsListOpen
+                                        }
+                                    },
+                                    enabled = searchMatches.isNotEmpty() && !isSearching,
+                                    shape = CircleShape,
+                                    color = if (searchResultsListOpen && searchMatches.isNotEmpty()) colors.primarySoft else palette.background,
+                                    border = BorderStroke(
+                                        0.6.dp,
+                                        if (searchResultsListOpen && searchMatches.isNotEmpty()) colors.primary.copy(alpha = 0.45f) else palette.border,
+                                    ),
+                                ) {
+                                    Text(
+                                        text = countLabel,
+                                        color = when {
+                                            !isSearching && searchMatches.isEmpty() -> colors.error
+                                            searchResultsListOpen && searchMatches.isNotEmpty() -> colors.primary
+                                            else -> palette.title
+                                        },
+                                        fontSize = 11.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                }
                             }
                             KinoIconButton(
                                 icon = Icons.Rounded.KeyboardArrowUp,
@@ -439,13 +488,25 @@ fun ReaderModeOverlay(
                                 iconSize = 17.dp,
                                 onClick = {
                                     searchOpen = false
+                                    searchResultsListOpen = false
                                     searchFieldState.clearText()
                                 },
                             )
                         }
                     }
 
-                    HorizontalDivider(thickness = 0.6.dp, color = palette.border)
+                    if (state.loading) {
+                        KinoLinearProgressBar(
+                            progress = null,
+                            color = colors.primary,
+                            trackColor = palette.border,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.5.dp),
+                        )
+                    } else {
+                        HorizontalDivider(thickness = 0.6.dp, color = palette.border)
+                    }
                 }
             }
 
@@ -571,15 +632,19 @@ fun ReaderModeOverlay(
                 }
             }
 
-            LazyColumn(
-                state = listState,
+            Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth()
-                    .navigationBarsPadding(),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 22.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                    .fillMaxWidth(),
             ) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .navigationBarsPadding(),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 22.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
                 item(key = "reader_header") {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -722,8 +787,10 @@ fun ReaderModeOverlay(
                     }
                 }
 
-                if (state.isLocalTxt && state.chapters.size > 1) {
-                    item(key = "chapter_nav_${state.currentChapterIndex}") {
+                val hasBottomNav = (state.isLocalTxt && state.chapters.size > 1) ||
+                    (!state.isLocalTxt && (state.prevUrl.isNotBlank() || state.nextUrl.isNotBlank() || state.tocUrl.isNotBlank() || state.chapters.size > 1))
+                if (hasBottomNav) {
+                    item(key = "chapter_nav_${state.currentChapterIndex}_${state.sourceUrl}") {
                         Spacer(modifier = Modifier.height(10.dp))
                         HorizontalDivider(thickness = 0.6.dp, color = palette.border)
                         Spacer(modifier = Modifier.height(14.dp))
@@ -731,10 +798,30 @@ fun ReaderModeOverlay(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            val hasPrev = state.currentChapterIndex > 0
-                            val hasNext = state.currentChapterIndex < state.chapters.lastIndex
+                            val hasPrev = if (state.isLocalTxt) {
+                                state.currentChapterIndex > 0
+                            } else {
+                                !state.loading && (state.prevUrl.isNotBlank() ||
+                                    (state.currentChapterIndex > 0 && state.chapters.getOrNull(state.currentChapterIndex - 1)?.url?.isNotBlank() == true))
+                            }
+                            val hasNext = if (state.isLocalTxt) {
+                                state.currentChapterIndex < state.chapters.lastIndex
+                            } else {
+                                !state.loading && (state.nextUrl.isNotBlank() ||
+                                    (state.currentChapterIndex < state.chapters.lastIndex && state.chapters.getOrNull(state.currentChapterIndex + 1)?.url?.isNotBlank() == true))
+                            }
+                            val showTocBtn = state.isLocalTxt || state.tocUrl.isNotBlank() || state.chapters.size > 1
                             Surface(
-                                onClick = { onSelectChapter(state.currentChapterIndex - 1, 0) },
+                                onClick = {
+                                    if (state.isLocalTxt) {
+                                        onSelectChapter(state.currentChapterIndex - 1, 0)
+                                    } else {
+                                        val target = state.prevUrl.ifBlank {
+                                            state.chapters.getOrNull(state.currentChapterIndex - 1)?.url.orEmpty()
+                                        }
+                                        if (target.isNotBlank()) onOpenWebChapter(target)
+                                    }
+                                },
                                 enabled = hasPrev,
                                 shape = CircleShape,
                                 color = palette.surface,
@@ -746,37 +833,56 @@ fun ReaderModeOverlay(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = "上一章",
+                                        text = if (state.isLocalTxt) "上一章" else state.prevLabel.ifBlank { "上一章" },
                                         color = if (hasPrev) palette.title else palette.muted,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
+                                }
+                            }
+                            if (showTocBtn) {
+                                Surface(
+                                    onClick = {
+                                        chapterFilter = ""
+                                        tocOpen = true
+                                        onRequestWebToc()
+                                    },
+                                    shape = CircleShape,
+                                    color = palette.surface,
+                                    border = BorderStroke(0.6.dp, palette.border),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(vertical = 10.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        val tocLabel = if (state.chapters.size > 1) {
+                                            "目录 ${state.currentChapterIndex + 1}/${state.chapters.size}"
+                                        } else {
+                                            "目录"
+                                        }
+                                        Text(
+                                            text = tocLabel,
+                                            color = palette.title,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
                                 }
                             }
                             Surface(
                                 onClick = {
-                                    chapterFilter = ""
-                                    tocOpen = true
+                                    if (state.isLocalTxt) {
+                                        onSelectChapter(state.currentChapterIndex + 1, 0)
+                                    } else {
+                                        val target = state.nextUrl.ifBlank {
+                                            state.chapters.getOrNull(state.currentChapterIndex + 1)?.url.orEmpty()
+                                        }
+                                        if (target.isNotBlank()) onOpenWebChapter(target)
+                                    }
                                 },
-                                shape = CircleShape,
-                                color = palette.surface,
-                                border = BorderStroke(0.6.dp, palette.border),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(vertical = 10.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = "目录 ${state.currentChapterIndex + 1}/${state.chapters.size}",
-                                        color = palette.title,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                }
-                            }
-                            Surface(
-                                onClick = { onSelectChapter(state.currentChapterIndex + 1, 0) },
                                 enabled = hasNext,
                                 shape = CircleShape,
                                 color = if (hasNext) colors.primary else palette.surface,
@@ -788,10 +894,12 @@ fun ReaderModeOverlay(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = "下一章",
+                                        text = if (state.isLocalTxt) "下一章" else state.nextLabel.ifBlank { "下一章" },
                                         color = if (hasNext) Color.White else palette.muted,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
@@ -799,66 +907,342 @@ fun ReaderModeOverlay(
                     }
                 }
             }
+
+            if (searchOpen && searchResultsListOpen && (activeSearchQuery.isNotEmpty() || isSearching)) {
+                LaunchedEffect(searchResultsListOpen, searchMatches) {
+                    if (searchResultsListOpen && searchMatches.isNotEmpty()) {
+                        searchResultsListState.scrollToItem(activeMatchIdx.coerceIn(0, searchMatches.lastIndex))
+                    }
+                }
+                Surface(
+                    color = palette.background,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .navigationBarsPadding(),
+                ) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surface)
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            val summaryText = when {
+                                isSearching -> "正在搜索全文…"
+                                searchMatches.isEmpty() -> "未找到匹配内容"
+                                else -> "共 ${searchMatches.size}${if (searchMatches.size >= 500) "+" else ""} 处匹配 · 点击跳转"
+                            }
+                            Text(
+                                text = summaryText,
+                                color = palette.muted,
+                                fontSize = 12.sp,
+                            )
+                            Surface(
+                                onClick = { searchResultsListOpen = false },
+                                shape = CircleShape,
+                                color = palette.background,
+                                border = BorderStroke(0.6.dp, palette.border),
+                            ) {
+                                Text(
+                                    text = "收起",
+                                    color = palette.title,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                        HorizontalDivider(thickness = 0.6.dp, color = palette.border)
+                        if (isSearching) {
+                            KinoLinearProgressBar(
+                                progress = null,
+                                color = colors.primary,
+                                trackColor = palette.border,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp),
+                            )
+                        } else if (searchMatches.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 24.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "未找到与「$activeSearchQuery」匹配的内容",
+                                    color = palette.muted,
+                                    fontSize = 13.5.sp,
+                                )
+                            }
+                        } else {
+                            LazyColumn(
+                                state = searchResultsListState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(vertical = 6.dp),
+                            ) {
+                                itemsIndexed(searchMatches) { idx, hit ->
+                                    if (idx > 0) {
+                                        HorizontalDivider(
+                                            thickness = 0.6.dp,
+                                            color = palette.border,
+                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                        )
+                                    }
+                                    val isSelected = idx == activeMatchIdx
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(if (isSelected) colors.primary.copy(alpha = 0.08f) else Color.Transparent)
+                                            .clickable { selectMatch(idx, closeList = true) }
+                                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = hit.chapterTitle.ifBlank { "第 ${hit.chapterIndex + 1} 章" },
+                                                color = if (isSelected) colors.primary else palette.muted,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            if (hit.chapterIndex == state.currentChapterIndex) {
+                                                Text(
+                                                    text = "当前章",
+                                                    color = colors.primary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                            }
+                                            Text(
+                                                text = "#${idx + 1}",
+                                                color = palette.muted,
+                                                fontSize = 11.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                            )
+                                        }
+                                        Text(
+                                            text = buildHighlightedReaderText(
+                                                text = hit.snippet,
+                                                query = activeSearchQuery,
+                                                isActiveBlock = false,
+                                                activeStart = -1,
+                                                activeEnd = -1,
+                                                passiveHighlightBg = colors.warning.copy(alpha = 0.34f),
+                                                activeHighlightBg = colors.primary,
+                                                activeTextColor = Color.White,
+                                            ),
+                                            color = palette.body,
+                                            fontSize = 13.5.sp,
+                                            lineHeight = 20.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            }
         }
     }
 
     if (tocOpen) {
-        val visibleChapters = remember(state.chapters, chapterFilter) {
+        val visibleChapters = remember(state.chapters, chapterFilter, tocReversed) {
             val f = chapterFilter.trim().lowercase()
-            if (f.isEmpty()) state.chapters else state.chapters.filter { it.title.lowercase().contains(f) }
+            val filtered = if (f.isEmpty()) state.chapters else state.chapters.filter { it.title.lowercase().contains(f) }
+            if (tocReversed) filtered.asReversed() else filtered
         }
+        val tocListState = rememberLazyListState()
+        LaunchedEffect(tocOpen, state.chapters.size, state.currentChapterIndex) {
+            if (tocOpen && chapterFilter.isBlank() && visibleChapters.isNotEmpty()) {
+                val target = visibleChapters.indexOfFirst { it.index == state.currentChapterIndex }
+                if (target >= 0) {
+                    tocListState.scrollToItem(target)
+                }
+            }
+        }
+        val tocTitle = if (state.chapters.isNotEmpty()) "章节目录（${state.chapters.size}）" else "章节目录"
         KinoModalBottomSheet(
             onDismiss = { tocOpen = false },
-            title = "章节目录（${state.chapters.size}）",
+            title = tocTitle,
         ) { hide ->
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                KinoTextField(
-                    value = chapterFilter,
-                    onValueChange = { chapterFilter = it },
-                    placeholder = "筛选章节标题…",
-                )
-                KinoCard(modifier = Modifier.fillMaxWidth()) {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(340.dp),
+                if (state.tocLoading) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        items(visibleChapters, key = { it.index }) { ch ->
-                            val isCurrent = ch.index == state.currentChapterIndex
-                            if (ch.index != visibleChapters.firstOrNull()?.index) {
-                                KinoDivider(horizontalInset = 14.dp)
-                            }
+                        Text(
+                            text = "正在抓取网页章节目录…",
+                            color = colors.textMuted,
+                            fontSize = 12.sp,
+                        )
+                        KinoLinearProgressBar(
+                            progress = null,
+                            color = colors.primary,
+                            trackColor = colors.surfaceTrack,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp),
+                        )
+                    }
+                }
+                if (state.chapters.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        KinoTextField(
+                            value = chapterFilter,
+                            onValueChange = { chapterFilter = it },
+                            placeholder = "筛选章节标题…",
+                            modifier = Modifier.weight(1f),
+                        )
+                        Surface(
+                            onClick = {
+                                tocReversed = !tocReversed
+                                scope.launch { tocListState.scrollToItem(0) }
+                            },
+                            shape = CircleShape,
+                            color = if (tocReversed) colors.primarySoft else colors.surfaceSubtle,
+                            border = BorderStroke(
+                                0.6.dp,
+                                if (tocReversed) colors.primary.copy(alpha = 0.45f) else colors.borderHairline,
+                            ),
+                        ) {
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        hide()
-                                        onSelectChapter(ch.index, 0)
-                                    }
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Text(
-                                    text = ch.title,
-                                    color = if (isCurrent) colors.primary else colors.textPrimary,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
+                                Icon(
+                                    imageVector = Icons.Rounded.SwapVert,
+                                    contentDescription = if (tocReversed) "切换为正序" else "切换为倒序",
+                                    tint = if (tocReversed) colors.primary else colors.textSecondary,
+                                    modifier = Modifier.size(16.dp),
                                 )
-                                if (isCurrent) {
+                                Text(
+                                    text = if (tocReversed) "倒序" else "正序",
+                                    color = if (tocReversed) colors.primaryDeep else colors.textSecondary,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
+                if (!state.isLocalTxt && !state.tocLoading && state.chapters.isEmpty()) {
+                    KinoCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 18.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "未能自动解析出目录列表",
+                                color = colors.textSecondary,
+                                fontSize = 13.sp,
+                            )
+                            if (state.tocUrl.isNotBlank()) {
+                                Surface(
+                                    onClick = {
+                                        hide()
+                                        onOpenTocInBrowser()
+                                    },
+                                    shape = CircleShape,
+                                    color = colors.primarySoft,
+                                ) {
                                     Text(
-                                        text = "当前",
-                                        color = colors.primary,
-                                        fontSize = 11.5.sp,
+                                        text = "在原网页打开目录",
+                                        color = colors.primaryDeep,
+                                        fontSize = 12.5.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(start = 8.dp),
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
                                     )
+                                }
+                            }
+                        }
+                    }
+                } else if (state.chapters.isNotEmpty() && visibleChapters.isEmpty()) {
+                    KinoCard(modifier = Modifier.fillMaxWidth()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 22.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "未找到匹配的章节",
+                                color = colors.textSecondary,
+                                fontSize = 13.sp,
+                            )
+                        }
+                    }
+                } else if (visibleChapters.isNotEmpty()) {
+                    KinoCard(modifier = Modifier.fillMaxWidth()) {
+                        LazyColumn(
+                            state = tocListState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(340.dp),
+                        ) {
+                            itemsIndexed(visibleChapters, key = { _, ch -> ch.index }) { rowIdx, ch ->
+                                val isCurrent = ch.index == state.currentChapterIndex
+                                if (rowIdx > 0) {
+                                    KinoDivider(horizontalInset = 14.dp)
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            hide()
+                                            when {
+                                                state.isLocalTxt -> onSelectChapter(ch.index, 0)
+                                                ch.url.isNotBlank() -> onOpenWebChapter(ch.url)
+                                                ch.anchorBlockIndex >= 0 -> scope.launch {
+                                                    listState.animateScrollToItem((ch.anchorBlockIndex + 1).coerceAtLeast(0))
+                                                }
+                                            }
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = ch.title,
+                                        color = if (isCurrent) colors.primary else colors.textPrimary,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (isCurrent) {
+                                        Text(
+                                            text = "当前",
+                                            color = colors.primary,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(start = 8.dp),
+                                        )
+                                    }
                                 }
                             }
                         }

@@ -55,6 +55,7 @@ import com.zweb.browser.model.PageTranslateMode
 import com.zweb.browser.model.PageTranslateState
 import com.zweb.browser.model.PrivacyShieldConfig
 import com.zweb.browser.model.ReaderBlock
+import com.zweb.browser.model.ReaderChapterItem
 import com.zweb.browser.model.ReaderModeState
 import com.zweb.browser.model.SubtitleOption
 import com.zweb.browser.model.TranslateTargetLang
@@ -94,6 +95,7 @@ interface SnifferCallbacks {
     fun onContextMenuRequested(tabId: String, target: WebContextMenuTarget) {}
     fun onFileChooserRequested(tabId: String, prompt: FileChooserPrompt) {}
     fun onGenericDownloadRequested(tabId: String, prompt: GenericDownloadPrompt) {}
+    fun onUserScriptUrlIntercepted(tabId: String, url: String) {}
     fun onExternalAppSchemeRequested(tabId: String, prompt: ExternalSchemePrompt) {}
     fun onHttpAuthRequested(tabId: String, prompt: HttpAuthPrompt) {}
     fun onWebPermissionRequested(tabId: String, prompt: WebPermissionPrompt) {}
@@ -101,6 +103,14 @@ interface SnifferCallbacks {
     fun onFindInPageUpdated(tabId: String, activeMatchOrdinal: Int, numberOfMatches: Int, isDoneCounting: Boolean) {}
     fun onPageError(tabId: String, error: WebPageError?) {}
     fun onPageCommitted(tabId: String, url: String) {}
+    fun onPageFinishedForReader(tabId: String, url: String) {}
+    fun onReadablePageDetected(
+        tabId: String,
+        url: String,
+        title: String,
+        isNovel: Boolean,
+        hasNextChapter: Boolean,
+    ) {}
     fun onPageTranslateStatusChanged(tabId: String, state: PageTranslateState) {}
     fun onElementPicked(
         tabId: String,
@@ -842,6 +852,10 @@ class ZWebViewController(
             val guessed = runCatching {
                 URLUtil.guessFileName(cleanUrl, contentDisposition, mimetype)
             }.getOrDefault("download")
+            if (UserScriptEngine.isUserScriptUrl(cleanUrl) || guessed.lowercase().endsWith(".user.js")) {
+                mainHandler.post { callbacks.onUserScriptUrlIntercepted(tab.tabId, cleanUrl) }
+                return@setDownloadListener
+            }
             val lowerMime = mimetype.orEmpty().trim().lowercase()
             val isApk = lowerMime == "application/vnd.android.package-archive" ||
                 guessed.lowercase().endsWith(".apk") ||
@@ -1247,6 +1261,10 @@ class ZWebViewController(
                     callbacks.onExternalRedirectRequested(tab.tabId, sourceHost, effectiveTargetUrl, isKnownAd)
                     return true
                 }
+                if (isMainFrame && isUserGesture && UserScriptEngine.isUserScriptUrl(effectiveTargetUrl)) {
+                    mainHandler.post { callbacks.onUserScriptUrlIntercepted(tab.tabId, effectiveTargetUrl) }
+                    return true
+                }
                 if (cleanedApplied) {
                     allowOneShotUrl(effectiveTargetUrl)
                     view?.loadUrl(effectiveTargetUrl)
@@ -1419,6 +1437,9 @@ class ZWebViewController(
                         canBack = view?.canGoBack() == true,
                         canForward = view?.canGoForward() == true,
                     )
+                    if (safeUrl.startsWith("http://", ignoreCase = true) || safeUrl.startsWith("https://", ignoreCase = true)) {
+                        callbacks.onPageFinishedForReader(tab.tabId, safeUrl)
+                    }
                 }
             }
 
@@ -2203,6 +2224,29 @@ class ZWebViewController(
         if (blocks.isEmpty()) {
             return ReaderModeState(visible = false, errorMessage = "当前页面正文内容较少")
         }
+        val prevUrl = root.optString("prevUrl").trim()
+        val prevLabel = root.optString("prevLabel").trim()
+        val nextUrl = root.optString("nextUrl").trim()
+        val nextLabel = root.optString("nextLabel").trim()
+        val tocUrl = root.optString("tocUrl").trim()
+        val headingChapters = if (tocUrl.isBlank()) {
+            val h2List = blocks.mapIndexedNotNull { idx, block ->
+                if (block.type == "h2" && block.text.isNotBlank()) idx to block.text else null
+            }
+            if (h2List.size >= 2) {
+                h2List.mapIndexed { chapterIdx, (blockIdx, title) ->
+                    ReaderChapterItem(
+                        index = chapterIdx,
+                        title = title,
+                        anchorBlockIndex = blockIdx,
+                    )
+                }
+            } else {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
         return ReaderModeState(
             visible = true,
             loading = false,
@@ -2211,8 +2255,54 @@ class ZWebViewController(
             siteName = root.optString("siteName").trim(),
             sourceUrl = sourceUrl,
             blocks = blocks,
+            chapters = headingChapters,
+            prevUrl = prevUrl,
+            prevLabel = prevLabel,
+            nextUrl = nextUrl,
+            nextLabel = nextLabel,
+            tocUrl = tocUrl,
             errorMessage = null,
         )
+    }
+
+    fun probeReadablePage(tabId: String) {
+        val tab = tabContexts[tabId] ?: return
+        val probeUrl = tab.currentPageUrl
+        if (!probeUrl.startsWith("http://", ignoreCase = true) && !probeUrl.startsWith("https://", ignoreCase = true)) {
+            return
+        }
+        val runJs = Runnable {
+            if (!tabContexts.containsKey(tabId)) return@Runnable
+            val curUrl = tab.currentPageUrl
+            if (!curUrl.startsWith("http://", ignoreCase = true) && !curUrl.startsWith("https://", ignoreCase = true)) {
+                return@Runnable
+            }
+            runCatching {
+                tab.webView.evaluateJavascript(READABLE_PAGE_PROBE_JS) { evalResult ->
+                    if (!tabContexts.containsKey(tabId) || tab.currentPageUrl != curUrl) return@evaluateJavascript
+                    val innerJson = runCatching {
+                        org.json.JSONTokener(evalResult).nextValue() as? String
+                    }.getOrNull() ?: return@evaluateJavascript
+                    val obj = runCatching { JSONObject(innerJson) }.getOrNull() ?: return@evaluateJavascript
+                    if (!obj.optBoolean("readable", false)) return@evaluateJavascript
+                    val title = obj.optString("title").trim().ifBlank { tab.currentPageTitle }.ifBlank { curUrl }
+                    val isNovel = obj.optBoolean("isNovel", false)
+                    val hasNext = obj.optBoolean("hasNext", false)
+                    callbacks.onReadablePageDetected(
+                        tabId = tabId,
+                        url = curUrl,
+                        title = title,
+                        isNovel = isNovel,
+                        hasNextChapter = hasNext,
+                    )
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runJs.run()
+        } else {
+            mainHandler.post(runJs)
+        }
     }
 
     fun setElementPickerActive(tabId: String, active: Boolean) {
@@ -2653,6 +2743,38 @@ class ZWebViewController(
             """^[.#](?:adsbox|pub_300x250|pub_300x250m|pub_728x90|text-ad|textAd|text_ad|text_ads|text-ads|afs_ads|ad-bait|ad_bait)$""",
             RegexOption.IGNORE_CASE,
         )
+        private val READABLE_PAGE_PROBE_JS = """
+            (function(){
+              try{
+                var href=String((window.location&&window.location.href)||'');
+                var host=String((window.location&&window.location.hostname)||'').toLowerCase();
+                var path=String((window.location&&window.location.pathname)||'/');
+                if(!/^https?:\/\//i.test(href))return JSON.stringify({readable:false});
+                if(/^(?:www\.)?(?:google|bing|baidu|duckduckgo|sogou|so|youtube|m\.youtube|bilibili|douyin|tiktok|v\.qq|iqiyi|youku|github)\./i.test(host))return JSON.stringify({readable:false});
+                if(document.querySelector('video')&&!/\b(?:content|chapter|read)\b/i.test(path))return JSON.stringify({readable:false});
+                var hasNext=false,isNovel=false;
+                var links=document.querySelectorAll('a[href]');
+                for(var i=0;i<links.length&&i<300;i++){
+                  var t=String(links[i].innerText||links[i].textContent||'').replace(/\s+/g,' ').trim();
+                  if(/^(?:下一章|下一节|下一回|后一章|下一篇|next\s*chapter)$/i.test(t)){hasNext=true;isNovel=true;break;}
+                  if(/^(?:上一章|上一节|上一回|章节目录|目录|返回目录)$/i.test(t)){isNovel=true;}
+                }
+                var root=document.querySelector('#content,#chaptercontent,#BookText,#nr,#nr1,.read-content,.content_read,.txtnav,.showtxt,article,main [role="main"],.article-content,.post-content,.entry-content,#js_content,#article_content');
+                var textLen=0;
+                if(root){
+                  textLen=String(root.innerText||root.textContent||'').replace(/\s+/g,' ').trim().length;
+                }else if(isNovel){
+                  textLen=String((document.body&&document.body.innerText)||'').replace(/\s+/g,' ').trim().length;
+                }
+                if(!isNovel&&(!path||path==='/'))return JSON.stringify({readable:false});
+                var ok=(isNovel&&textLen>=220)||(!isNovel&&textLen>=520);
+                if(!ok)return JSON.stringify({readable:false});
+                var h1=document.querySelector('h1');
+                var title=(h1&&h1.innerText?h1.innerText.trim():'')||String(document.title||'').trim();
+                return JSON.stringify({readable:true,isNovel:isNovel,hasNext:hasNext,title:title});
+              }catch(_){return JSON.stringify({readable:false});}
+            })();
+        """.trimIndent()
 
         internal fun extractDocumentStartOrigin(rawUrl: String): String {
             val clean = rawUrl.trim()

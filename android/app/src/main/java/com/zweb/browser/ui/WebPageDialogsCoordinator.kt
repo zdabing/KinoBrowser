@@ -88,6 +88,7 @@ fun WebPageDialogsCoordinator(viewModel: BrowserViewModel) {
     val permPrompt by viewModel.webPermissionPrompt.collectAsState()
     val jsDialogPrompt by viewModel.jsDialogPrompt.collectAsState()
     val siteInfoOpen by viewModel.siteInfoOpen.collectAsState()
+    val pendingUserScript by viewModel.pendingUserScriptInstall.collectAsState()
 
     contextTarget?.let { target ->
         val title = when {
@@ -552,6 +553,92 @@ fun WebPageDialogsCoordinator(viewModel: BrowserViewModel) {
                             },
                         )
                     }
+                }
+            }
+        }
+    }
+
+    pendingUserScript?.let { pending ->
+        val isUpdate = pending.existingScriptId != null
+        KinoModalBottomSheet(
+            onDismiss = { viewModel.dismissPendingUserScriptInstall() },
+            title = if (isUpdate) "更新用户脚本" else "安装用户脚本",
+            subtitle = AdBlockFilter.extractHost(pending.sourceUrl).ifBlank { pending.sourceUrl },
+        ) { hide ->
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                KinoCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = pending.name,
+                                color = colors.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                            )
+                            val verLabel = if (isUpdate && pending.existingVersion.isNotBlank()) {
+                                "v${pending.existingVersion} → v${pending.version}"
+                            } else {
+                                "v${pending.version}"
+                            }
+                            KinoBadgePill(
+                                text = verLabel,
+                                containerColor = colors.primarySoft,
+                                contentColor = colors.primaryDeep,
+                            )
+                        }
+                        if (pending.description.isNotBlank()) {
+                            Text(
+                                text = pending.description,
+                                color = colors.textSecondary,
+                                fontSize = 12.5.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        val matchSummary = pending.matches.take(3).joinToString(" · ") +
+                            if (pending.matches.size > 3) " (+${pending.matches.size - 3})" else ""
+                        Text(
+                            text = "生效规则（${pending.runAt}）：$matchSummary",
+                            color = colors.textMuted,
+                            fontSize = 11.5.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    KinoSecondaryPillButton(
+                        text = "取消",
+                        onClick = {
+                            hide()
+                            viewModel.dismissPendingUserScriptInstall()
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    KinoPrimaryPillButton(
+                        text = if (isUpdate) "确认更新" else "确认安装",
+                        onClick = {
+                            hide()
+                            viewModel.confirmPendingUserScriptInstall()
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
         }

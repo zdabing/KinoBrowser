@@ -374,6 +374,18 @@ data class ReaderBlock(
 data class ReaderChapterItem(
     val index: Int,
     val title: String,
+    val url: String = "",
+    val anchorBlockIndex: Int = -1,
+)
+
+@Immutable
+data class ReaderOfferBanner(
+    val tabId: String,
+    val url: String,
+    val host: String,
+    val title: String,
+    val isNovel: Boolean = false,
+    val hasNextChapter: Boolean = false,
 )
 
 @Immutable
@@ -402,6 +414,12 @@ data class ReaderModeState(
     val currentChapterIndex: Int = 0,
     val initialScrollBlockIndex: Int = 0,
     val scrollNonce: Int = 0,
+    val prevUrl: String = "",
+    val prevLabel: String = "",
+    val nextUrl: String = "",
+    val nextLabel: String = "",
+    val tocUrl: String = "",
+    val tocLoading: Boolean = false,
 )
 
 @Immutable
@@ -426,7 +444,21 @@ data class UserScriptItem(
     val runAt: String = "document-end",
     val enabled: Boolean = true,
     val code: String = "",
+    val sourceUrl: String = "",
     val updatedAtMs: Long = System.currentTimeMillis(),
+)
+
+@Immutable
+data class PendingUserScriptInstall(
+    val sourceUrl: String,
+    val name: String,
+    val version: String,
+    val description: String,
+    val matches: List<String>,
+    val runAt: String,
+    val code: String,
+    val existingScriptId: String? = null,
+    val existingVersion: String = "",
 )
 
 enum class PageTranslateMode {

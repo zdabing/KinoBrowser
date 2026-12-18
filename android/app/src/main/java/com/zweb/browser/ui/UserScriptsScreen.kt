@@ -1,5 +1,7 @@
 package com.zweb.browser.ui
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.zweb.browser.browser.AdBlockFilter
 import com.zweb.browser.browser.UserScriptEngine
 import com.zweb.browser.model.UserScriptItem
 import com.zweb.browser.ui.components.KinoBadgePill
@@ -46,6 +49,7 @@ import com.zweb.browser.ui.components.KinoCard
 import com.zweb.browser.ui.components.KinoDivider
 import com.zweb.browser.ui.components.KinoEmptyStateCard
 import com.zweb.browser.ui.components.KinoIcons
+import com.zweb.browser.ui.components.KinoLinearProgressBar
 import com.zweb.browser.ui.components.KinoModalBottomSheet
 import com.zweb.browser.ui.components.KinoPrimaryPillButton
 import com.zweb.browser.ui.components.KinoSwitch
@@ -73,6 +77,18 @@ fun UserScriptsScreen(
     var editingScript by remember { mutableStateOf<UserScriptItem?>(null) }
     var editorOpen by remember { mutableStateOf(false) }
     var codeDraft by remember { mutableStateOf("") }
+    var urlInstallOpen by remember { mutableStateOf(false) }
+    var urlDraft by remember { mutableStateOf("") }
+    var urlInstalling by remember { mutableStateOf(false) }
+    var updatingAll by remember { mutableStateOf(false) }
+    var updatingScriptIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    fun readClipboardText(): String {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
+        val clip = cm.primaryClip ?: return ""
+        if (clip.itemCount <= 0) return ""
+        return clip.getItemAt(0).coerceToText(context)?.toString().orEmpty()
+    }
 
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -116,6 +132,15 @@ fun UserScriptsScreen(
         }
     }
 
+    val updatableCount = remember(scripts) {
+        scripts.count { item ->
+            UserScriptEngine.resolveDownloadSourceUrl(
+                item.sourceUrl,
+                UserScriptEngine.parseMetadata(item.code),
+            ).isNotBlank()
+        }
+    }
+
     Scaffold(
         containerColor = colors.background,
         topBar = {
@@ -124,6 +149,15 @@ fun UserScriptsScreen(
                 onBack = onBack,
                 actions = {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        KinoTopBarActionPill(
+                            text = "URL",
+                            containerColor = colors.surfaceSubtle,
+                            contentColor = colors.textPrimary,
+                            onClick = {
+                                urlDraft = ""
+                                urlInstallOpen = true
+                            },
+                        )
                         KinoTopBarActionPill(
                             text = "导入",
                             containerColor = colors.surfaceSubtle,
@@ -137,7 +171,7 @@ fun UserScriptsScreen(
                             contentColor = colors.primaryDeep,
                             onClick = {
                                 editingScript = null
-                                codeDraft = UserScriptEngine.SAMPLE_SCRIPT
+                                codeDraft = ""
                                 editorOpen = true
                             },
                         )
@@ -158,16 +192,59 @@ fun UserScriptsScreen(
                     KinoEmptyStateCard(
                         icon = KinoIcons.Code,
                         title = "暂无用户脚本",
-                        description = "支持标准油猴 .user.js（@match / @exclude / @run-at / GM_addStyle / GM_getValue）",
-                        actionLabel = "添加示例脚本",
+                        description = "支持通过 URL 安装、本地导入 .user.js 或手动粘贴脚本代码",
+                        actionLabel = "从 URL 安装",
                         onAction = {
-                            editingScript = null
-                            codeDraft = UserScriptEngine.SAMPLE_SCRIPT
-                            editorOpen = true
+                            urlDraft = ""
+                            urlInstallOpen = true
                         },
                     )
                 }
             } else {
+                if (updatableCount > 0) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "共 ${scripts.size} 个脚本（$updatableCount 个支持检查更新）",
+                                color = colors.textMuted,
+                                fontSize = 12.sp,
+                            )
+                            Surface(
+                                onClick = {
+                                    if (!updatingAll) {
+                                        updatingAll = true
+                                        scope.launch {
+                                            val (updated, latest, failed) = viewModel.updateAllUserScripts()
+                                            updatingAll = false
+                                            val msg = when {
+                                                updated > 0 && failed == 0 -> "已更新 $updated 个脚本，$latest 个已是最新"
+                                                updated > 0 -> "已更新 $updated 个，$latest 个最新，$failed 个失败"
+                                                failed > 0 -> "$failed 个脚本检查更新失败"
+                                                else -> "全部 $latest 个远程脚本均已是最新版本"
+                                            }
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                },
+                                enabled = !updatingAll,
+                                shape = CircleShape,
+                                color = colors.primarySoft,
+                            ) {
+                                Text(
+                                    text = if (updatingAll) "正在更新…" else "全部更新",
+                                    color = colors.primaryDeep,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
+                }
                 items(scripts, key = { it.id }) { item ->
                     KinoCard(
                         modifier = Modifier.fillMaxWidth(),
@@ -219,6 +296,16 @@ fun UserScriptsScreen(
                             )
                         }
 
+                        val remoteUrl = remember(item.sourceUrl, item.code) {
+                            UserScriptEngine.resolveDownloadSourceUrl(
+                                item.sourceUrl,
+                                UserScriptEngine.parseMetadata(item.code),
+                            )
+                        }
+                        val sourceHost = remember(remoteUrl) {
+                            if (remoteUrl.isNotBlank()) AdBlockFilter.extractHost(remoteUrl) else ""
+                        }
+
                         Spacer(modifier = Modifier.height(10.dp))
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -229,6 +316,13 @@ fun UserScriptsScreen(
                                 containerColor = colors.primarySoft,
                                 contentColor = colors.primary,
                             )
+                            if (sourceHost.isNotBlank()) {
+                                KinoBadgePill(
+                                    text = sourceHost,
+                                    containerColor = colors.shieldSoft,
+                                    contentColor = colors.shield,
+                                )
+                            }
                             item.matches.take(3).forEach { m ->
                                 KinoBadgePill(
                                     text = m,
@@ -253,6 +347,47 @@ fun UserScriptsScreen(
                             horizontalArrangement = Arrangement.End,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            val isUpdatingThis = item.id in updatingScriptIds
+                            if (remoteUrl.isNotBlank()) {
+                                Surface(
+                                    onClick = {
+                                        if (!isUpdatingThis && !updatingAll) {
+                                            updatingScriptIds = updatingScriptIds + item.id
+                                            scope.launch {
+                                                viewModel.updateUserScriptFromUrl(item.id)
+                                                    .onSuccess { (updatedItem, changed) ->
+                                                        val msg = if (changed) {
+                                                            "已更新：${updatedItem.name} v${updatedItem.version}"
+                                                        } else {
+                                                            "${updatedItem.name} 已是最新版本"
+                                                        }
+                                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                                    }
+                                                    .onFailure { err ->
+                                                        Toast.makeText(
+                                                            context,
+                                                            "更新失败：${err.message ?: "请检查网络"}",
+                                                            Toast.LENGTH_SHORT,
+                                                        ).show()
+                                                    }
+                                                updatingScriptIds = updatingScriptIds - item.id
+                                            }
+                                        }
+                                    },
+                                    enabled = !isUpdatingThis && !updatingAll,
+                                    shape = CircleShape,
+                                    color = colors.shieldSoft,
+                                ) {
+                                    Text(
+                                        text = if (isUpdatingThis) "更新中…" else "检查更新",
+                                        color = colors.shield,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.size(8.dp))
+                            }
                             Surface(
                                 onClick = {
                                     viewModel.deleteUserScript(item.id)
@@ -294,6 +429,118 @@ fun UserScriptsScreen(
         }
     }
 
+    if (urlInstallOpen) {
+        KinoModalBottomSheet(onDismiss = { if (!urlInstalling) urlInstallOpen = false }) { hide ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "从 URL 安装脚本",
+                        color = colors.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Surface(
+                        onClick = {
+                            val clip = readClipboardText().trim()
+                            if (clip.isNotBlank()) {
+                                urlDraft = clip
+                            } else {
+                                Toast.makeText(context, "剪贴板为空", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        shape = CircleShape,
+                        color = colors.surfaceSubtle,
+                        border = BorderStroke(0.6.dp, colors.borderHairline),
+                    ) {
+                        Text(
+                            text = "粘贴",
+                            color = colors.textSecondary,
+                            fontSize = 11.5.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+
+                KinoTextField(
+                    value = urlDraft,
+                    onValueChange = { urlDraft = it },
+                    placeholder = "输入 .user.js 直链（GreasyFork / GitHub Raw 等）",
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (urlInstalling) {
+                    KinoLinearProgressBar(
+                        progress = null,
+                        color = colors.primary,
+                        trackColor = colors.surfaceTrack,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Surface(
+                        onClick = { if (!urlInstalling) hide() },
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.surfaceSubtle,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text("取消", color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                    KinoPrimaryPillButton(
+                        text = if (urlInstalling) "拉取中…" else "拉取并安装",
+                        enabled = !urlInstalling && urlDraft.isNotBlank(),
+                        height = 44.dp,
+                        onClick = {
+                            if (!urlInstalling) {
+                                urlInstalling = true
+                                scope.launch {
+                                    viewModel.installUserScriptFromUrl(urlDraft)
+                                        .onSuccess { saved ->
+                                            Toast.makeText(
+                                                context,
+                                                "已安装：${saved.name} v${saved.version}",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                            urlInstalling = false
+                                            hide()
+                                        }
+                                        .onFailure { err ->
+                                            urlInstalling = false
+                                            Toast.makeText(
+                                                context,
+                                                err.message ?: "拉取脚本失败",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+
     if (editorOpen) {
         KinoModalBottomSheet(onDismiss = { editorOpen = false }) { hide ->
             Column(
@@ -313,18 +560,40 @@ fun UserScriptsScreen(
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                     )
-                    Surface(
-                        onClick = { codeDraft = UserScriptEngine.SAMPLE_SCRIPT },
-                        shape = CircleShape,
-                        color = colors.surfaceSubtle,
-                        border = BorderStroke(0.6.dp, colors.borderHairline),
-                    ) {
-                        Text(
-                            text = "填入模板",
-                            color = colors.textSecondary,
-                            fontSize = 11.5.sp,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Surface(
+                            onClick = {
+                                val clip = readClipboardText()
+                                if (clip.isNotBlank()) {
+                                    codeDraft = clip
+                                } else {
+                                    Toast.makeText(context, "剪贴板为空", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            shape = CircleShape,
+                            color = colors.primarySoft,
+                        ) {
+                            Text(
+                                text = "粘贴",
+                                color = colors.primaryDeep,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            )
+                        }
+                        Surface(
+                            onClick = { codeDraft = UserScriptEngine.SAMPLE_SCRIPT },
+                            shape = CircleShape,
+                            color = colors.surfaceSubtle,
+                            border = BorderStroke(0.6.dp, colors.borderHairline),
+                        ) {
+                            Text(
+                                text = "示例模板",
+                                color = colors.textSecondary,
+                                fontSize = 11.5.sp,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            )
+                        }
                     }
                 }
 

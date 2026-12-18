@@ -67,7 +67,7 @@
 
     function findBestRoot() {
         var candidates = [];
-        var preferred = document.querySelectorAll('article, main, [role="main"], .article-content, .post-content, .entry-content, #js_content, #article_content');
+        var preferred = document.querySelectorAll('article, main, [role="main"], .article-content, .post-content, .entry-content, #js_content, #article_content, #content, #chaptercontent, #BookText, #nr, #nr1, .read-content, .content_read, .txtnav, .showtxt');
         for (var i = 0; i < preferred.length; i++) candidates.push(preferred[i]);
         var fallbacks = document.querySelectorAll('section, div');
         var limit = Math.min(fallbacks.length, 320);
@@ -125,6 +125,83 @@
         return m ? cleanText(m.getAttribute('content')).slice(0, 60) : '';
     }
 
+    function extractNavLinks() {
+        var curHref = '';
+        try {
+            curHref = String(window.location.href || '').split('#')[0];
+        } catch (_) {}
+        var prevUrl = '';
+        var prevLabel = '';
+        var nextUrl = '';
+        var nextLabel = '';
+        var tocUrl = '';
+        var tocLabel = '';
+
+        var PREV_TEXT_RE = /^(?:上一章|上一节|上一回|上一页|上页|前一章|上一篇|<<?\s*上一|prev(?:ious)?(?:\s+(?:chapter|page))?)$/i;
+        var NEXT_TEXT_RE = /^(?:下一章|下一节|下一回|下一页|下页|后一章|下一篇|继续阅读|next(?:\s+(?:chapter|page))?\s*>>?)$/i;
+        var TOC_TEXT_RE = /^(?:目录|章节目录|全部章节|章节列表|返回目录|返回书页|返回目录页|书页|contents|chapters)$/i;
+        var PREV_HINT_RE = /\b(?:prev|previous|prev_page|prevchap|shangyiye|pb_prev|pt_prev)\b/i;
+        var NEXT_HINT_RE = /\b(?:next|next_page|nextchap|xiayiye|pb_next|pt_next)\b/i;
+        var TOC_HINT_RE = /\b(?:toc|mulu|catalog|chapter[-_]?list|index|pb_mulu|pt_mulu)\b/i;
+
+        var links = document.querySelectorAll('a[href]');
+        for (var i = 0; i < links.length; i++) {
+            var a = links[i];
+            if (!isVisible(a)) continue;
+            var rawHref = String(a.getAttribute('href') || '').trim();
+            if (!rawHref || rawHref.charAt(0) === '#' || /^javascript:/i.test(rawHref)) continue;
+            var abs = '';
+            try {
+                abs = new URL(rawHref, window.location.href).toString();
+            } catch (_) {
+                continue;
+            }
+            if (!/^https?:\/\//i.test(abs)) continue;
+            var absNoHash = abs.split('#')[0];
+            if (curHref && absNoHash === curHref) continue;
+
+            var txt = cleanText(a.innerText || a.textContent).replace(/[《》<>〈〉\[\]()]/g, '').trim();
+            var rel = String(a.getAttribute('rel') || '').toLowerCase();
+            var hint = (a.id || '') + ' ' + (typeof a.className === 'string' ? a.className : '');
+
+            if (!prevUrl && (rel === 'prev' || PREV_TEXT_RE.test(txt) || (PREV_HINT_RE.test(hint) && txt.length <= 16))) {
+                prevUrl = abs;
+                prevLabel = txt || '上一章';
+                continue;
+            }
+            if (!nextUrl && (rel === 'next' || NEXT_TEXT_RE.test(txt) || (NEXT_HINT_RE.test(hint) && txt.length <= 16))) {
+                nextUrl = abs;
+                nextLabel = txt || '下一章';
+                continue;
+            }
+            if (!tocUrl && (TOC_TEXT_RE.test(txt) || (TOC_HINT_RE.test(hint) && /目录|章|index|toc|list|书/i.test(txt)))) {
+                tocUrl = abs;
+                tocLabel = txt || '目录';
+            }
+        }
+        return {
+            prevUrl: prevUrl,
+            prevLabel: prevLabel,
+            nextUrl: nextUrl,
+            nextLabel: nextLabel,
+            tocUrl: tocUrl,
+            tocLabel: tocLabel
+        };
+    }
+
+    var BLOCK_CONTAINER_TAGS = {
+        P: 1, DIV: 1, SECTION: 1, ARTICLE: 1, UL: 1, OL: 1, PRE: 1, BLOCKQUOTE: 1,
+        H1: 1, H2: 1, H3: 1, H4: 1, TABLE: 1
+    };
+
+    function hasBlockChildElement(el) {
+        var ch = el.children || [];
+        for (var i = 0; i < ch.length; i++) {
+            if (BLOCK_CONTAINER_TAGS[ch[i].tagName]) return true;
+        }
+        return false;
+    }
+
     function extract() {
         var root = findBestRoot();
         if (!root) {
@@ -134,6 +211,7 @@
         var byline = extractByline();
         var siteMeta = document.querySelector('meta[property="og:site_name"]');
         var siteName = (siteMeta && cleanText(siteMeta.getAttribute('content'))) || (window.location.hostname || '').replace(/^www\./, '');
+        var nav = extractNavLinks();
 
         var blocks = [];
         var seenText = Object.create(null);
@@ -197,15 +275,62 @@
                     }
                     return;
                 }
+                if (tag === 'DIV' || tag === 'SECTION' || tag === 'ARTICLE' || tag === 'MAIN') {
+                    if (!hasBlockChildElement(node)) {
+                        var rawBrText = String(node.innerText || node.textContent || '');
+                        if (rawBrText.trim().length > 0) {
+                            var splitStartLen = blocks.length;
+                            var rawLines = rawBrText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split(/\n+/);
+                            for (var r = 0; r < rawLines.length; r++) {
+                                var seg = cleanText(rawLines[r]);
+                                if (seg.length >= 4) pushBlock('p', seg, '');
+                            }
+                            if (blocks.length > splitStartLen) {
+                                var inlineImgs = node.querySelectorAll ? node.querySelectorAll('img') : [];
+                                for (var ii = 0; ii < inlineImgs.length; ii++) {
+                                    var isrc = resolveImgSrc(inlineImgs[ii]);
+                                    if (isrc) pushBlock('img', inlineImgs[ii].getAttribute('alt') || '', isrc);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
                 var children = node.children || [];
                 if (children.length === 0) {
                     var leaf = cleanText(node.innerText || node.textContent);
                     if (leaf.length >= 25) pushBlock('p', leaf, '');
                     return;
                 }
-                for (var c = 0; c < children.length; c++) {
-                    walk(children[c]);
+                var walkCursor = 0;
+                var childNodes = node.childNodes || [];
+                var directBuf = '';
+                function flushDirectBuf() {
+                    if (!directBuf.trim()) {
+                        directBuf = '';
+                        return;
+                    }
+                    var pieces = directBuf.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split(/\n+/);
+                    for (var pi = 0; pi < pieces.length; pi++) {
+                        var line = cleanText(pieces[pi]);
+                        if (line.length >= 12) pushBlock('p', line, '');
+                    }
+                    directBuf = '';
                 }
+                for (walkCursor = 0; walkCursor < childNodes.length; walkCursor++) {
+                    var cn = childNodes[walkCursor];
+                    if (cn.nodeType === 3) {
+                        directBuf += cn.nodeValue || '';
+                    } else if (cn.nodeType === 1) {
+                        if (cn.tagName === 'BR') {
+                            directBuf += '\n';
+                        } else {
+                            flushDirectBuf();
+                            walk(cn);
+                        }
+                    }
+                }
+                flushDirectBuf();
             }
         }
 
@@ -219,6 +344,13 @@
             title: title,
             byline: byline,
             siteName: siteName,
+            prevUrl: nav.prevUrl,
+            prevLabel: nav.prevLabel,
+            nextUrl: nav.nextUrl,
+            nextLabel: nav.nextLabel,
+            tocUrl: nav.tocUrl,
+            tocLabel: nav.tocLabel,
+            isNovel: Boolean(nav.nextUrl || nav.prevUrl || nav.tocUrl),
             blocks: blocks
         };
     }

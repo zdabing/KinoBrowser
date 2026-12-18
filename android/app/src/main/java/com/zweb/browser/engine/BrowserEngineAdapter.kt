@@ -77,6 +77,7 @@ interface BrowserEngineAdapter {
     fun extractReaderMode(tabId: String, onResult: (ReaderModeState) -> Unit) {
         onResult(ReaderModeState(visible = false, errorMessage = "当前页面暂不支持阅读模式"))
     }
+    fun probeReadablePage(tabId: String) {}
     fun setElementPickerActive(tabId: String, active: Boolean) {}
     fun expandElementPickerParent(tabId: String) {}
     fun printCurrentPage(context: Context, tabId: String, jobName: String): Boolean = false

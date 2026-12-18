@@ -18,6 +18,8 @@ object UserScriptEngine {
         val matches: List<String>,
         val excludes: List<String>,
         val runAt: String,
+        val downloadUrl: String = "",
+        val updateUrl: String = "",
     )
 
     val SAMPLE_SCRIPT: String = """
@@ -44,6 +46,8 @@ object UserScriptEngine {
         var version = "1.0"
         var description = ""
         var runAt = "document-end"
+        var downloadUrl = ""
+        var updateUrl = ""
         val matches = mutableListOf<String>()
         val excludes = mutableListOf<String>()
 
@@ -59,6 +63,12 @@ object UserScriptEngine {
                 "match", "include" -> if (value !in matches) matches.add(value)
                 "exclude", "exclude-match" -> if (value !in excludes) excludes.add(value)
                 "run-at" -> runAt = normalizeRunAt(value)
+                "downloadurl" -> if (downloadUrl.isEmpty() && !value.equals("none", ignoreCase = true) && isHttpUrl(value)) {
+                    downloadUrl = value
+                }
+                "updateurl" -> if (updateUrl.isEmpty() && !value.equals("none", ignoreCase = true) && isHttpUrl(value)) {
+                    updateUrl = value
+                }
             }
         }
 
@@ -72,7 +82,44 @@ object UserScriptEngine {
             matches = matches,
             excludes = excludes,
             runAt = normalizeRunAt(runAt),
+            downloadUrl = downloadUrl,
+            updateUrl = updateUrl,
         )
+    }
+
+    private fun isHttpUrl(raw: String): Boolean =
+        raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)
+
+    fun isMetaOnlyUrl(url: String): Boolean {
+        val clean = url.trim()
+        if (!isHttpUrl(clean)) return false
+        val pathOnly = clean.substringBefore('#').substringBefore('?')
+        return pathOnly.endsWith(".meta.js", ignoreCase = true)
+    }
+
+    fun resolveDownloadSourceUrl(sourceUrl: String, meta: ParsedUserScriptMeta): String {
+        for (raw in listOf(sourceUrl, meta.downloadUrl, meta.updateUrl)) {
+            val clean = raw.trim()
+            if (isHttpUrl(clean) && !isMetaOnlyUrl(clean)) {
+                return clean
+            }
+        }
+        return ""
+    }
+
+    fun hasExecutableBody(code: String): Boolean {
+        val stripped = META_BLOCK_RE.replace(code, "")
+        return stripped.lineSequence().any { line ->
+            val trimmed = line.trim()
+            trimmed.isNotEmpty() && !trimmed.startsWith("//")
+        }
+    }
+
+    fun isUserScriptUrl(url: String): Boolean {
+        val clean = url.trim()
+        if (!isHttpUrl(clean)) return false
+        val pathOnly = clean.substringBefore('#').substringBefore('?')
+        return pathOnly.endsWith(".user.js", ignoreCase = true)
     }
 
     fun normalizeRunAt(raw: String): String = when (raw.trim().lowercase()) {

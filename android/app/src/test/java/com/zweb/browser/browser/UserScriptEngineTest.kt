@@ -19,6 +19,8 @@ class UserScriptEngineTest {
             // @include      https://news.ycombinator.com/*
             // @exclude      *://*.example.com/login*
             // @run-at       document-start
+            // @downloadURL  https://greasyfork.org/scripts/123/demo.user.js
+            // @updateURL    https://greasyfork.org/scripts/123/demo.meta.js
             // ==/UserScript==
             console.log('hi');
         """.trimIndent()
@@ -30,6 +32,10 @@ class UserScriptEngineTest {
         assertEquals(listOf("*://*.example.com/*", "https://news.ycombinator.com/*"), meta.matches)
         assertEquals(listOf("*://*.example.com/login*"), meta.excludes)
         assertEquals("document-start", meta.runAt)
+        assertEquals("https://greasyfork.org/scripts/123/demo.user.js", meta.downloadUrl)
+        assertEquals("https://greasyfork.org/scripts/123/demo.meta.js", meta.updateUrl)
+        assertTrue(UserScriptEngine.isUserScriptUrl("https://greasyfork.org/scripts/123/demo.user.js?v=1"))
+        assertFalse(UserScriptEngine.isUserScriptUrl("https://example.com/app.js"))
     }
 
     @Test
@@ -86,5 +92,28 @@ class UserScriptEngineTest {
         assertTrue(payloadStart.contains(""""start1""""))
         assertTrue(payloadStart.contains("gmGetValue"))
         assertTrue(payloadStart.contains("gmSetValue"))
+    }
+
+    @Test
+    fun `resolveDownloadSourceUrl ignores meta-only urls and detects missing executable body`() {
+        val metaOnlyCode = """
+            // ==UserScript==
+            // @name         Header Only
+            // @version      1.2.3
+            // @updateURL    https://greasyfork.org/scripts/99/header.meta.js
+            // ==/UserScript==
+        """.trimIndent()
+        val metaOnly = UserScriptEngine.parseMetadata(metaOnlyCode)
+        assertTrue(UserScriptEngine.isMetaOnlyUrl("https://greasyfork.org/scripts/99/header.meta.js?v=2"))
+        assertFalse(UserScriptEngine.isMetaOnlyUrl("https://greasyfork.org/scripts/99/header.user.js"))
+        assertFalse(UserScriptEngine.hasExecutableBody(metaOnlyCode))
+        assertEquals("", UserScriptEngine.resolveDownloadSourceUrl("", metaOnly))
+        assertEquals(
+            "https://greasyfork.org/scripts/99/header.user.js",
+            UserScriptEngine.resolveDownloadSourceUrl("https://greasyfork.org/scripts/99/header.user.js", metaOnly),
+        )
+
+        val fullCode = metaOnlyCode + "\nconsole.log('ready');"
+        assertTrue(UserScriptEngine.hasExecutableBody(fullCode))
     }
 }

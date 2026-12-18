@@ -27,7 +27,7 @@ object AppUpdateManager {
     const val GITHUB_REPO = "zdabing/KinoBrowser"
     const val LATEST_UPDATE_JSON_URL = "https://github.com/$GITHUB_REPO/releases/latest/download/update.json"
     const val LATEST_RELEASE_API_URL = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
-    const val AUTO_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L
+    const val AUTO_CHECK_INTERVAL_MS = 30L * 60L * 1000L
 
     private val json = Json {
         ignoreUnknownKeys = true

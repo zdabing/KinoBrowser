@@ -60,6 +60,8 @@ class ChromiumBrowserEngine(
         context: Context,
         private val onOverScrollUpdate: (Int, Boolean) -> Unit,
     ) : WebView(context) {
+        fun verticalScrollRangePx(): Int = computeVerticalScrollRange()
+
         override fun onOverScrolled(scrollX: Int, scrollY: Int, clampedX: Boolean, clampedY: Boolean) {
             super.onOverScrolled(scrollX, scrollY, clampedX, clampedY)
             onOverScrollUpdate(scrollY, clampedY)
@@ -475,6 +477,10 @@ class ChromiumBrowserEngine(
         controller.extractReaderMode(tabId, onResult)
     }
 
+    override fun probeReadablePage(tabId: String) {
+        controller.probeReadablePage(tabId)
+    }
+
     override fun setElementPickerActive(tabId: String, active: Boolean) {
         controller.setElementPickerActive(tabId, active)
     }
@@ -517,9 +523,11 @@ class ChromiumBrowserEngine(
             return
         }
         var finished = false
+        var restoreStylesOnFinish: (() -> Unit)? = null
         fun finish(bmp: Bitmap?) {
             if (finished) return
             finished = true
+            runCatching { restoreStylesOnFinish?.invoke() }
             activeScreenshotTabs.remove(tabId)
             onDone(bmp)
         }
@@ -547,9 +555,11 @@ class ChromiumBrowserEngine(
                 return@post
             }
 
+            val scrollRange = (wv as? PullAwareWebView)?.verticalScrollRangePx() ?: 0
             @Suppress("DEPRECATION")
-            val contentPx = (wv.contentHeight * wv.scale).toInt().coerceAtLeast(h)
-            val totalHeight = minOf(contentPx, 12_000)
+            val legacyPx = (wv.contentHeight * wv.scale).toInt()
+            val contentPx = (if (scrollRange > 0) scrollRange else legacyPx).coerceAtLeast(h)
+            val totalHeight = minOf(contentPx, 16_000)
             val stitched = runCatching { Bitmap.createBitmap(w, totalHeight, Bitmap.Config.ARGB_8888) }.getOrNull()
             if (stitched == null) {
                 finish(null)
@@ -558,7 +568,14 @@ class ChromiumBrowserEngine(
             val origX = wv.scrollX
             val origY = wv.scrollY
             val canvas = Canvas(stitched)
+            restoreStylesOnFinish = {
+                if (webViews[tabId] === wv) {
+                    runCatching { wv.scrollTo(origX, origY) }
+                    runCatching { wv.evaluateJavascript(RESTORE_SHOT_STYLES_JS, null) }
+                }
+            }
 
+            var topFixedHidden = false
             fun captureSlice(offsetY: Int) {
                 if (webViews[tabId] !== wv) {
                     runCatching { stitched.recycle() }
@@ -566,9 +583,12 @@ class ChromiumBrowserEngine(
                     return
                 }
                 if (offsetY >= totalHeight) {
-                    runCatching { wv.scrollTo(origX, origY) }
                     finish(stitched)
                     return
+                }
+                if (offsetY > 0 && !topFixedHidden) {
+                    topFixedHidden = true
+                    runCatching { wv.evaluateJavascript(HIDE_TOP_FIXED_JS, null) }
                 }
                 val maxScrollY = (contentPx - h).coerceAtLeast(0)
                 val scrollTarget = minOf(offsetY, maxScrollY)
@@ -580,22 +600,43 @@ class ChromiumBrowserEngine(
                         return@postDelayed
                     }
                     runCatching {
-                        canvas.save()
-                        canvas.clipRect(0f, offsetY.toFloat(), w.toFloat(), minOf(offsetY + h, totalHeight).toFloat())
-                        canvas.translate(-origX.toFloat(), 0f)
-                        wv.draw(canvas)
-                        canvas.restore()
+                        val sliceTopInDoc = scrollTarget
+                        val offsetInsideViewport = (offsetY - sliceTopInDoc).coerceAtLeast(0)
+                        val remaining = (totalHeight - offsetY).coerceAtLeast(0)
+                        val drawHeight = minOf(h - offsetInsideViewport, remaining)
+                        if (drawHeight > 0) {
+                            canvas.save()
+                            canvas.clipRect(
+                                0f,
+                                offsetY.toFloat(),
+                                w.toFloat(),
+                                (offsetY + drawHeight).toFloat(),
+                            )
+                            // WebView.draw(canvas) draws at document coordinates [scrollTarget .. scrollTarget + h],
+                            // so no Y translation is needed even when the final slice clamps at maxScrollY.
+                            canvas.translate(-origX.toFloat(), 0f)
+                            wv.draw(canvas)
+                            canvas.restore()
+                        }
                     }
                     val nextY = offsetY + h
-                    if (nextY >= totalHeight || scrollTarget >= maxScrollY && offsetY + h >= totalHeight) {
-                        runCatching { wv.scrollTo(origX, origY) }
+                    if (nextY >= totalHeight || (scrollTarget >= maxScrollY && offsetY + h >= totalHeight)) {
                         finish(stitched)
                     } else {
                         captureSlice(nextY)
                     }
-                }, 75L)
+                }, 120L)
             }
-            captureSlice(0)
+
+            runCatching { wv.evaluateJavascript(PREPARE_SHOT_STICKY_JS, null) }
+            mainHandler.postDelayed({
+                if (webViews[tabId] !== wv) {
+                    runCatching { stitched.recycle() }
+                    finish(null)
+                } else {
+                    captureSlice(0)
+                }
+            }, 110L)
         }
     }
 
@@ -607,5 +648,71 @@ class ChromiumBrowserEngine(
         fullscreenTabs.clear()
         activeScreenshotTabs.clear()
         controller.destroyAll()
+    }
+
+    companion object {
+        private val PREPARE_SHOT_STICKY_JS = """
+            (function(){
+              try{
+                window.__zbShotSticky=[];
+                window.__zbShotFixed=[];
+                var vh=window.innerHeight||800;
+                var all=document.querySelectorAll('*');
+                for(var i=0;i<all.length;i++){
+                  var el=all[i];
+                  var cs=window.getComputedStyle(el);
+                  if(!cs)continue;
+                  if(cs.position==='sticky'){
+                    window.__zbShotSticky.push([el,el.style.getPropertyValue('position'),el.style.getPropertyPriority('position')]);
+                    el.style.setProperty('position','static','important');
+                  }else if(cs.position==='fixed'){
+                    var r=el.getBoundingClientRect();
+                    if(r.top>vh*0.55){
+                      window.__zbShotFixed.push([el,el.style.getPropertyValue('visibility'),el.style.getPropertyPriority('visibility')]);
+                      el.style.setProperty('visibility','hidden','important');
+                    }
+                  }
+                }
+              }catch(_){}
+            })();
+        """.trimIndent()
+
+        private val HIDE_TOP_FIXED_JS = """
+            (function(){
+              try{
+                window.__zbShotFixed=window.__zbShotFixed||[];
+                var all=document.querySelectorAll('*');
+                for(var i=0;i<all.length;i++){
+                  var el=all[i];
+                  var cs=window.getComputedStyle(el);
+                  if(cs&&cs.position==='fixed'&&cs.visibility!=='hidden'){
+                    window.__zbShotFixed.push([el,el.style.getPropertyValue('visibility'),el.style.getPropertyPriority('visibility')]);
+                    el.style.setProperty('visibility','hidden','important');
+                  }
+                }
+              }catch(_){}
+            })();
+        """.trimIndent()
+
+        private val RESTORE_SHOT_STYLES_JS = """
+            (function(){
+              try{
+                var st=window.__zbShotSticky||[];
+                for(var i=0;i<st.length;i++){
+                  var rec=st[i],el=rec[0];
+                  if(rec[1])el.style.setProperty('position',rec[1],rec[2]||'');
+                  else el.style.removeProperty('position');
+                }
+                var fx=window.__zbShotFixed||[];
+                for(var j=0;j<fx.length;j++){
+                  var rec2=fx[j],el2=rec2[0];
+                  if(rec2[1])el2.style.setProperty('visibility',rec2[1],rec2[2]||'');
+                  else el2.style.removeProperty('visibility');
+                }
+                delete window.__zbShotSticky;
+                delete window.__zbShotFixed;
+              }catch(_){}
+            })();
+        """.trimIndent()
     }
 }

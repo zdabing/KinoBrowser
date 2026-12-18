@@ -139,11 +139,11 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.zweb.browser.BuildConfig
 import com.zweb.browser.browser.AdBlockFilter
 import com.zweb.browser.data.BrowserRepository
 import com.zweb.browser.model.AddressBarPosition
 import com.zweb.browser.model.AppRoute
+import com.zweb.browser.model.AppUpdateUiState
 import com.zweb.browser.model.AspectRatioMode
 import com.zweb.browser.model.BookmarkItem
 import com.zweb.browser.model.BrowserTab
@@ -156,6 +156,7 @@ import com.zweb.browser.model.PageTranslateMode
 import com.zweb.browser.model.PageTranslateState
 import com.zweb.browser.model.PendingRedirectPrompt
 import com.zweb.browser.model.QualityOption
+import com.zweb.browser.model.ReaderOfferBanner
 import com.zweb.browser.model.TranslateTargetLang
 import com.zweb.browser.player.CinemaPlayerController
 import com.zweb.browser.service.MediaDownloadService
@@ -169,6 +170,7 @@ import com.zweb.browser.ui.components.KinoModalBottomSheet
 import com.zweb.browser.ui.components.KinoPrimaryPillButton
 import com.zweb.browser.ui.components.KinoSettingRow
 import com.zweb.browser.ui.components.KinoSiteFavicon
+import com.zweb.browser.ui.components.KinoSwitch
 import com.zweb.browser.ui.components.KinoTabCountIcon
 import com.zweb.browser.ui.components.KinoTextField
 import com.zweb.browser.ui.theme.KinoMotion
@@ -234,6 +236,7 @@ fun BrowserScreen(
     val readerFontSizeSp by viewModel.readerFontSizeSp.collectAsState()
     val readerLineHeight by viewModel.readerLineHeight.collectAsState()
     val readerTheme by viewModel.readerTheme.collectAsState()
+    val readerOffer by viewModel.readerOffer.collectAsState()
     val elementPickerState by viewModel.elementPickerState.collectAsState()
 
     var omniboxOpen by remember { mutableStateOf(false) }
@@ -749,6 +752,29 @@ fun BrowserScreen(
                     .navigationBarsPadding()
                     .padding(horizontal = 14.dp, vertical = 14.dp),
             )
+        } else if (!isHomePage &&
+            !readerState.visible &&
+            !omniboxOpen &&
+            !findInPageOpen &&
+            !hideBrowserChrome
+        ) {
+            val activeReaderOffer = readerOffer
+            if (activeReaderOffer != null) {
+                ReaderOfferBar(
+                    offer = activeReaderOffer,
+                    onEnterReader = { viewModel.openReaderMode() },
+                    onMuteHost = { viewModel.dismissReaderOffer(muteHost = true) },
+                    onDismiss = { viewModel.dismissReaderOffer(muteHost = false) },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(
+                            start = 14.dp,
+                            end = 14.dp,
+                            bottom = if (toolbarCollapsed && autoHideToolbar) 16.dp else 72.dp,
+                        ),
+                )
+            }
         }
 
         // Full-Screen Focused Omnibox Overlay (mirrored for TOP / BOTTOM address bar)
@@ -784,6 +810,9 @@ fun BrowserScreen(
             onChangeLineHeight = { viewModel.setReaderLineHeight(it) },
             onChangeTheme = { viewModel.setReaderTheme(it) },
             onSelectChapter = { chIdx, blockIdx -> viewModel.selectReaderChapter(chIdx, blockIdx) },
+            onOpenWebChapter = { url -> viewModel.navigateReaderWebUrl(url) },
+            onRequestWebToc = { viewModel.loadWebReaderToc() },
+            onOpenTocInBrowser = { viewModel.openWebTocInPage() },
             onSaveProgress = { firstIdx -> viewModel.saveCurrentTxtProgress(firstIdx) },
             onSearch = { q -> viewModel.searchInReader(q) },
             onDismiss = { viewModel.closeReaderMode() },
@@ -903,6 +932,22 @@ private fun StartPageHost(
 ) {
     val bookmarks by viewModel.bookmarks.collectAsState()
     val history by viewModel.history.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
+    val updateBadgeText = when (val st = updateState) {
+        is AppUpdateUiState.Available,
+        is AppUpdateUiState.ReadyToInstall,
+        -> "New"
+        is AppUpdateUiState.Downloading -> {
+            if (st.totalBytes > 0L) {
+                val pct = ((st.downloadedBytes * 100L) / st.totalBytes).coerceIn(0L, 100L)
+                "$pct%"
+            } else {
+                "下载中"
+            }
+        }
+        is AppUpdateUiState.Verifying -> "校验中"
+        else -> null
+    }
     val resumeHistory = remember(history) {
         history.firstOrNull { entry ->
             val t = entry.title.trim()
@@ -916,6 +961,8 @@ private fun StartPageHost(
         bookmarks = bookmarks,
         latestHistory = resumeHistory,
         isTabLoading = isTabLoading,
+        updateBadgeText = updateBadgeText,
+        onOpenUpdate = { viewModel.openUpdateSheet() },
         onOpenUrl = { viewModel.navigateTo(it) },
         onAddShortcut = onAddShortcut,
     )
@@ -978,6 +1025,7 @@ private fun QuickMenuSheetHost(
         BrowserRepository.isUrlBookmarked(activeTab.url, bookmarks)
     }
     var pendingTxtLaunch by remember { mutableStateOf(false) }
+    var toolboxOpen by remember { mutableStateOf(false) }
     val localTxtLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -987,458 +1035,501 @@ private fun QuickMenuSheetHost(
             viewModel.openLocalTxtUri(uri)
         }
     }
+    fun launchLocalTxt() {
+        if (!pendingTxtLaunch) {
+            pendingTxtLaunch = true
+            runCatching {
+                localTxtLauncher.launch(arrayOf("text/plain", "text/*"))
+            }.onFailure {
+                pendingTxtLaunch = false
+                Toast.makeText(context, "未找到可用的文件选择器", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     KinoModalBottomSheet(
         onDismiss = onDismiss,
     ) { hide ->
-        Spacer(modifier = Modifier.height(6.dp))
-        val menuActions = listOf(
-            QuickMenuItem(
-                label = if (isBookmarked) "已收藏" else "收藏本页",
-                icon = if (isBookmarked) KinoIcons.StarFilled else KinoIcons.Star,
-                iconTint = colors.warning,
-                iconBg = colors.warningSoft,
-                active = isBookmarked,
-                enabled = !isHomePage,
-            ) {
-                if (isHomePage) {
-                    Toast.makeText(context, "当前为空白起始页，无法收藏", Toast.LENGTH_SHORT).show()
-                } else {
-                    val added = viewModel.toggleCurrentBookmark()
-                    Toast.makeText(context, if (added) "已加入书签" else "已取消收藏", Toast.LENGTH_SHORT).show()
-                }
-                hide()
-            },
-            QuickMenuItem(
-                label = "书签与历史",
-                icon = KinoIcons.Bookmarks,
-                iconTint = colors.primary,
-                iconBg = colors.primarySoft,
-            ) {
-                hide()
-                viewModel.navigateRoute(AppRoute.BOOKMARKS)
-            },
-            QuickMenuItem(
-                label = "媒体与下载",
-                icon = KinoIcons.Download,
-                iconTint = colors.mediaAccent,
-                iconBg = colors.mediaAccentSoft,
-                active = hasActiveDownloads,
-                showBadgeDot = hasActiveDownloads,
-            ) {
-                hide()
-                viewModel.navigateRoute(AppRoute.DOWNLOADS)
-            },
-            QuickMenuItem(
-                label = "隐私护盾",
-                icon = if (privacy.adBlockEnabled) KinoIcons.ShieldCheck else KinoIcons.Shield,
-                iconTint = if (privacy.adBlockEnabled) colors.shield else colors.textMuted,
-                iconBg = if (privacy.adBlockEnabled) colors.shieldSoft else colors.surfaceTrack,
-                active = privacy.adBlockEnabled,
-            ) {
-                hide()
-                viewModel.navigateRoute(AppRoute.PRIVACY)
-            },
-            QuickMenuItem(
-                label = "页内查找",
-                icon = KinoIcons.FindInPage,
-                iconTint = colors.primary,
-                iconBg = colors.primarySoft,
-                enabled = !isHomePage,
-            ) {
-                hide()
-                if (!isHomePage) onOpenFindInPage()
-            },
-            QuickMenuItem(
-                label = "桌面版网页",
-                icon = KinoIcons.Desktop,
-                iconTint = colors.shield,
-                iconBg = colors.shieldSoft,
-                active = desktopMode,
-                enabled = !isHomePage,
-            ) {
-                viewModel.toggleDesktopMode()
-                hide()
-            },
-            QuickMenuItem(
-                label = "无痕标签",
-                icon = KinoIcons.Incognito,
-                iconTint = colors.mediaAccent,
-                iconBg = colors.mediaAccentSoft,
-            ) {
-                hide()
-                viewModel.addTab(isIncognito = true)
-            },
-            QuickMenuItem(
-                label = "系统设置",
-                icon = KinoIcons.Settings,
-                iconTint = colors.primary,
-                iconBg = colors.primarySoft,
-            ) {
-                hide()
-                viewModel.navigateRoute(AppRoute.SETTINGS)
-            },
-        )
-
-        KinoCard(
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = colors.surfaceSubtle,
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                menuActions.chunked(4).forEach { rowItems ->
+        Spacer(modifier = Modifier.height(4.dp))
+        if (!toolboxOpen) {
+            if (currentHost.isNotBlank()) {
+                val isHttps = activeTab.url.startsWith("https://", ignoreCase = true)
+                KinoCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = colors.surfaceSubtle,
+                ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        rowItems.forEach { item ->
-                            val badgeShape = RoundedCornerShape(13.dp)
-                            val resolvedBg = if (item.enabled) item.iconBg else colors.surfaceTrack
-                            val resolvedTint = if (item.enabled) item.iconTint else colors.textMuted.copy(alpha = 0.6f)
-                            val resolvedLabelColor = when {
-                                !item.enabled -> colors.textMuted.copy(alpha = 0.7f)
-                                item.active -> item.iconTint
-                                else -> colors.textPrimary
-                            }
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable(enabled = item.enabled, onClick = item.onClick)
-                                    .padding(vertical = 8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(7.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(42.dp)
-                                        .clip(badgeShape)
-                                        .background(resolvedBg)
-                                        .then(
-                                            if (item.enabled) {
-                                                Modifier.border(
-                                                    width = if (item.active) 1.2.dp else 0.7.dp,
-                                                    color = item.iconTint.copy(alpha = if (item.active) 0.45f else 0.14f),
-                                                    shape = badgeShape,
-                                                )
-                                            } else {
-                                                Modifier
-                                            },
-                                        ),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = item.icon,
-                                        contentDescription = item.label,
-                                        tint = resolvedTint,
-                                        modifier = Modifier.size(21.dp),
-                                    )
-                                    if (item.showBadgeDot && item.enabled) {
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.TopEnd)
-                                                .padding(6.dp)
-                                                .size(6.dp)
-                                                .clip(CircleShape)
-                                                .background(item.iconTint),
-                                        )
-                                    }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    hide()
+                                    viewModel.openSiteInfo()
                                 }
-                                Text(
-                                    text = item.label,
-                                    color = resolvedLabelColor,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = if (item.active) FontWeight.SemiBold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        val toolActions = listOf(
-            QuickMenuItem(
-                label = "阅读模式",
-                icon = KinoIcons.ReaderMode,
-                iconTint = colors.primary,
-                iconBg = colors.primarySoft,
-                enabled = !isHomePage,
-            ) {
-                hide()
-                viewModel.openReaderMode()
-            },
-            QuickMenuItem(
-                label = "手选屏蔽",
-                icon = KinoIcons.ElementPicker,
-                iconTint = colors.error,
-                iconBg = colors.errorSoft,
-                enabled = !isHomePage,
-            ) {
-                hide()
-                viewModel.startElementPicker()
-            },
-            QuickMenuItem(
-                label = "扫一扫",
-                icon = KinoIcons.QrCodeScanner,
-                iconTint = colors.shield,
-                iconBg = colors.shieldSoft,
-            ) {
-                hide()
-                onOpenQrScanner()
-            },
-            QuickMenuItem(
-                label = "用户脚本",
-                icon = KinoIcons.Code,
-                iconTint = colors.mediaAccent,
-                iconBg = colors.mediaAccentSoft,
-            ) {
-                hide()
-                viewModel.navigateRoute(AppRoute.USERSCRIPTS)
-            },
-            QuickMenuItem(
-                label = "保存离线页",
-                icon = KinoIcons.SaveOffline,
-                iconTint = colors.primary,
-                iconBg = colors.primarySoft,
-                enabled = !isHomePage,
-            ) {
-                hide()
-                viewModel.saveCurrentPageOffline()
-            },
-            QuickMenuItem(
-                label = "网页截图",
-                icon = KinoIcons.Screenshot,
-                iconTint = colors.mediaAccent,
-                iconBg = colors.mediaAccentSoft,
-                enabled = !isHomePage,
-            ) {
-                hide()
-                onOpenScreenshotSheet()
-            },
-            QuickMenuItem(
-                label = "打印 / PDF",
-                icon = KinoIcons.Print,
-                iconTint = colors.warning,
-                iconBg = colors.warningSoft,
-                enabled = !isHomePage,
-            ) {
-                hide()
-                viewModel.printCurrentPage(context)
-            },
-            QuickMenuItem(
-                label = "添至桌面",
-                icon = KinoIcons.AddToHomeScreen,
-                iconTint = colors.shield,
-                iconBg = colors.shieldSoft,
-                enabled = !isHomePage,
-            ) {
-                hide()
-                viewModel.pinCurrentPageToHomeScreen(context)
-            },
-        )
-
-        Spacer(modifier = Modifier.height(8.dp))
-        KinoCard(
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = colors.surfaceSubtle,
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                toolActions.chunked(4).forEach { rowItems ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        rowItems.forEach { item ->
-                            val badgeShape = RoundedCornerShape(13.dp)
-                            val resolvedBg = if (item.enabled) item.iconBg else colors.surfaceTrack
-                            val resolvedTint = if (item.enabled) item.iconTint else colors.textMuted.copy(alpha = 0.6f)
-                            val resolvedLabelColor = when {
-                                !item.enabled -> colors.textMuted.copy(alpha = 0.7f)
-                                item.active -> item.iconTint
-                                else -> colors.textPrimary
-                            }
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable(enabled = item.enabled, onClick = item.onClick)
-                                    .padding(vertical = 8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(7.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(42.dp)
-                                        .clip(badgeShape)
-                                        .background(resolvedBg)
-                                        .then(
-                                            if (item.enabled) {
-                                                Modifier.border(
-                                                    width = 0.7.dp,
-                                                    color = item.iconTint.copy(alpha = 0.14f),
-                                                    shape = badgeShape,
-                                                )
-                                            } else Modifier,
-                                        ),
-                                    contentAlignment = Alignment.Center,
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isHttps) KinoIcons.Lock else KinoIcons.LockOpen,
+                                contentDescription = if (isHttps) "HTTPS 安全连接" else "非加密连接",
+                                tint = if (isHttps) colors.shield else colors.warning,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = currentHost,
+                                color = colors.textPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (siteShieldActive && activeTab.pageBlockedAdsCount > 0) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = colors.shieldSoft,
                                 ) {
-                                    Icon(
-                                        imageVector = item.icon,
-                                        contentDescription = item.label,
-                                        tint = resolvedTint,
-                                        modifier = Modifier.size(21.dp),
+                                    Text(
+                                        text = "已拦 ${activeTab.pageBlockedAdsCount}",
+                                        color = colors.shield,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                                     )
                                 }
-                                Text(
-                                    text = item.label,
-                                    color = resolvedLabelColor,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
                             }
                         }
+                        KinoSwitch(
+                            checked = siteShieldActive,
+                            onCheckedChange = { enabled -> viewModel.setSiteShieldEnabled(currentHost, enabled) },
+                        )
                     }
                 }
+                Spacer(modifier = Modifier.height(10.dp))
             }
-        }
 
-        Spacer(modifier = Modifier.height(8.dp))
-        KinoCard(modifier = Modifier.fillMaxWidth()) {
-            KinoSettingRow(
-                title = "打开本地 TXT 阅读",
-                subtitle = "自动识别 UTF-8 / GBK，支持分章与搜索",
-                icon = KinoIcons.ReaderMode,
-                iconTint = colors.primary,
-                iconBg = colors.primarySoft,
-                showChevron = true,
-                onClick = {
-                    if (!pendingTxtLaunch) {
-                        pendingTxtLaunch = true
-                        runCatching {
-                            localTxtLauncher.launch(arrayOf("text/plain", "text/*"))
-                        }.onFailure {
-                            pendingTxtLaunch = false
-                            Toast.makeText(context, "未找到可用的文件选择器", Toast.LENGTH_SHORT).show()
-                        }
+            val primaryActions = listOf(
+                QuickMenuItem(
+                    label = if (isBookmarked) "已收藏" else "收藏本页",
+                    icon = if (isBookmarked) KinoIcons.StarFilled else KinoIcons.Star,
+                    iconTint = colors.warning,
+                    iconBg = colors.warningSoft,
+                    active = isBookmarked,
+                    enabled = !isHomePage,
+                ) {
+                    if (isHomePage) {
+                        Toast.makeText(context, "当前为空白起始页，无法收藏", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val added = viewModel.toggleCurrentBookmark()
+                        Toast.makeText(context, if (added) "已加入书签" else "已取消收藏", Toast.LENGTH_SHORT).show()
                     }
+                    hide()
                 },
-            )
-        }
-
-        if (activeTab.canGoForward || currentHost.isNotBlank()) {
-            Spacer(modifier = Modifier.height(8.dp))
-            KinoCard(modifier = Modifier.fillMaxWidth()) {
-                if (activeTab.canGoForward) {
-                    KinoSettingRow(
-                        title = "前进",
-                        icon = KinoIcons.ArrowForward,
+                QuickMenuItem(
+                    label = "书签与历史",
+                    icon = KinoIcons.Bookmarks,
+                    iconTint = colors.primary,
+                    iconBg = colors.primarySoft,
+                ) {
+                    hide()
+                    viewModel.navigateRoute(AppRoute.BOOKMARKS)
+                },
+                QuickMenuItem(
+                    label = "媒体与下载",
+                    icon = KinoIcons.Download,
+                    iconTint = colors.mediaAccent,
+                    iconBg = colors.mediaAccentSoft,
+                    active = hasActiveDownloads,
+                    showBadgeDot = hasActiveDownloads,
+                ) {
+                    hide()
+                    viewModel.navigateRoute(AppRoute.DOWNLOADS)
+                },
+                QuickMenuItem(
+                    label = "翻译本页",
+                    icon = KinoIcons.Translate,
+                    iconTint = colors.primary,
+                    iconBg = colors.primarySoft,
+                    active = translateState.barVisible && translateState.mode != PageTranslateMode.OFF,
+                    enabled = !isHomePage,
+                ) {
+                    hide()
+                    viewModel.openPageTranslate()
+                },
+                if (isHomePage) {
+                    QuickMenuItem(
+                        label = "本地 TXT",
+                        icon = KinoIcons.ReaderMode,
                         iconTint = colors.primary,
                         iconBg = colors.primarySoft,
-                        showChevron = true,
+                    ) {
+                        launchLocalTxt()
+                    }
+                } else {
+                    QuickMenuItem(
+                        label = "阅读模式",
+                        icon = KinoIcons.ReaderMode,
+                        iconTint = colors.primary,
+                        iconBg = colors.primarySoft,
+                    ) {
+                        hide()
+                        viewModel.openReaderMode()
+                    }
+                },
+                QuickMenuItem(
+                    label = "页内查找",
+                    icon = KinoIcons.FindInPage,
+                    iconTint = colors.primary,
+                    iconBg = colors.primarySoft,
+                    enabled = !isHomePage,
+                ) {
+                    hide()
+                    if (!isHomePage) onOpenFindInPage()
+                },
+                QuickMenuItem(
+                    label = "桌面版",
+                    icon = KinoIcons.Desktop,
+                    iconTint = colors.shield,
+                    iconBg = colors.shieldSoft,
+                    active = desktopMode,
+                    enabled = !isHomePage,
+                ) {
+                    viewModel.toggleDesktopMode()
+                    hide()
+                },
+                QuickMenuItem(
+                    label = "无痕标签",
+                    icon = KinoIcons.Incognito,
+                    iconTint = colors.mediaAccent,
+                    iconBg = colors.mediaAccentSoft,
+                ) {
+                    hide()
+                    viewModel.addTab(isIncognito = true)
+                },
+            )
+            QuickMenuGridCard(items = primaryActions)
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (activeTab.canGoForward) {
+                    Surface(
                         onClick = {
                             hide()
                             viewModel.goForward()
                         },
-                    )
-                    if (currentHost.isNotBlank()) {
-                        KinoDivider()
+                        shape = CircleShape,
+                        color = colors.surfaceSubtle,
+                        border = BorderStroke(0.7.dp, colors.borderHairline),
+                        modifier = Modifier.size(44.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = KinoIcons.ArrowForward,
+                                contentDescription = "前进",
+                                tint = colors.textPrimary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
-                if (currentHost.isNotBlank()) {
-                    KinoSettingRow(
-                        title = "翻译本页",
-                        subtitle = if (translateState.barVisible && translateState.mode != PageTranslateMode.OFF) {
-                            "${translateState.targetLang.label} · ${if (translateState.mode == PageTranslateMode.BILINGUAL) "双语对照" else "仅看译文"}"
-                        } else {
-                            "支持双语对照与整页译文"
-                        },
-                        icon = KinoIcons.Translate,
-                        iconTint = colors.primary,
-                        iconBg = colors.primarySoft,
-                        showChevron = true,
-                        onClick = {
-                            hide()
-                            viewModel.openPageTranslate()
-                        },
-                    )
-                    KinoDivider()
-                    KinoSettingRow(
-                        title = "站点安全与存储管理",
-                        subtitle = if (activeTab.url.startsWith("https://", ignoreCase = true)) {
-                            "HTTPS 安全连接 · 点击管理 Cookie 与权限"
-                        } else {
-                            "非加密连接 · 点击管理 Cookie 与权限"
-                        },
-                        icon = if (activeTab.url.startsWith("https://", ignoreCase = true)) KinoIcons.Lock else KinoIcons.LockOpen,
-                        iconTint = if (activeTab.url.startsWith("https://", ignoreCase = true)) colors.shield else colors.warning,
-                        iconBg = if (activeTab.url.startsWith("https://", ignoreCase = true)) colors.shieldSoft else colors.warningSoft,
-                        showChevron = true,
-                        onClick = {
-                            hide()
-                            viewModel.openSiteInfo()
-                        },
-                    )
-                    KinoDivider()
-                    KinoSettingRow(
-                        title = "返回主页",
-                        icon = KinoIcons.Home,
-                        iconTint = colors.primary,
-                        iconBg = colors.primarySoft,
-                        showChevron = true,
+                if (!isHomePage) {
+                    Surface(
                         onClick = {
                             hide()
                             viewModel.goHome()
                         },
-                    )
-                    KinoDivider()
-                    KinoSettingRow(
-                        title = "本站点隐私与广告护盾",
-                        subtitle = if (siteShieldActive) "已拦截本页 ${activeTab.pageBlockedAdsCount} 次请求 · 反指纹保护中" else "当前站点已暂停广告拦截与反指纹",
-                        icon = KinoIcons.Shield,
-                        iconTint = colors.shield,
-                        iconBg = colors.shieldSoft,
-                        checked = siteShieldActive,
-                        onCheckedChange = { enabled -> viewModel.setSiteShieldEnabled(currentHost, enabled) },
-                    )
-                    KinoDivider()
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        shape = CircleShape,
+                        color = colors.surfaceSubtle,
+                        border = BorderStroke(0.7.dp, colors.borderHairline),
+                        modifier = Modifier.size(44.dp),
                     ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = "网页字体缩放",
-                                color = colors.textPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = "点击百分比可快速恢复默认",
-                                color = colors.textMuted,
-                                fontSize = 11.sp,
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = KinoIcons.Home,
+                                contentDescription = "返回主页",
+                                tint = colors.primary,
+                                modifier = Modifier.size(18.dp),
                             )
                         }
+                    }
+                }
+                Surface(
+                    onClick = { toolboxOpen = true },
+                    shape = CircleShape,
+                    color = colors.surfaceSubtle,
+                    border = BorderStroke(0.7.dp, colors.borderHairline),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = KinoIcons.Sliders,
+                            contentDescription = null,
+                            tint = colors.primary,
+                            modifier = Modifier.size(17.dp),
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "工具箱",
+                            color = colors.textPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        Spacer(modifier = Modifier.width(2.dp))
+                        Icon(
+                            imageVector = KinoIcons.ChevronRight,
+                            contentDescription = null,
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                Surface(
+                    onClick = {
+                        hide()
+                        viewModel.navigateRoute(AppRoute.SETTINGS)
+                    },
+                    shape = CircleShape,
+                    color = colors.surfaceSubtle,
+                    border = BorderStroke(0.7.dp, colors.borderHairline),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = KinoIcons.Settings,
+                            contentDescription = null,
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(17.dp),
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "设置",
+                            color = colors.textPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+                Surface(
+                    onClick = {
+                        hide()
+                        viewModel.prepareForExit()
+                        (context as? Activity)?.finishAndRemoveTask()
+                    },
+                    shape = CircleShape,
+                    color = colors.errorSoft,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = KinoIcons.Power,
+                            contentDescription = "退出浏览器",
+                            tint = colors.error,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Surface(
+                    onClick = { toolboxOpen = false },
+                    shape = CircleShape,
+                    color = colors.surfaceSubtle,
+                    border = BorderStroke(0.7.dp, colors.borderHairline),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = KinoIcons.ArrowBack,
+                            contentDescription = "返回",
+                            tint = colors.textPrimary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "返回",
+                            color = colors.textPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+                Text(
+                    text = "工具箱",
+                    color = colors.textPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+
+            val toolActions = listOf(
+                QuickMenuItem(
+                    label = "手选屏蔽",
+                    icon = KinoIcons.ElementPicker,
+                    iconTint = colors.error,
+                    iconBg = colors.errorSoft,
+                    enabled = !isHomePage,
+                ) {
+                    hide()
+                    viewModel.startElementPicker()
+                },
+                QuickMenuItem(
+                    label = "网页截图",
+                    icon = KinoIcons.Screenshot,
+                    iconTint = colors.mediaAccent,
+                    iconBg = colors.mediaAccentSoft,
+                    enabled = !isHomePage,
+                ) {
+                    hide()
+                    onOpenScreenshotSheet()
+                },
+                QuickMenuItem(
+                    label = "本地 TXT",
+                    icon = KinoIcons.ReaderMode,
+                    iconTint = colors.primary,
+                    iconBg = colors.primarySoft,
+                ) {
+                    launchLocalTxt()
+                },
+                QuickMenuItem(
+                    label = "扫一扫",
+                    icon = KinoIcons.QrCodeScanner,
+                    iconTint = colors.shield,
+                    iconBg = colors.shieldSoft,
+                ) {
+                    hide()
+                    onOpenQrScanner()
+                },
+                QuickMenuItem(
+                    label = "保存离线页",
+                    icon = KinoIcons.SaveOffline,
+                    iconTint = colors.primary,
+                    iconBg = colors.primarySoft,
+                    enabled = !isHomePage,
+                ) {
+                    hide()
+                    viewModel.saveCurrentPageOffline()
+                },
+                QuickMenuItem(
+                    label = "打印 / PDF",
+                    icon = KinoIcons.Print,
+                    iconTint = colors.warning,
+                    iconBg = colors.warningSoft,
+                    enabled = !isHomePage,
+                ) {
+                    hide()
+                    viewModel.printCurrentPage(context)
+                },
+                QuickMenuItem(
+                    label = "添至桌面",
+                    icon = KinoIcons.AddToHomeScreen,
+                    iconTint = colors.shield,
+                    iconBg = colors.shieldSoft,
+                    enabled = !isHomePage,
+                ) {
+                    hide()
+                    viewModel.pinCurrentPageToHomeScreen(context)
+                },
+                QuickMenuItem(
+                    label = "用户脚本",
+                    icon = KinoIcons.Code,
+                    iconTint = colors.mediaAccent,
+                    iconBg = colors.mediaAccentSoft,
+                ) {
+                    hide()
+                    viewModel.navigateRoute(AppRoute.USERSCRIPTS)
+                },
+            )
+            QuickMenuGridCard(items = toolActions)
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    onClick = {
+                        hide()
+                        viewModel.navigateRoute(AppRoute.PRIVACY)
+                    },
+                    shape = CircleShape,
+                    color = colors.surfaceSubtle,
+                    border = BorderStroke(0.7.dp, colors.borderHairline),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = if (privacy.adBlockEnabled) KinoIcons.ShieldCheck else KinoIcons.Shield,
+                            contentDescription = null,
+                            tint = if (privacy.adBlockEnabled) colors.shield else colors.textMuted,
+                            modifier = Modifier.size(17.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "隐私护盾",
+                            color = colors.textPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+                if (currentHost.isNotBlank()) {
+                    Surface(
+                        shape = CircleShape,
+                        color = colors.surfaceSubtle,
+                        border = BorderStroke(0.7.dp, colors.borderHairline),
+                        modifier = Modifier.height(42.dp),
+                    ) {
                         Row(
+                            modifier = Modifier.padding(horizontal = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             Surface(
                                 onClick = { viewModel.setWebTextZoom((webTextZoom - 10).coerceAtLeast(85)) },
@@ -1449,21 +1540,21 @@ private fun QuickMenuSheetHost(
                                 Text(
                                     text = "A-",
                                     color = if (webTextZoom > 85) colors.textPrimary else colors.textMuted,
-                                    fontSize = 12.sp,
+                                    fontSize = 11.5.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                 )
                             }
                             Text(
                                 text = "$webTextZoom%",
                                 color = if (webTextZoom == 100) colors.textSecondary else colors.primaryDeep,
-                                fontSize = 12.5.sp,
+                                fontSize = 12.sp,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier
                                     .clip(CircleShape)
                                     .clickable { viewModel.setWebTextZoom(100) }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    .padding(horizontal = 6.dp, vertical = 5.dp),
                             )
                             Surface(
                                 onClick = { viewModel.setWebTextZoom((webTextZoom + 10).coerceAtMost(150)) },
@@ -1474,9 +1565,9 @@ private fun QuickMenuSheetHost(
                                 Text(
                                     text = "A+",
                                     color = if (webTextZoom < 150) colors.textPrimary else colors.textMuted,
-                                    fontSize = 12.sp,
+                                    fontSize = 11.5.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                 )
                             }
                         }
@@ -1484,64 +1575,180 @@ private fun QuickMenuSheetHost(
                 }
             }
         }
+    }
+}
 
-        Spacer(modifier = Modifier.height(12.dp))
-        KinoDivider(horizontalInset = 0.dp)
-        Spacer(modifier = Modifier.height(12.dp))
-        Row(
+@Composable
+private fun QuickMenuGridCard(items: List<QuickMenuItem>) {
+    val colors = KinoTheme.colors
+    KinoCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = colors.surfaceSubtle,
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+    ) {
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = "KinoBrowser v${BuildConfig.VERSION_NAME}",
-                color = colors.textMuted,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable {
-                        hide()
-                        viewModel.navigateRoute(AppRoute.SETTINGS)
-                    }
-                    .padding(horizontal = 4.dp, vertical = 6.dp),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Surface(
-                onClick = {
-                    hide()
-                    viewModel.prepareForExit()
-                    (context as? Activity)?.finishAndRemoveTask()
-                },
-                shape = CircleShape,
-                color = colors.errorSoft,
-                modifier = Modifier.height(44.dp),
-            ) {
+            items.chunked(4).forEach { rowItems ->
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Icon(
-                        imageVector = KinoIcons.Power,
-                        contentDescription = null,
-                        tint = colors.error,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = "退出浏览器",
-                        color = colors.error,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
+                    rowItems.forEach { item ->
+                        val badgeShape = RoundedCornerShape(13.dp)
+                        val resolvedBg = if (item.enabled) item.iconBg else colors.surfaceTrack
+                        val resolvedTint = if (item.enabled) item.iconTint else colors.textMuted.copy(alpha = 0.6f)
+                        val resolvedLabelColor = when {
+                            !item.enabled -> colors.textMuted.copy(alpha = 0.7f)
+                            item.active -> item.iconTint
+                            else -> colors.textPrimary
+                        }
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable(enabled = item.enabled, onClick = item.onClick)
+                                .padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(badgeShape)
+                                    .background(resolvedBg)
+                                    .then(
+                                        if (item.enabled) {
+                                            Modifier.border(
+                                                width = if (item.active) 1.2.dp else 0.7.dp,
+                                                color = item.iconTint.copy(alpha = if (item.active) 0.45f else 0.14f),
+                                                shape = badgeShape,
+                                            )
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = item.icon,
+                                    contentDescription = item.label,
+                                    tint = resolvedTint,
+                                    modifier = Modifier.size(21.dp),
+                                )
+                                if (item.showBadgeDot && item.enabled) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(6.dp)
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(item.iconTint),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = item.label,
+                                color = resolvedLabelColor,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (item.active) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ReaderOfferBar(
+    offer: ReaderOfferBanner,
+    onEnterReader: () -> Unit,
+    onMuteHost: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = KinoTheme.colors
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = colors.surfaceCard,
+        shadowElevation = 8.dp,
+        border = BorderStroke(0.8.dp, colors.primary.copy(alpha = 0.28f)),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(colors.primarySoft),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = KinoIcons.ReaderMode,
+                    contentDescription = null,
+                    tint = colors.primary,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+            ) {
+                Text(
+                    text = if (offer.isNovel) "发现小说章节" else "可切换阅读模式",
+                    color = colors.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = offer.title.ifBlank { offer.host },
+                    color = colors.textMuted,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = "不再提示",
+                color = colors.textMuted,
+                fontSize = 11.5.sp,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onMuteHost)
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
+            )
+            Surface(
+                onClick = onEnterReader,
+                shape = CircleShape,
+                color = colors.primary,
+            ) {
+                Text(
+                    text = "进入阅读",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
+            KinoIconButton(
+                icon = KinoIcons.Close,
+                contentDescription = "关闭",
+                tint = colors.textMuted,
+                visualSize = 26.dp,
+                iconSize = 15.dp,
+                onClick = onDismiss,
+            )
         }
     }
 }
@@ -1727,6 +1934,8 @@ private fun KinoStartPage(
     bookmarks: List<BookmarkItem>,
     latestHistory: HistoryEntry?,
     isTabLoading: Boolean,
+    updateBadgeText: String? = null,
+    onOpenUpdate: () -> Unit = {},
     onOpenUrl: (String) -> Unit,
     onAddShortcut: () -> Unit,
 ) {
@@ -1774,13 +1983,42 @@ private fun KinoStartPage(
                     fontWeight = FontWeight.Bold,
                     letterSpacing = (-0.8).sp,
                 )
-                Box(
-                    modifier = Modifier
-                        .padding(top = 12.dp)
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(colors.primary),
-                )
+                if (updateBadgeText != null) {
+                    Surface(
+                        onClick = onOpenUpdate,
+                        shape = CircleShape,
+                        color = colors.primarySoft,
+                        border = BorderStroke(0.9.dp, colors.primary.copy(alpha = 0.35f)),
+                        modifier = Modifier.padding(bottom = 10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.error),
+                            )
+                            Text(
+                                text = updateBadgeText,
+                                color = colors.primaryDeep,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 12.dp)
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(colors.primary),
+                    )
+                }
             }
         }
 

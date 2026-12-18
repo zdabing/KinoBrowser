@@ -110,4 +110,40 @@ class LocalTxtReaderEngineTest {
         assertEquals(1, hits[2].blockIndex)
         assertTrue(hits[2].startInBlock > hits[1].startInBlock)
     }
+
+    @Test
+    fun `parseChapters deduplicates repeated headings and skips leading TOC list`() {
+        val sample = """
+            第1章 山边小村
+            第2章 青牛镇
+            第3章 七玄门
+
+            第1章 山边小村
+
+            第1章 山边小村
+            二愣子睁大着双眼，直直望着茅草和烂泥糊成的黑屋顶。
+
+            第2章 青牛镇
+            第2章 青牛镇
+            清晨的山雾缓缓散去。
+
+            第3章 七玄门
+            山门巍峨矗立在云端之上。
+        """.trimIndent()
+
+        val book = LocalTxtReaderEngine.parseBook(
+            bookKey = "dedup|1",
+            rawTitle = "凡人修仙传.txt",
+            bytes = sample.toByteArray(Charsets.UTF_8),
+        )
+        assertEquals(
+            listOf("第1章 山边小村", "第2章 青牛镇", "第3章 七玄门"),
+            book.chapters.map { it.title },
+        )
+        val ch0Blocks = LocalTxtReaderEngine.buildBlocksForChapter(book, 0)
+        assertEquals(
+            listOf("二愣子睁大着双眼，直直望着茅草和烂泥糊成的黑屋顶。"),
+            ch0Blocks.map { it.text },
+        )
+    }
 }

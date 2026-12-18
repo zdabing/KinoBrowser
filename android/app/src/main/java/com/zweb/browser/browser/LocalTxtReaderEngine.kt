@@ -125,12 +125,55 @@ object LocalTxtReaderEngine {
         )
     }
 
+    private data class RawHeading(
+        val lineStart: Int,
+        val lineEnd: Int,
+        val title: String,
+    )
+
+    private fun normalizeChapterTitle(raw: String): String =
+        raw.lowercase().replace(Regex("""[\s\u3000:：\-—_·.、,，()（）\[\]【】]"""), "")
+
+    private fun countNonWhitespace(text: String, start: Int, end: Int): Int {
+        var count = 0
+        var i = start.coerceAtLeast(0)
+        val limit = end.coerceAtMost(text.length)
+        while (i < limit) {
+            if (!text[i].isWhitespace()) {
+                count++
+                if (count >= 40) return count
+            }
+            i++
+        }
+        return count
+    }
+
+    private fun isTocDump(text: String): Boolean {
+        var totalLines = 0
+        var headingLines = 0
+        var pos = 0
+        val len = text.length
+        while (pos < len) {
+            val nl = text.indexOf('\n', pos)
+            val end = if (nl >= 0) nl else len
+            val trimmed = text.substring(pos, end).trim()
+            if (trimmed.isNotEmpty()) {
+                totalLines++
+                if (trimmed.length <= 52 && CHAPTER_HEADING_RE.matches(trimmed)) {
+                    headingLines++
+                }
+            }
+            pos = if (nl >= 0) nl + 1 else len
+        }
+        return totalLines >= 3 && headingLines * 2 >= totalLines
+    }
+
     fun parseChapters(fullText: String, fallbackTitle: String): List<TxtChapter> {
         if (fullText.isBlank()) {
             return listOf(TxtChapter(index = 0, title = fallbackTitle, startOffset = 0, endOffset = fullText.length))
         }
 
-        val headings = mutableListOf<Pair<Int, String>>()
+        val rawHeadings = mutableListOf<RawHeading>()
         var lineStart = 0
         val len = fullText.length
         while (lineStart < len) {
@@ -138,32 +181,52 @@ object LocalTxtReaderEngine {
             val lineEnd = if (nl >= 0) nl else len
             val trimmed = fullText.substring(lineStart, lineEnd).trim()
             if (trimmed.isNotEmpty() && trimmed.length <= 52 && CHAPTER_HEADING_RE.matches(trimmed)) {
-                headings.add(lineStart to trimmed)
+                rawHeadings.add(RawHeading(lineStart = lineStart, lineEnd = lineEnd, title = trimmed))
             }
             lineStart = if (nl >= 0) nl + 1 else len
         }
 
+        val headings = mutableListOf<RawHeading>()
+        for (i in rawHeadings.indices) {
+            val cur = rawHeadings[i]
+            val next = rawHeadings.getOrNull(i + 1)
+            if (next != null) {
+                val bodyNonWs = countNonWhitespace(fullText, cur.lineEnd, next.lineStart)
+                if (bodyNonWs == 0) {
+                    // Skip empty TOC lines or repeated heading immediately followed by another heading.
+                    continue
+                }
+                if (bodyNonWs < 35 && normalizeChapterTitle(cur.title) == normalizeChapterTitle(next.title)) {
+                    continue
+                }
+            }
+            headings.add(cur)
+        }
+
         if (headings.isNotEmpty()) {
             val result = mutableListOf<TxtChapter>()
-            val firstStart = headings.first().first
-            if (firstStart > 0 && fullText.substring(0, firstStart).trim().length > 15) {
-                result.add(
-                    TxtChapter(
-                        index = 0,
-                        title = "序言 / 开头",
-                        startOffset = 0,
-                        endOffset = firstStart,
+            val firstStart = headings.first().lineStart
+            if (firstStart > 0) {
+                val prologueText = fullText.substring(0, firstStart)
+                if (prologueText.trim().length > 15 && !isTocDump(prologueText)) {
+                    result.add(
+                        TxtChapter(
+                            index = 0,
+                            title = "序言 / 开头",
+                            startOffset = 0,
+                            endOffset = firstStart,
+                        )
                     )
-                )
+                }
             }
-            headings.forEachIndexed { idx, (start, title) ->
-                val end = if (idx + 1 < headings.size) headings[idx + 1].first else len
-                if (end > start) {
+            headings.forEachIndexed { idx, item ->
+                val end = if (idx + 1 < headings.size) headings[idx + 1].lineStart else len
+                if (end > item.lineStart) {
                     result.add(
                         TxtChapter(
                             index = result.size,
-                            title = title,
-                            startOffset = start,
+                            title = item.title,
+                            startOffset = item.lineStart,
                             endOffset = end,
                         )
                     )
@@ -206,7 +269,11 @@ object LocalTxtReaderEngine {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .toList()
-        val startIdx = if (lines.isNotEmpty() && lines.first() == chapter.title) 1 else 0
+        val normTitle = normalizeChapterTitle(chapter.title)
+        var startIdx = 0
+        while (startIdx < lines.size && normalizeChapterTitle(lines[startIdx]) == normTitle) {
+            startIdx++
+        }
         val out = mutableListOf<ReaderBlock>()
         for (i in startIdx until lines.size) {
             val line = lines[i]
@@ -263,8 +330,12 @@ object LocalTxtReaderEngine {
             while (searchFrom < text.length && matches.size < maxMatches) {
                 val hit = text.indexOf(needle, startIndex = searchFrom, ignoreCase = true)
                 if (hit < 0) break
-                val snipStart = (hit - 18).coerceAtLeast(0)
-                val snipEnd = (hit + needle.length + 28).coerceAtMost(text.length)
+                val rawStart = hit - 22
+                val rawEnd = hit + needle.length + 38
+                val snipStart = rawStart.coerceAtLeast(0)
+                val snipEnd = rawEnd.coerceAtMost(text.length)
+                val prefixEllipsis = if (snipStart > 0) "…" else ""
+                val suffixEllipsis = if (snipEnd < text.length) "…" else ""
                 matches.add(
                     ReaderSearchMatch(
                         chapterIndex = chapterIndex,
@@ -272,7 +343,7 @@ object LocalTxtReaderEngine {
                         blockIndex = idx,
                         startInBlock = hit,
                         endInBlock = hit + needle.length,
-                        snippet = text.substring(snipStart, snipEnd),
+                        snippet = prefixEllipsis + text.substring(snipStart, snipEnd) + suffixEllipsis,
                     )
                 )
                 searchFrom = hit + needle.length
@@ -284,7 +355,7 @@ object LocalTxtReaderEngine {
     fun searchTxtBook(
         book: TxtBook,
         query: String,
-        maxMatches: Int = 300,
+        maxMatches: Int = 500,
     ): List<ReaderSearchMatch> {
         val needle = query.trim()
         if (needle.isEmpty() || maxMatches <= 0) return emptyList()
