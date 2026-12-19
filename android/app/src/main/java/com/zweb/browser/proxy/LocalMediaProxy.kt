@@ -6,7 +6,9 @@ import com.zweb.browser.model.MediaKind
 import com.zweb.browser.network.CronetHttpClient
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -38,14 +40,62 @@ data class ProxySessionConfig(
     val allowedUrls: MutableSet<String> = ConcurrentHashMap.newKeySet(),
 )
 
+data class DownloadProxySessionConfig(
+    val sessionId: String,
+    val authToken: String,
+    val taskId: String,
+    val cacheDir: File,
+    val outputPath: String,
+    val sourceUrl: String,
+    val audioUrl: String? = null,
+    val containerType: String = "mp4",
+    val referer: String = "",
+    val origin: String = "",
+    val userAgent: String = "",
+    val cookie: String = "",
+    val latestStreamUrlProvider: () -> String? = { null },
+    val isTaskActiveProvider: () -> Boolean = { false },
+    val fetchedKeys: ConcurrentHashMap<String, ByteArray> = ConcurrentHashMap(),
+    @Volatile var cachedManifest: HlsPlaybackManifest? = null,
+    @Volatile var manifestLastModified: Long = -1L,
+    private val manifestLock: Any = Any(),
+) {
+    fun effectiveSourceUrl(): String =
+        latestStreamUrlProvider()?.takeIf { it.isNotBlank() } ?: sourceUrl
+
+    fun loadManifest(forceReload: Boolean = false): HlsPlaybackManifest? {
+        val manifestFile = File(cacheDir, "playback.json")
+        if (!manifestFile.isFile) {
+            synchronized(manifestLock) {
+                cachedManifest = null
+                manifestLastModified = -1L
+            }
+            return null
+        }
+        val mtime = manifestFile.lastModified()
+        synchronized(manifestLock) {
+            if (!forceReload && cachedManifest != null && manifestLastModified == mtime) {
+                return cachedManifest
+            }
+            val parsed = DownloadPlaybackHelper.parseHlsPlaybackManifest(manifestFile)
+            cachedManifest = parsed
+            manifestLastModified = mtime
+            return parsed
+        }
+    }
+}
+
 /**
  * Localhost loopback HTTP proxy (127.0.0.1) allowing ExoPlayer to stream protected HLS/DASH/MP4
  * with preserved Referer/Origin/Cookie headers, format suffixes, redirects, and live token updates.
  */
 object LocalMediaProxy {
     private const val MAX_SESSIONS = 64
+    private const val MAX_DOWNLOAD_SEGMENT_BYTES = 32 * 1024 * 1024
     private val sessions = ConcurrentHashMap<String, ProxySessionConfig>()
     private val sessionOrder = ConcurrentLinkedQueue<String>()
+    private val downloadSessions = ConcurrentHashMap<String, DownloadProxySessionConfig>()
+    private val downloadSessionOrder = ConcurrentLinkedQueue<String>()
     private val inlineManifests = ConcurrentHashMap<String, String>()
     private val mseTokens = ConcurrentHashMap<String, String>()
     private val executor = Executors.newCachedThreadPool()
@@ -197,6 +247,73 @@ object LocalMediaProxy {
         return "http://127.0.0.1:$localPort/proxy/$sessionId/$suffix?${tokQuery}url=$encodedTarget"
     }
 
+    fun registerDownloadSession(
+        sessionId: String,
+        taskId: String,
+        cacheDir: File,
+        outputPath: String,
+        sourceUrl: String,
+        audioUrl: String? = null,
+        containerType: String = "mp4",
+        referer: String = "",
+        userAgent: String = "",
+        cookie: String = "",
+        latestStreamUrlProvider: () -> String? = { null },
+        isTaskActiveProvider: () -> Boolean = { false },
+    ): String {
+        ensureStarted()
+        val tok = downloadSessions[sessionId]?.authToken ?: generateToken()
+        val cfg = DownloadProxySessionConfig(
+            sessionId = sessionId,
+            authToken = tok,
+            taskId = taskId,
+            cacheDir = cacheDir,
+            outputPath = outputPath,
+            sourceUrl = sourceUrl,
+            audioUrl = audioUrl?.takeIf { it.isNotBlank() },
+            containerType = containerType,
+            referer = referer,
+            origin = extractOrigin(referer),
+            userAgent = userAgent,
+            cookie = cookie,
+            latestStreamUrlProvider = latestStreamUrlProvider,
+            isTaskActiveProvider = isTaskActiveProvider,
+        )
+        val existed = downloadSessions.put(sessionId, cfg) != null
+        if (!existed) {
+            downloadSessionOrder.add(sessionId)
+            while (downloadSessions.size > MAX_SESSIONS) {
+                val oldest = downloadSessionOrder.poll() ?: break
+                downloadSessions.remove(oldest)
+                sessions.remove(oldest)
+            }
+        }
+        return tok
+    }
+
+    fun unregisterDownloadSession(sessionId: String) {
+        downloadSessions.remove(sessionId)
+        sessions.remove(sessionId)
+    }
+
+    fun buildDownloadHlsPlaylistUrl(sessionId: String): String {
+        val localPort = ensureStarted()
+        val tok = downloadSessions[sessionId]?.authToken.orEmpty()
+        return "http://127.0.0.1:$localPort/dl/$sessionId/index.m3u8?tok=$tok"
+    }
+
+    fun buildDownloadDirectMediaUrl(
+        sessionId: String,
+        isAudio: Boolean,
+        ext: String = if (isAudio) "m4a" else "mp4",
+    ): String {
+        val localPort = ensureStarted()
+        val tok = downloadSessions[sessionId]?.authToken.orEmpty()
+        val cleanExt = ext.trim().trimStart('.').lowercase().ifBlank { if (isAudio) "m4a" else "mp4" }
+        val name = if (isAudio) "audio" else "video"
+        return "http://127.0.0.1:$localPort/dl/$sessionId/$name.$cleanExt?tok=$tok"
+    }
+
     fun registerInlineManifest(id: String, content: String): String {
         val localPort = ensureStarted()
         inlineManifests[id] = content
@@ -240,7 +357,7 @@ object LocalMediaProxy {
                 return@runCatching true
             }
             (p > 0 && (p == port || p == lanPort)) &&
-                (path.startsWith("/inline/") || path.startsWith("/proxy/") || path.startsWith("/mse/"))
+                (path.startsWith("/inline/") || path.startsWith("/proxy/") || path.startsWith("/mse/") || path.startsWith("/dl/"))
         }.getOrDefault(false)
     }
 
@@ -398,6 +515,23 @@ object LocalMediaProxy {
                     return
                 }
 
+                if (path.startsWith("/dl/")) {
+                    if (isLanClient) {
+                        writeError(socket.getOutputStream(), 403, "Download proxy loopback only")
+                        return
+                    }
+                    handleDownloadProxyRequest(
+                        out = socket.getOutputStream(),
+                        path = path,
+                        queryParams = queryParams,
+                        method = method,
+                        rangeHeader = rangeHeader,
+                        activePort = activePort,
+                        activeHost = activeHost,
+                    )
+                    return
+                }
+
                 val sessionId = path.removePrefix("/proxy/").substringBefore("/")
                 val session = sessions[sessionId] ?: run {
                     writeError(socket.getOutputStream(), 404, "Session not found")
@@ -449,16 +583,834 @@ object LocalMediaProxy {
         return isPlaylistUrl(targetUrl)
     }
 
-    private fun shouldForwardCookie(session: ProxySessionConfig, targetUrl: String): Boolean {
-        if (session.cookie.isBlank()) return false
+    private fun shouldForwardCookie(session: ProxySessionConfig, targetUrl: String): Boolean =
+        shouldForwardCookieForSite(
+            sourceUrl = session.sourceUrl,
+            referer = session.referer,
+            cookie = session.cookie,
+            targetUrl = targetUrl,
+        )
+
+    private fun shouldForwardCookieForSite(
+        sourceUrl: String,
+        referer: String,
+        cookie: String,
+        targetUrl: String,
+    ): Boolean {
+        if (cookie.isBlank()) return false
         val targetHost = AdBlockFilter.extractHost(targetUrl)
         if (targetHost.isBlank()) return false
-        val srcHost = AdBlockFilter.extractHost(session.sourceUrl)
+        val srcHost = AdBlockFilter.extractHost(sourceUrl)
         if (srcHost.isNotBlank() && AdBlockFilter.isSameRegistrableSite(targetHost, srcHost)) {
             return true
         }
-        val refHost = AdBlockFilter.extractHost(session.referer)
+        val refHost = AdBlockFilter.extractHost(referer)
         return refHost.isNotBlank() && AdBlockFilter.isSameRegistrableSite(targetHost, refHost)
+    }
+
+    private fun handleDownloadProxyRequest(
+        out: OutputStream,
+        path: String,
+        queryParams: Map<String, String>,
+        method: String,
+        rangeHeader: String?,
+        activePort: Int,
+        activeHost: String,
+    ) {
+        val rest = path.removePrefix("/dl/")
+        val sessionId = rest.substringBefore('/')
+        val subPath = if (rest.contains('/')) rest.substringAfter('/') else ""
+        val dlSession = downloadSessions[sessionId] ?: run {
+            writeError(out, 404, "Download session not found")
+            return
+        }
+        if (queryParams["tok"].orEmpty() != dlSession.authToken) {
+            writeError(out, 403, "Forbidden")
+            return
+        }
+
+        when {
+            subPath == "index.m3u8" -> {
+                val manifest = dlSession.loadManifest()
+                if (manifest != null) {
+                    val basePrefix = "http://$activeHost:$activePort/dl/$sessionId"
+                    val playlist = DownloadPlaybackHelper.buildLocalHlsPlaylist(
+                        manifest = manifest,
+                        baseUrlPrefix = basePrefix,
+                        authToken = dlSession.authToken,
+                    )
+                    val bytes = playlist.toByteArray(StandardCharsets.UTF_8)
+                    val header = "HTTP/1.1 200 OK\r\n" +
+                        "Content-Type: application/vnd.apple.mpegurl; charset=utf-8\r\n" +
+                        "Content-Length: ${bytes.size}\r\n" +
+                        "Connection: close\r\n\r\n"
+                    runCatching {
+                        out.write(header.toByteArray(StandardCharsets.US_ASCII))
+                        if (method != "HEAD") {
+                            out.write(bytes)
+                        }
+                        out.flush()
+                    }
+                    return
+                }
+                val upstreamUrl = dlSession.effectiveSourceUrl()
+                if (upstreamUrl.isBlank()) {
+                    writeError(out, 404, "Download playlist unavailable")
+                    return
+                }
+                val linked = ensureLinkedProxySession(dlSession, upstreamUrl)
+                forwardUpstream(
+                    out = out,
+                    session = linked,
+                    targetUrl = upstreamUrl,
+                    requestPath = "/proxy/${dlSession.sessionId}/index.m3u8",
+                    method = method,
+                    rangeHeader = rangeHeader,
+                    activePort = activePort,
+                    activeHost = activeHost,
+                )
+            }
+
+            subPath == "init.mp4" -> {
+                val initFile = File(dlSession.cacheDir, "init.mp4")
+                if (initFile.isFile && initFile.length() > 0L) {
+                    serveWholeLocalFile(out, initFile, "video/mp4", method)
+                    return
+                }
+                val manifest = dlSession.loadManifest(forceReload = true)
+                val initUrl = manifest?.initSegmentUrl?.takeIf { it.isNotBlank() } ?: run {
+                    writeError(out, 404, "Init segment not found")
+                    return
+                }
+                val raw = fetchDownloadSegmentBytes(
+                    dlSession = dlSession,
+                    targetUrl = initUrl,
+                    byteRangeSpec = manifest.initByteRange,
+                ) ?: run {
+                    writeError(out, 502, "Failed to fetch init segment")
+                    return
+                }
+                val finalBytes = if (isKnownMediaSegmentHeader(raw)) {
+                    raw
+                } else {
+                    val firstKeyUri = manifest.segments.firstOrNull()?.keyUri
+                    val keyBytes = if (!firstKeyUri.isNullOrBlank()) {
+                        resolveDownloadAesKey(dlSession, manifest, firstKeyUri)
+                    } else null
+                    if (keyBytes != null) {
+                        val ivHex = manifest.segments.firstOrNull()?.keyIvHex
+                        runCatching {
+                            DownloadPlaybackHelper.decryptAes128Cbc(raw, keyBytes, ivHex, manifest.mediaSequence)
+                        }.getOrDefault(raw)
+                    } else {
+                        raw
+                    }
+                }
+                writeBinaryResponse(out, finalBytes, "video/mp4", method)
+            }
+
+            subPath.startsWith("seg/") -> {
+                val segFilePart = subPath.removePrefix("seg/")
+                val segIndex = segFilePart.substringBefore('.').toIntOrNull()
+                if (segIndex == null || segIndex < 0) {
+                    writeError(out, 400, "Invalid segment index")
+                    return
+                }
+                var manifest = dlSession.loadManifest()
+                var entry = manifest?.segments?.firstOrNull { it.index == segIndex }
+                if (entry == null) {
+                    manifest = dlSession.loadManifest(forceReload = true)
+                    entry = manifest?.segments?.firstOrNull { it.index == segIndex }
+                }
+                if (manifest == null || entry == null || !DownloadPlaybackHelper.isSafeSingleSegmentName(entry.file)) {
+                    writeError(out, 404, "Segment not found")
+                    return
+                }
+                val contentType = if (entry.file.endsWith(".ts", ignoreCase = true) ||
+                    manifest.segExt.equals("ts", ignoreCase = true)
+                ) {
+                    "video/mp2t"
+                } else {
+                    "video/mp4"
+                }
+                val cached = File(dlSession.cacheDir, entry.file)
+                if (cached.isFile && cached.length() > 0L) {
+                    serveWholeLocalFile(out, cached, contentType, method)
+                    return
+                }
+                if (method == "HEAD") {
+                    val header = "HTTP/1.1 200 OK\r\nContent-Type: $contentType\r\nConnection: close\r\n\r\n"
+                    runCatching {
+                        out.write(header.toByteArray(StandardCharsets.US_ASCII))
+                        out.flush()
+                    }
+                    return
+                }
+                var raw = fetchDownloadSegmentBytes(
+                    dlSession = dlSession,
+                    targetUrl = entry.url,
+                    byteRangeSpec = entry.byteRange,
+                )
+                if (raw == null) {
+                    val refreshedManifest = dlSession.loadManifest(forceReload = true)
+                    val refreshedEntry = refreshedManifest?.segments?.firstOrNull { it.index == segIndex }
+                    if (refreshedManifest != null &&
+                        refreshedEntry != null &&
+                        (refreshedEntry.url != entry.url || refreshedEntry.byteRange != entry.byteRange)
+                    ) {
+                        manifest = refreshedManifest
+                        entry = refreshedEntry
+                        raw = fetchDownloadSegmentBytes(
+                            dlSession = dlSession,
+                            targetUrl = refreshedEntry.url,
+                            byteRangeSpec = refreshedEntry.byteRange,
+                        )
+                    }
+                }
+                val fetchedBytes = raw ?: run {
+                    writeError(out, 502, "Failed to fetch segment")
+                    return
+                }
+                val decrypted = if (!entry.keyUri.isNullOrBlank()) {
+                    val keyBytes = resolveDownloadAesKey(dlSession, manifest, entry.keyUri) ?: run {
+                        writeError(out, 502, "Missing AES key")
+                        return
+                    }
+                    runCatching {
+                        DownloadPlaybackHelper.decryptAes128Cbc(
+                            ciphertext = fetchedBytes,
+                            key = keyBytes,
+                            ivHex = entry.keyIvHex,
+                            mediaSequence = manifest.mediaSequence + entry.index.toLong(),
+                        )
+                    }.getOrElse { err ->
+                        writeError(out, 502, err.message ?: "AES decrypt failed")
+                        return
+                    }
+                } else {
+                    fetchedBytes
+                }
+                val cleaned = DownloadPlaybackHelper.stripDisguisedTsPrefix(decrypted)
+                writeBinaryResponse(out, cleaned, contentType, method)
+            }
+
+            subPath.startsWith("video.") || subPath.startsWith("audio.") -> {
+                val isAudio = subPath.startsWith("audio.")
+                serveProgressiveDirectFile(
+                    out = out,
+                    dlSession = dlSession,
+                    isAudio = isAudio,
+                    requestPath = path,
+                    method = method,
+                    rangeHeader = rangeHeader,
+                    activePort = activePort,
+                    activeHost = activeHost,
+                )
+            }
+
+            else -> writeError(out, 404, "Unknown download resource")
+        }
+    }
+
+    private fun ensureLinkedProxySession(
+        dlSession: DownloadProxySessionConfig,
+        upstreamUrl: String,
+    ): ProxySessionConfig {
+        val existing = sessions[dlSession.sessionId]
+        if (existing != null) {
+            existing.sourceUrl = upstreamUrl
+            existing.allowedUrls.add(upstreamUrl)
+            return existing
+        }
+        val created = ProxySessionConfig(
+            sessionId = dlSession.sessionId,
+            authToken = dlSession.authToken,
+            sourceUrl = upstreamUrl,
+            referer = dlSession.referer,
+            origin = dlSession.origin,
+            userAgent = dlSession.userAgent,
+            cookie = dlSession.cookie,
+        ).apply {
+            allowedUrls.add(upstreamUrl)
+        }
+        val existed = sessions.put(dlSession.sessionId, created) != null
+        if (!existed) {
+            sessionOrder.add(dlSession.sessionId)
+            while (sessions.size > MAX_SESSIONS) {
+                val oldest = sessionOrder.poll() ?: break
+                sessions.remove(oldest)
+            }
+        }
+        return created
+    }
+
+    private fun serveWholeLocalFile(
+        out: OutputStream,
+        file: File,
+        contentType: String,
+        method: String,
+    ) {
+        val len = file.length()
+        val header = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: $contentType\r\n" +
+            "Content-Length: $len\r\n" +
+            "Accept-Ranges: bytes\r\n" +
+            "Connection: close\r\n\r\n"
+        runCatching {
+            out.write(header.toByteArray(StandardCharsets.US_ASCII))
+            if (method != "HEAD") {
+                file.inputStream().buffered(64 * 1024).use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                    }
+                }
+            }
+            out.flush()
+        }
+    }
+
+    private fun writeBinaryResponse(
+        out: OutputStream,
+        bytes: ByteArray,
+        contentType: String,
+        method: String,
+    ) {
+        val header = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: $contentType\r\n" +
+            "Content-Length: ${bytes.size}\r\n" +
+            "Connection: close\r\n\r\n"
+        runCatching {
+            out.write(header.toByteArray(StandardCharsets.US_ASCII))
+            if (method != "HEAD" && bytes.isNotEmpty()) {
+                out.write(bytes)
+            }
+            out.flush()
+        }
+    }
+
+    private fun isKnownMediaSegmentHeader(buf: ByteArray): Boolean {
+        if (buf.size >= 8) {
+            val box = String(buf, 4, 4, StandardCharsets.US_ASCII)
+            if (box == "ftyp" || box == "styp" || box == "moov" || box == "moof" ||
+                box == "sidx" || box == "ssix" || box == "uuid" || box == "free" || box == "skip"
+            ) {
+                return true
+            }
+        }
+        return DownloadPlaybackHelper.findTsSyncOffset(buf) != null
+    }
+
+    private fun resolveDownloadAesKey(
+        dlSession: DownloadProxySessionConfig,
+        manifest: HlsPlaybackManifest,
+        keyUri: String,
+    ): ByteArray? {
+        dlSession.fetchedKeys[keyUri]?.let { return it }
+        manifest.keysHex[keyUri]?.let { hex ->
+            val decoded = DownloadPlaybackHelper.decodeHexBytes(hex)
+            if (decoded != null && decoded.size == 16) {
+                dlSession.fetchedKeys[keyUri] = decoded
+                return decoded
+            }
+        }
+        val fetched = fetchDownloadSegmentBytes(dlSession, keyUri, byteRangeSpec = null) ?: return null
+        if (fetched.size != 16) return null
+        dlSession.fetchedKeys[keyUri] = fetched
+        return fetched
+    }
+
+    private fun buildScopedUpstreamHeaders(
+        dlSession: DownloadProxySessionConfig,
+        targetUrl: String,
+        rangeHeader: String? = null,
+    ): Map<String, String> = buildMap {
+        val srcUrl = dlSession.effectiveSourceUrl()
+        if (dlSession.referer.isNotBlank()) put("Referer", dlSession.referer)
+        if (dlSession.origin.isNotBlank()) put("Origin", dlSession.origin)
+        if (dlSession.userAgent.isNotBlank()) put("User-Agent", dlSession.userAgent)
+        if (shouldForwardCookieForSite(srcUrl, dlSession.referer, dlSession.cookie, targetUrl)) {
+            put("Cookie", dlSession.cookie)
+        }
+        if (!rangeHeader.isNullOrBlank()) put("Range", rangeHeader)
+        put("Accept-Encoding", "identity")
+    }
+
+    private fun fetchDownloadSegmentBytes(
+        dlSession: DownloadProxySessionConfig,
+        targetUrl: String,
+        byteRangeSpec: String?,
+    ): ByteArray? {
+        val rangePair = DownloadPlaybackHelper.parseByteRangeSpec(byteRangeSpec)
+        val rangeHeader = rangePair?.let { (offset, len) ->
+            "bytes=$offset-${offset + len - 1}"
+        }
+        var currentUrl = targetUrl
+        if (CronetHttpClient.isAvailable) {
+            for (hop in 0..5) {
+                val headers = buildScopedUpstreamHeaders(dlSession, currentUrl, rangeHeader)
+                var status = 0
+                val baos = ByteArrayOutputStream()
+                var overflow = false
+                val res = CronetHttpClient.streamRequest(
+                    url = currentUrl,
+                    method = "GET",
+                    headers = headers,
+                    idleTimeoutMs = 30_000,
+                    onHeaders = { code, _ ->
+                        status = code
+                        code in 200..299
+                    },
+                    onChunk = { bytes, len ->
+                        if (baos.size() + len > MAX_DOWNLOAD_SEGMENT_BYTES) {
+                            overflow = true
+                            false
+                        } else {
+                            baos.write(bytes, 0, len)
+                            true
+                        }
+                    },
+                )
+                val redir = res.redirectLocation
+                if (!redir.isNullOrBlank()) {
+                    currentUrl = runCatching { URL(URL(currentUrl), redir).toString() }.getOrNull() ?: return null
+                    continue
+                }
+                if (overflow || res.clientAborted || (res.errorMessage != null && res.statusCode == 0)) return null
+                val effectiveStatus = if (status > 0) status else res.statusCode
+                if (effectiveStatus !in 200..299) return null
+                return sliceIfRangeIgnored(baos.toByteArray(), rangePair, effectiveStatus)
+            }
+            return null
+        }
+
+        for (hop in 0..5) {
+            var conn: HttpURLConnection? = null
+            try {
+                val headers = buildScopedUpstreamHeaders(dlSession, currentUrl, rangeHeader)
+                conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    instanceFollowRedirects = false
+                    requestMethod = "GET"
+                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                }
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location")
+                    conn.disconnect()
+                    conn = null
+                    if (loc.isNullOrBlank()) return null
+                    currentUrl = runCatching { URL(URL(currentUrl), loc).toString() }.getOrNull() ?: return null
+                    continue
+                }
+                if (code !in 200..299) return null
+                val baos = ByteArrayOutputStream()
+                BufferedInputStream(conn.inputStream, 64 * 1024).use { bis ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = bis.read(buf)
+                        if (read <= 0) break
+                        if (baos.size() + read > MAX_DOWNLOAD_SEGMENT_BYTES) return null
+                        baos.write(buf, 0, read)
+                    }
+                }
+                return sliceIfRangeIgnored(baos.toByteArray(), rangePair, code)
+            } catch (_: Throwable) {
+                return null
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return null
+    }
+
+    private fun sliceIfRangeIgnored(
+        raw: ByteArray,
+        rangePair: Pair<Long, Long>?,
+        statusCode: Int,
+    ): ByteArray {
+        if (rangePair == null || statusCode != 200) return raw
+        val (offset, len) = rangePair
+        val start = offset.toInt()
+        if (offset < 0L || start >= raw.size) return ByteArray(0)
+        val end = minOf(raw.size.toLong(), offset + len).toInt()
+        return raw.copyOfRange(start, end)
+    }
+
+    private fun serveProgressiveDirectFile(
+        out: OutputStream,
+        dlSession: DownloadProxySessionConfig,
+        isAudio: Boolean,
+        requestPath: String,
+        method: String,
+        rangeHeader: String?,
+        activePort: Int,
+        activeHost: String,
+    ) {
+        val hasSeparateAudio = !dlSession.audioUrl.isNullOrBlank()
+        val finalFile = if (!isAudio && !hasSeparateAudio && dlSession.outputPath.isNotBlank()) {
+            File(dlSession.outputPath)
+        } else {
+            null
+        }
+        val stageFile = if (hasSeparateAudio) {
+            File(dlSession.cacheDir, if (isAudio) "audio.m4a" else "video.mp4")
+        } else {
+            null
+        }
+        val partFile = File(
+            dlSession.cacheDir,
+            when {
+                isAudio -> "audio.part"
+                hasSeparateAudio -> "video.part"
+                else -> "download.part"
+            },
+        )
+        val stateFile = File(dlSession.cacheDir, if (isAudio) "audio_state.json" else "file_state.json")
+        val upstreamUrl = if (isAudio) dlSession.audioUrl.orEmpty() else dlSession.effectiveSourceUrl()
+        val contentType = when {
+            isAudio -> "audio/mp4"
+            dlSession.containerType.equals("webm", ignoreCase = true) || requestPath.endsWith(".webm", ignoreCase = true) -> "video/webm"
+            else -> "video/mp4"
+        }
+
+        // Step A: If the complete file or staged track already exists, serve directly from disk.
+        val completeFile = finalFile?.takeIf { it.isFile && it.length() > 0L }
+            ?: stageFile?.takeIf { it.isFile && it.length() > 0L }
+        if (completeFile != null) {
+            serveLocalFileWithRange(out, completeFile, contentType, method, rangeHeader)
+            return
+        }
+
+        // Step B: Only use authoritative total size from Rust state file (never guess from estimates).
+        val totalBytes = DownloadPlaybackHelper.readDirectFileTotalBytes(stateFile)
+        if (totalBytes == null) {
+            if (upstreamUrl.isBlank()) {
+                writeError(out, 404, "Direct media source unavailable")
+                return
+            }
+            val linked = ensureLinkedProxySession(dlSession, upstreamUrl)
+            forwardUpstream(
+                out = out,
+                session = linked,
+                targetUrl = upstreamUrl,
+                requestPath = requestPath,
+                method = method,
+                rangeHeader = rangeHeader,
+                activePort = activePort,
+                activeHost = activeHost,
+            )
+            return
+        }
+
+        // Step C: Parse requested byte range.
+        val range = DownloadPlaybackHelper.parseHttpRangeHeader(rangeHeader, totalBytes)
+        if (range == null) {
+            writeRangeNotSatisfiable(out, totalBytes)
+            return
+        }
+        val expectedLength = range.end - range.start + 1L
+
+        // Step D: Handle HEAD without body.
+        if (method == "HEAD") {
+            writeDirectRangeHeaders(out, contentType, range, totalBytes, expectedLength)
+            runCatching { out.flush() }
+            return
+        }
+
+        // Step E: If requested start is beyond what .part has written (e.g. MP4 trailing moov), proxy upstream.
+        val partLen = if (partFile.isFile) partFile.length() else 0L
+        if (partLen <= 0L || range.start >= partLen) {
+            if (upstreamUrl.isBlank()) {
+                writeError(out, 404, "Requested byte range not cached yet")
+                return
+            }
+            val linked = ensureLinkedProxySession(dlSession, upstreamUrl)
+            forwardUpstream(
+                out = out,
+                session = linked,
+                targetUrl = upstreamUrl,
+                requestPath = requestPath,
+                method = method,
+                rangeHeader = rangeHeader,
+                activePort = activePort,
+                activeHost = activeHost,
+            )
+            return
+        }
+
+        // Step F: Write HTTP header once, then Phase 1 (local disk) -> Phase 2 (upstream body splice).
+        try {
+            writeDirectRangeHeaders(out, contentType, range, totalBytes, expectedLength)
+            var cursor = range.start
+            val buf = ByteArray(64 * 1024)
+            var eofPolls = 0
+
+            while (cursor <= range.end) {
+                val finishedNow = finalFile?.takeIf { it.isFile && it.length() > cursor }
+                    ?: stageFile?.takeIf { it.isFile && it.length() > cursor }
+                val sourceFile = finishedNow ?: partFile.takeIf { it.isFile }
+                if (sourceFile == null) break
+
+                // Open/seek/read file inside runCatching, but keep out.write() outside so client
+                // disconnects (Broken pipe) abort immediately instead of triggering Phase 2 upstream fetch.
+                val raf = runCatching { RandomAccessFile(sourceFile, "r") }.getOrNull()
+                if (raf == null) {
+                    // File may have been atomically moved to finalFile/stageFile right now; re-check once.
+                    val moved = finalFile?.takeIf { it.isFile && it.length() > cursor }
+                        ?: stageFile?.takeIf { it.isFile && it.length() > cursor }
+                    if (moved != null) continue
+                    break
+                }
+                var localReadTotal = 0L
+                var readFailed = false
+                raf.use { file ->
+                    val fileLen = runCatching { file.length() }.getOrElse {
+                        readFailed = true
+                        return@use
+                    }
+                    if (cursor >= fileLen) return@use
+                    val seekOk = runCatching { file.seek(cursor) }.isSuccess
+                    if (!seekOk) {
+                        readFailed = true
+                        return@use
+                    }
+                    while (cursor <= range.end) {
+                        val toRead = minOf(buf.size.toLong(), range.end - cursor + 1L).toInt()
+                        val n = runCatching { file.read(buf, 0, toRead) }.getOrElse {
+                            readFailed = true
+                            -1
+                        }
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        cursor += n
+                        localReadTotal += n
+                    }
+                }
+
+                if (cursor > range.end) break
+                if (readFailed) {
+                    val moved = finalFile?.takeIf { it.isFile && it.length() > cursor }
+                        ?: stageFile?.takeIf { it.isFile && it.length() > cursor }
+                    if (moved != null) continue
+                    break
+                }
+                if (localReadTotal == 0L) {
+                    if (finishedNow != null) break
+                    val completedDuringPoll = finalFile?.takeIf { it.isFile && it.length() > cursor }
+                        ?: stageFile?.takeIf { it.isFile && it.length() > cursor }
+                    if (completedDuringPoll != null) continue
+                    if (dlSession.isTaskActiveProvider() && eofPolls < 2) {
+                        eofPolls++
+                        Thread.sleep(120L)
+                        continue
+                    }
+                    val completedAfterPoll = finalFile?.takeIf { it.isFile && it.length() > cursor }
+                        ?: stageFile?.takeIf { it.isFile && it.length() > cursor }
+                    if (completedAfterPoll != null) continue
+                    break
+                }
+            }
+
+            if (cursor <= range.end && upstreamUrl.isNotBlank()) {
+                val remaining = range.end - cursor + 1L
+                pipeUpstreamRangeBodyOnly(
+                    out = out,
+                    dlSession = dlSession,
+                    targetUrl = upstreamUrl,
+                    rangeStart = cursor,
+                    rangeEnd = range.end,
+                    expectedRemaining = remaining,
+                )
+            }
+            out.flush()
+        } catch (_: Throwable) {
+            // Headers were already flushed to the client socket; just close gracefully.
+        }
+    }
+
+    private fun serveLocalFileWithRange(
+        out: OutputStream,
+        file: File,
+        contentType: String,
+        method: String,
+        rangeHeader: String?,
+    ) {
+        val totalBytes = file.length()
+        val range = DownloadPlaybackHelper.parseHttpRangeHeader(rangeHeader, totalBytes)
+        if (range == null) {
+            writeRangeNotSatisfiable(out, totalBytes)
+            return
+        }
+        val expectedLen = range.end - range.start + 1L
+        runCatching {
+            writeDirectRangeHeaders(out, contentType, range, totalBytes, expectedLen)
+            if (method != "HEAD") {
+                RandomAccessFile(file, "r").use { raf ->
+                    raf.seek(range.start)
+                    var remaining = expectedLen
+                    val buf = ByteArray(64 * 1024)
+                    while (remaining > 0L) {
+                        val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                        val n = raf.read(buf, 0, toRead)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        remaining -= n
+                    }
+                }
+            }
+            out.flush()
+        }
+    }
+
+    private fun writeDirectRangeHeaders(
+        out: OutputStream,
+        contentType: String,
+        range: HttpByteRange,
+        totalBytes: Long,
+        contentLength: Long,
+    ) {
+        val statusCode = if (range.isRangeRequest) 206 else 200
+        val reason = if (range.isRangeRequest) "Partial Content" else "OK"
+        val sb = StringBuilder("HTTP/1.1 $statusCode $reason\r\n")
+        sb.append("Content-Type: ").append(contentType).append("\r\n")
+        sb.append("Content-Length: ").append(contentLength).append("\r\n")
+        if (range.isRangeRequest) {
+            sb.append("Content-Range: bytes ")
+                .append(range.start)
+                .append('-')
+                .append(range.end)
+                .append('/')
+                .append(totalBytes)
+                .append("\r\n")
+        }
+        sb.append("Accept-Ranges: bytes\r\nConnection: close\r\n\r\n")
+        out.write(sb.toString().toByteArray(StandardCharsets.US_ASCII))
+    }
+
+    private fun writeRangeNotSatisfiable(out: OutputStream, totalBytes: Long) {
+        val header = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+            "Content-Range: bytes */$totalBytes\r\n" +
+            "Content-Length: 0\r\n" +
+            "Connection: close\r\n\r\n"
+        runCatching {
+            out.write(header.toByteArray(StandardCharsets.US_ASCII))
+            out.flush()
+        }
+    }
+
+    private fun parseContentRangeStart(headerVal: String): Long? {
+        val trimmed = headerVal.trim()
+        if (!trimmed.startsWith("bytes ", ignoreCase = true)) return null
+        val rangePart = trimmed.substringAfter(' ').substringBefore('/').trim()
+        return rangePart.substringBefore('-').trim().toLongOrNull()
+    }
+
+    private fun pipeUpstreamRangeBodyOnly(
+        out: OutputStream,
+        dlSession: DownloadProxySessionConfig,
+        targetUrl: String,
+        rangeStart: Long,
+        rangeEnd: Long,
+        expectedRemaining: Long,
+    ) {
+        var currentUrl = targetUrl
+        val rangeHeader = "bytes=$rangeStart-$rangeEnd"
+        if (CronetHttpClient.isAvailable) {
+            for (hop in 0..5) {
+                val headers = buildScopedUpstreamHeaders(dlSession, currentUrl, rangeHeader)
+                var remaining = expectedRemaining
+                var allowedToWrite = false
+                val res = CronetHttpClient.streamRequest(
+                    url = currentUrl,
+                    method = "GET",
+                    headers = headers,
+                    idleTimeoutMs = 30_000,
+                    onHeaders = { code, respHeaders ->
+                        val ok = when (code) {
+                            206 -> {
+                                val cr = firstHeaderIgnoreCase(respHeaders, "Content-Range")
+                                cr.isBlank() || parseContentRangeStart(cr) == rangeStart
+                            }
+                            200 -> rangeStart == 0L
+                            else -> false
+                        }
+                        allowedToWrite = ok
+                        ok
+                    },
+                    onChunk = { bytes, len ->
+                        if (!allowedToWrite || remaining <= 0L) return@streamRequest false
+                        val toWrite = minOf(len.toLong(), remaining).toInt()
+                        if (toWrite <= 0) return@streamRequest false
+                        try {
+                            out.write(bytes, 0, toWrite)
+                            remaining -= toWrite
+                            remaining > 0L
+                        } catch (_: Throwable) {
+                            false
+                        }
+                    },
+                )
+                val redir = res.redirectLocation
+                if (!redir.isNullOrBlank()) {
+                    currentUrl = runCatching { URL(URL(currentUrl), redir).toString() }.getOrNull() ?: return
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        for (hop in 0..5) {
+            var conn: HttpURLConnection? = null
+            try {
+                val headers = buildScopedUpstreamHeaders(dlSession, currentUrl, rangeHeader)
+                conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    instanceFollowRedirects = false
+                    requestMethod = "GET"
+                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                }
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location")
+                    conn.disconnect()
+                    conn = null
+                    if (loc.isNullOrBlank()) return
+                    currentUrl = runCatching { URL(URL(currentUrl), loc).toString() }.getOrNull() ?: return
+                    continue
+                }
+                val ok = when (code) {
+                    206 -> {
+                        val cr = conn.getHeaderField("Content-Range").orEmpty()
+                        cr.isBlank() || parseContentRangeStart(cr) == rangeStart
+                    }
+                    200 -> rangeStart == 0L
+                    else -> false
+                }
+                if (!ok) return
+                var remaining = expectedRemaining
+                BufferedInputStream(conn.inputStream, 64 * 1024).use { bis ->
+                    val buf = ByteArray(64 * 1024)
+                    while (remaining > 0L) {
+                        val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                        val n = bis.read(buf, 0, toRead)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        remaining -= n
+                    }
+                }
+                return
+            } catch (_: Throwable) {
+                return
+            } finally {
+                conn?.disconnect()
+            }
+        }
     }
 
     private fun firstHeaderIgnoreCase(headers: Map<String, List<String>>, name: String): String {

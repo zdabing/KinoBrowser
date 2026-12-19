@@ -2,6 +2,8 @@ package com.zweb.browser.browser
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -10,6 +12,7 @@ import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.util.Base64
 import android.util.LruCache
 import android.view.View
 import android.view.ViewGroup
@@ -60,9 +63,13 @@ import com.zweb.browser.model.ReaderModeState
 import com.zweb.browser.model.SubtitleOption
 import com.zweb.browser.model.TranslateTargetLang
 import com.zweb.browser.model.UserScriptItem
+import com.zweb.browser.model.UserScriptMenuCommand
 import com.zweb.browser.model.WebContextMenuTarget
 import com.zweb.browser.model.WebPageError
 import com.zweb.browser.model.WebPermissionPrompt
+import com.zweb.browser.network.CronetHttpClient
+import java.net.InetAddress
+import java.nio.charset.Charset
 import com.zweb.browser.proxy.MseStreamRecorder
 import org.json.JSONArray
 import org.json.JSONObject
@@ -120,6 +127,22 @@ interface SnifferCallbacks {
         matchCount: Int,
         canExpandParent: Boolean,
     ) {}
+    fun onUserScriptLog(
+        scriptId: String,
+        scriptName: String,
+        level: String,
+        message: String,
+        pageUrl: String,
+    ) {}
+    fun onUserScriptNotification(
+        scriptName: String,
+        title: String,
+        text: String,
+    ) {}
+    fun onUserScriptMenuCommandsChanged(
+        tabId: String,
+        commands: List<UserScriptMenuCommand>,
+    ) {}
 }
 
 class ZWebViewController(
@@ -151,6 +174,7 @@ class ZWebViewController(
         val blockedCollapseScheduled = AtomicBoolean(false)
         @Volatile var translateNavGeneration: Int = 0
         @Volatile var translateActive: Boolean = false
+        val menuCommands = LinkedHashMap<String, UserScriptMenuCommand>()
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -170,6 +194,22 @@ class ZWebViewController(
         ArrayBlockingQueue(32),
         ThreadPoolExecutor.DiscardOldestPolicy(),
     )
+    private val userScriptXhrExecutor = ThreadPoolExecutor(
+        2,
+        4,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(32),
+        ThreadPoolExecutor.DiscardOldestPolicy(),
+    )
+    private val inFlightGmXhrAborts = ConcurrentHashMap<String, AtomicBoolean>()
+    private val gmNotifyLastMs = ConcurrentHashMap<String, Long>()
+
+    private fun submitUserScriptXhr(block: () -> Unit) {
+        if (!userScriptXhrExecutor.isShutdown) {
+            runCatching { userScriptXhrExecutor.execute(block) }
+        }
+    }
 
     private fun submitProbe(block: () -> Unit) {
         if (!probeExecutor.isShutdown) {
@@ -321,24 +361,47 @@ class ZWebViewController(
     @Volatile
     private var userScripts: List<UserScriptItem> = emptyList()
     @Volatile
+    private var userScriptRequires: Map<String, String> = emptyMap()
+    @Volatile
     private var gmGetter: ((String, String) -> String?)? = null
     @Volatile
     private var gmSetter: ((String, String, String) -> Unit)? = null
     @Volatile
     private var gmDeleter: ((String, String) -> Unit)? = null
+    @Volatile
+    private var gmLister: ((String) -> List<String>)? = null
 
     fun setUserScripts(scripts: List<UserScriptItem>) {
         userScripts = scripts
+    }
+
+    fun setUserScriptRequires(requires: Map<String, String>) {
+        userScriptRequires = requires
     }
 
     fun setUserScriptStorage(
         getter: (String, String) -> String?,
         setter: (String, String, String) -> Unit,
         deleter: (String, String) -> Unit,
+        lister: (String) -> List<String> = { emptyList() },
     ) {
         gmGetter = getter
         gmSetter = setter
         gmDeleter = deleter
+        gmLister = lister
+    }
+
+    fun invokeUserScriptMenuCommand(tabId: String, scriptId: String, commandId: String) {
+        val tab = tabContexts[tabId] ?: return
+        val qScript = JSONObject.quote(scriptId)
+        val qCmd = JSONObject.quote(commandId)
+        val qNonce = JSONObject.quote(tab.bridgeNonce)
+        val js = "(function(){try{if(typeof window.__zbUsMenuInvoke==='function'){window.__zbUsMenuInvoke($qScript,$qCmd,$qNonce);}}catch(_){}})();"
+        mainHandler.post {
+            if (tabContexts.containsKey(tabId)) {
+                runCatching { tab.webView.evaluateJavascript(js, null) }
+            }
+        }
     }
 
     private val readerExtractorScript: String by lazy {
@@ -415,6 +478,7 @@ class ZWebViewController(
             stage = stage,
             bridgeName = HOST_BRIDGE_NAME,
             token = bridgeNonce,
+            requireSources = userScriptRequires,
         )
     }
 
@@ -703,6 +767,9 @@ class ZWebViewController(
         }
         runCatching { probeExecutor.shutdownNow() }
         runCatching { translateExecutor.shutdownNow() }
+        runCatching { userScriptXhrExecutor.shutdownNow() }
+        inFlightGmXhrAborts.values.forEach { it.set(true) }
+        inFlightGmXhrAborts.clear()
     }
 
     fun exitWebFullScreen(tabId: String? = null) {
@@ -965,7 +1032,7 @@ class ZWebViewController(
                 }
                 lastReportedProgress = newProgress
                 val url = view?.url ?: tab.currentPageUrl
-                val title = view?.title ?: ""
+                val title = sanitizeWebViewTitle(view?.title, url)
                 if (title.isNotBlank()) tab.currentPageTitle = title
                 if (tabContexts.containsKey(tab.tabId)) {
                     callbacks.onPageStateChanged(
@@ -977,6 +1044,26 @@ class ZWebViewController(
                         canBack = view?.canGoBack() == true,
                         canForward = view?.canGoForward() == true,
                     )
+                }
+            }
+
+            override fun onReceivedTitle(view: WebView?, title: String?) {
+                val url = view?.url?.takeIf { it.isNotBlank() } ?: tab.currentPageUrl
+                val clean = sanitizeWebViewTitle(title, url)
+                if (clean.isNotBlank() && url.isNotBlank() && url != "about:blank" && clean != tab.currentPageTitle) {
+                    tab.currentPageTitle = clean
+                    if (tabContexts.containsKey(tab.tabId)) {
+                        val prog = (view?.progress ?: 100).coerceIn(0, 100)
+                        callbacks.onPageStateChanged(
+                            tabId = tab.tabId,
+                            url = url,
+                            title = clean,
+                            progress = prog,
+                            isLoading = prog < 100,
+                            canBack = view?.canGoBack() == true,
+                            canForward = view?.canGoForward() == true,
+                        )
+                    }
                 }
             }
 
@@ -1352,17 +1439,30 @@ class ZWebViewController(
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 val safeUrl = url.orEmpty()
+                val prevUrl = tab.currentPageUrl
                 tab.currentNavFailed = false
                 tab.translateNavGeneration++
                 tab.translateActive = false
                 tab.currentPageUrl = safeUrl
                 tab.currentPageHost = AdBlockFilter.extractHost(safeUrl)
-                tab.currentPageTitle = view?.title.orEmpty()
+                tab.currentPageTitle = if (safeUrl == prevUrl) {
+                    sanitizeWebViewTitle(view?.title, safeUrl)
+                } else {
+                    ""
+                }
                 tab.lastCosmeticSyncKey = ""
                 tab.seenStreams.clear()
                 tab.videoStateMerger.reset()
                 tab.jsDialogsSuppressed = false
                 tab.jsDialogCount.set(0)
+                val hadMenuCommands = synchronized(tab.menuCommands) {
+                    val nonEmpty = tab.menuCommands.isNotEmpty()
+                    tab.menuCommands.clear()
+                    nonEmpty
+                }
+                if (hadMenuCommands && tabContexts.containsKey(tab.tabId)) {
+                    callbacks.onUserScriptMenuCommandsChanged(tab.tabId, emptyList())
+                }
                 cancelPendingJsDialog(tab.tabId)
                 syncTabDesktopMode(tab, safeUrl)
                 if (tabContexts.containsKey(tab.tabId)) {
@@ -1413,7 +1513,12 @@ class ZWebViewController(
                 val safeUrl = url ?: tab.currentPageUrl
                 tab.currentPageUrl = safeUrl
                 tab.currentPageHost = AdBlockFilter.extractHost(safeUrl)
-                tab.currentPageTitle = view?.title.orEmpty()
+                val cleanTitle = sanitizeWebViewTitle(view?.title, safeUrl)
+                if (cleanTitle.isNotBlank()) {
+                    tab.currentPageTitle = cleanTitle
+                } else if (safeUrl == "about:blank") {
+                    tab.currentPageTitle = ""
+                }
                 if (view != null) {
                     if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                         view.evaluateJavascript(buildPrivacyBootstrapJs(privacyConfigJson, tab.bridgeNonce), null)
@@ -2162,7 +2267,11 @@ class ZWebViewController(
         }
     }
 
-    fun extractReaderMode(tabId: String, onResult: (ReaderModeState) -> Unit) {
+    fun extractReaderMode(
+        tabId: String,
+        siteRuleJson: String = "null",
+        onResult: (ReaderModeState) -> Unit,
+    ) {
         val tab = tabContexts[tabId]
         val script = readerExtractorScript
         if (tab == null || script.isBlank()) {
@@ -2171,13 +2280,15 @@ class ZWebViewController(
             }
             return
         }
+        val safeRuleJson = siteRuleJson.trim().ifBlank { "null" }
+        val evalJs = "(function(){try{return ($script)(document,window.location.href,$safeRuleJson,false);}catch(e){return JSON.stringify({ok:false,reason:'正文解析失败'});}})()"
         val runJs = Runnable {
             if (!tabContexts.containsKey(tabId)) {
                 onResult(ReaderModeState(visible = false, errorMessage = "标签页已关闭"))
                 return@Runnable
             }
             runCatching {
-                tab.webView.evaluateJavascript(script) { evalResult ->
+                tab.webView.evaluateJavascript(evalJs) { evalResult ->
                     val parsed = parseReaderModeResult(evalResult, tab.currentPageUrl)
                     onResult(parsed)
                 }
@@ -2190,6 +2301,61 @@ class ZWebViewController(
         } else {
             mainHandler.post(runJs)
         }
+    }
+
+    fun parseReaderHtml(
+        tabId: String,
+        html: String,
+        pageUrl: String,
+        siteRuleJson: String = "null",
+        onResult: (ReaderModeState) -> Unit,
+    ) {
+        val tab = tabContexts[tabId]
+        val script = readerExtractorScript
+        if (tab == null || script.isBlank() || html.isBlank()) {
+            mainHandler.post {
+                onResult(ReaderModeState(visible = false, errorMessage = "预加载解析不可用"))
+            }
+            return
+        }
+        val cleanedHtml = ReaderRuleEngine.stripHtmlNoiseForDomParser(html)
+        val qHtml = JSONObject.quote(cleanedHtml)
+        val qUrl = JSONObject.quote(pageUrl)
+        val safeRuleJson = siteRuleJson.trim().ifBlank { "null" }
+        val evalJs = "(function(){try{var fn=($script);var doc=new DOMParser().parseFromString($qHtml,'text/html');return fn(doc,$qUrl,$safeRuleJson,true);}catch(e){return JSON.stringify({ok:false,reason:'预加载解析失败'});}})()"
+        val runJs = Runnable {
+            if (!tabContexts.containsKey(tabId)) {
+                onResult(ReaderModeState(visible = false, errorMessage = "标签页已关闭"))
+                return@Runnable
+            }
+            runCatching {
+                tab.webView.evaluateJavascript(evalJs) { evalResult ->
+                    val parsed = parseReaderModeResult(evalResult, pageUrl)
+                    onResult(parsed)
+                }
+            }.onFailure {
+                onResult(ReaderModeState(visible = false, errorMessage = "预加载解析失败"))
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runJs.run()
+        } else {
+            mainHandler.post(runJs)
+        }
+    }
+
+    fun getReaderFetchContext(tabId: String, targetUrl: String): Pair<String, String> {
+        val ua = activeUserAgent.ifBlank { defaultUserAgent }
+        val tab = tabContexts[tabId] ?: return "" to ua
+        val cookie = if (targetUrl.startsWith("http://", ignoreCase = true) ||
+            targetUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            runCatching { cookieManagerFor(tab.webView, tab.isIncognito).getCookie(targetUrl).orEmpty().trim() }
+                .getOrDefault("")
+        } else {
+            ""
+        }
+        return cookie to ua
     }
 
     private fun parseReaderModeResult(evalResult: String?, sourceUrl: String): ReaderModeState {
@@ -2261,6 +2427,7 @@ class ZWebViewController(
             nextUrl = nextUrl,
             nextLabel = nextLabel,
             tocUrl = tocUrl,
+            matchedRuleName = root.optString("matchedRuleName").trim(),
             errorMessage = null,
         )
     }
@@ -2652,6 +2819,266 @@ class ZWebViewController(
             if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return
             gmDeleter?.invoke(scriptId, key)
         }
+
+        @JavascriptInterface
+        fun gmListValues(scriptId: String, token: String): String {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return "[]"
+            return JSONArray(gmLister?.invoke(scriptId).orEmpty()).toString()
+        }
+
+        @JavascriptInterface
+        fun gmXhrAbort(reqId: String, token: String) {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return
+            inFlightGmXhrAborts["${tab.tabId}:$reqId"]?.set(true)
+        }
+
+        @JavascriptInterface
+        fun gmXhrRequest(scriptId: String, reqId: String, detailsJson: String, token: String) {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return
+            val script = userScripts.firstOrNull { it.id == scriptId && it.enabled } ?: return
+            val pageUrl = tab.currentPageUrl
+            if (!UserScriptEngine.matchesUrl(script, pageUrl)) return
+            val abortFlag = AtomicBoolean(false)
+            val abortKey = "${tab.tabId}:$reqId"
+            inFlightGmXhrAborts[abortKey] = abortFlag
+
+            submitUserScriptXhr {
+                try {
+                    val details = runCatching { JSONObject(detailsJson) }.getOrNull()
+                    if (details == null) {
+                        deliverGmXhr(tab, reqId, JSONObject().put("event", "error").put("status", 0).put("error", "请求参数无效"))
+                        return@submitUserScriptXhr
+                    }
+                    val method = details.optString("method", "GET")
+                    val targetUrl = details.optString("url").trim()
+                    val anonymous = details.optBoolean("anonymous", false)
+                    val responseType = details.optString("responseType").trim().lowercase()
+                    val timeoutMs = details.optInt("timeout", 15_000)
+                    val rawHeaders = LinkedHashMap<String, String>()
+                    val headersObj = details.optJSONObject("headers")
+                    if (headersObj != null) {
+                        val keys = headersObj.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            rawHeaders[k] = headersObj.optString(k)
+                        }
+                    }
+                    val safeHeaders = UserScriptEngine.sanitizeXhrHeaders(rawHeaders)
+                    val bodyStr = details.optString("data")
+                    val bodyBytes = if (bodyStr.isNotEmpty()) bodyStr.toByteArray(Charsets.UTF_8) else null
+
+                    CronetHttpClient.init(context)
+                    val response = CronetHttpClient.executeUserScriptRequest(
+                        startUrl = targetUrl,
+                        method = method,
+                        headers = safeHeaders,
+                        bodyBytes = bodyBytes,
+                        timeoutMs = timeoutMs,
+                        maxBytes = 4 * 1024 * 1024,
+                        shouldAbort = { abortFlag.get() || !tabContexts.containsKey(tab.tabId) },
+                        validateHopUrl = { hopUrl ->
+                            val (allowed, reason) = UserScriptEngine.isConnectAllowed(script, pageUrl, hopUrl)
+                            if (!allowed) {
+                                return@executeUserScriptRequest reason
+                            }
+                            val hopHost = UserScriptEngine.extractHost(hopUrl)
+                            val dnsBlock = runCatching {
+                                val addrs = InetAddress.getAllByName(hopHost)
+                                if (addrs.any {
+                                        it.isLoopbackAddress ||
+                                            it.isSiteLocalAddress ||
+                                            it.isLinkLocalAddress ||
+                                            it.isAnyLocalAddress ||
+                                            it.isMulticastAddress ||
+                                            UserScriptEngine.isPrivateOrLoopbackHost(it.hostAddress.orEmpty())
+                                    }
+                                ) {
+                                    "出于安全考虑，域名 $hopHost 解析到内网地址，已拦截"
+                                } else null
+                            }.getOrNull()
+                            dnsBlock
+                        },
+                        cookieForUrl = { hopUrl ->
+                            if (anonymous) {
+                                ""
+                            } else {
+                                runCatching { cookieManagerFor(tab.webView, tab.isIncognito).getCookie(hopUrl).orEmpty() }
+                                    .getOrDefault("")
+                            }
+                        },
+                    )
+
+                    val payload = JSONObject().apply {
+                        put("status", response.statusCode)
+                        put("statusText", response.statusText)
+                        put("finalUrl", response.finalUrl)
+                        put("responseHeaders", response.responseHeadersRaw)
+                        put("contentType", response.contentType)
+                        when {
+                            response.aborted -> {
+                                put("event", "abort")
+                                put("error", response.errorMessage.orEmpty())
+                            }
+                            response.timedOut -> {
+                                put("event", "timeout")
+                                put("error", response.errorMessage ?: "请求超时")
+                            }
+                            response.errorMessage != null -> {
+                                put("event", "error")
+                                put("error", response.errorMessage)
+                            }
+                            else -> {
+                                put("event", "load")
+                                if (responseType == "arraybuffer" || responseType == "blob") {
+                                    put("bodyBase64", Base64.encodeToString(response.bodyBytes, Base64.NO_WRAP))
+                                    put("responseText", "")
+                                } else {
+                                    val charset = extractCharset(response.contentType) ?: Charsets.UTF_8
+                                    put("responseText", String(response.bodyBytes, charset))
+                                }
+                            }
+                        }
+                    }
+                    if (response.errorMessage != null && !response.aborted) {
+                        callbacks.onUserScriptLog(
+                            scriptId = script.id,
+                            scriptName = script.name,
+                            level = "ERROR",
+                            message = "GM_xmlhttpRequest 失败 ($targetUrl): ${response.errorMessage}",
+                            pageUrl = pageUrl,
+                        )
+                    }
+                    deliverGmXhr(tab, reqId, payload)
+                } catch (e: Exception) {
+                    val errMsg = e.message ?: "未知网络错误"
+                    callbacks.onUserScriptLog(
+                        scriptId = script.id,
+                        scriptName = script.name,
+                        level = "ERROR",
+                        message = "GM_xmlhttpRequest 异常: $errMsg",
+                        pageUrl = pageUrl,
+                    )
+                    deliverGmXhr(tab, reqId, JSONObject().put("event", "error").put("status", 0).put("error", errMsg))
+                } finally {
+                    inFlightGmXhrAborts.remove(abortKey)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun gmSetClipboard(scriptId: String, text: String, token: String) {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return
+            if (userScripts.none { it.id == scriptId && it.enabled }) return
+            val clipped = text.take(262_144)
+            mainHandler.post {
+                runCatching {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("userscript", clipped))
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun gmOpenInTab(scriptId: String, url: String, active: Boolean, token: String) {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return
+            if (userScripts.none { it.id == scriptId && it.enabled }) return
+            val clean = url.trim()
+            if (!clean.startsWith("http://", ignoreCase = true) && !clean.startsWith("https://", ignoreCase = true)) return
+            mainHandler.post {
+                if (tabContexts.containsKey(tab.tabId)) {
+                    callbacks.onOpenNewTabRequested(clean, tab.isIncognito)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun gmNotify(scriptId: String, title: String, text: String, token: String) {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return
+            val script = userScripts.firstOrNull { it.id == scriptId && it.enabled } ?: return
+            val now = System.currentTimeMillis()
+            val prev = gmNotifyLastMs[scriptId] ?: 0L
+            if (now - prev < 1_500L) return
+            gmNotifyLastMs[scriptId] = now
+            val safeTitle = title.trim().ifBlank { script.name }.take(80)
+            val safeText = text.trim().take(240)
+            if (safeText.isEmpty()) return
+            mainHandler.post {
+                callbacks.onUserScriptNotification(script.name, safeTitle, safeText)
+            }
+        }
+
+        @JavascriptInterface
+        fun gmRegisterMenuCommand(scriptId: String, cmdId: String, caption: String, token: String) {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return
+            val script = userScripts.firstOrNull { it.id == scriptId && it.enabled } ?: return
+            val safeCaption = caption.trim().take(80)
+            if (safeCaption.isEmpty()) return
+            val snapshot = synchronized(tab.menuCommands) {
+                if (tab.menuCommands.size >= 40 && !tab.menuCommands.containsKey("$scriptId:$cmdId")) {
+                    return@synchronized tab.menuCommands.values.toList()
+                }
+                tab.menuCommands["$scriptId:$cmdId"] = UserScriptMenuCommand(
+                    tabId = tab.tabId,
+                    scriptId = script.id,
+                    scriptName = script.name,
+                    commandId = cmdId,
+                    caption = safeCaption,
+                )
+                tab.menuCommands.values.toList()
+            }
+            mainHandler.post {
+                if (tabContexts.containsKey(tab.tabId)) {
+                    callbacks.onUserScriptMenuCommandsChanged(tab.tabId, snapshot)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun gmUnregisterMenuCommand(scriptId: String, cmdId: String, token: String) {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return
+            val snapshot = synchronized(tab.menuCommands) {
+                tab.menuCommands.remove("$scriptId:$cmdId") ?: return@synchronized null
+                tab.menuCommands.values.toList()
+            } ?: return
+            mainHandler.post {
+                if (tabContexts.containsKey(tab.tabId)) {
+                    callbacks.onUserScriptMenuCommandsChanged(tab.tabId, snapshot)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun gmReportLog(scriptId: String, level: String, message: String, pageUrl: String, token: String) {
+            if (token != tab.bridgeNonce || !tabContexts.containsKey(tab.tabId)) return
+            val script = userScripts.firstOrNull { it.id == scriptId } ?: return
+            val safeLevel = when (level.trim().uppercase()) {
+                "ERROR" -> "ERROR"
+                "WARN", "WARNING" -> "WARN"
+                else -> "INFO"
+            }
+            val safeMsg = message.trim().take(600)
+            if (safeMsg.isEmpty()) return
+            mainHandler.post {
+                callbacks.onUserScriptLog(script.id, script.name, safeLevel, safeMsg, pageUrl.take(300))
+            }
+        }
+    }
+
+    private fun deliverGmXhr(tab: TabContext, reqId: String, payload: JSONObject) {
+        val qReqId = JSONObject.quote(reqId)
+        val qNonce = JSONObject.quote(tab.bridgeNonce)
+        val js = "(function(){try{if(typeof window.__zbUsXhrDeliver==='function'){window.__zbUsXhrDeliver($qReqId,${payload},$qNonce);}}catch(_){}})();"
+        mainHandler.post {
+            if (tabContexts.containsKey(tab.tabId)) {
+                runCatching { tab.webView.evaluateJavascript(js, null) }
+            }
+        }
+    }
+
+    private fun extractCharset(contentType: String): Charset? {
+        val match = Regex("""charset\s*=\s*["']?([A-Za-z0-9._-]+)""", RegexOption.IGNORE_CASE).find(contentType)
+            ?: return null
+        return runCatching { Charset.forName(match.groupValues[1].trim()) }.getOrNull()
     }
 
     companion object {
@@ -2688,6 +3115,20 @@ class ZWebViewController(
             val errBase = cleanErr.substringBefore('#').substringBefore('?').trimEnd('/')
             val mainBase = cleanMain.substringBefore('#').substringBefore('?').trimEnd('/')
             return errBase.equals(mainBase, ignoreCase = true)
+        }
+
+        internal fun sanitizeWebViewTitle(rawTitle: String?, pageUrl: String): String {
+            val clean = rawTitle?.trim().orEmpty()
+            if (clean.isEmpty()) return ""
+            if (!pageUrl.equals("about:blank", ignoreCase = true) && (
+                    clean.equals("about:blank", ignoreCase = true) ||
+                        clean.startsWith("about:", ignoreCase = true) ||
+                        clean.startsWith("chrome-error://", ignoreCase = true)
+                    )
+            ) {
+                return ""
+            }
+            return clean
         }
 
         internal fun shouldIgnoreMainFrameError(

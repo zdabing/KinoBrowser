@@ -5,7 +5,14 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -16,17 +23,24 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -55,6 +69,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -74,6 +89,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.zweb.browser.browser.MediaSniffRules
 import com.zweb.browser.model.DetectedMedia
 import com.zweb.browser.model.MediaKind
@@ -89,7 +105,10 @@ import com.zweb.browser.ui.components.KinoModalBottomSheet
 import com.zweb.browser.ui.components.KinoPrimaryPillButton
 import com.zweb.browser.ui.components.KinoSwitch
 import com.zweb.browser.ui.components.KinoTextField
+import com.zweb.browser.ui.theme.KinoCinemaColors
 import com.zweb.browser.ui.theme.KinoTheme
+import com.zweb.browser.ui.theme.LocalKinoColors
+import com.zweb.browser.ui.theme.darkKinoColors
 import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -102,6 +121,7 @@ fun DownloaderBottomSheet(
     remoteConfig: RemoteDownloaderConfig = RemoteDownloaderConfig(),
     remotePushBusy: Boolean = false,
     probingResources: Boolean = false,
+    immersiveFullscreen: Boolean = false,
     onDismiss: () -> Unit,
     onRefreshProbe: () -> Unit = {},
     onAddPlaylistGroup: (String) -> Unit,
@@ -146,11 +166,12 @@ fun DownloaderBottomSheet(
             .distinctBy { it.url }
     }
 
-    val recommendedVideoUrl = remember(sortedVideos) {
-        sortedVideos.firstOrNull { src ->
+    val recommendedVideoKey = remember(sortedVideos) {
+        val picked = sortedVideos.firstOrNull { src ->
             val bestUrl = src.variants.firstOrNull()?.url?.ifBlank { src.url } ?: src.url
             !isSuspectedAdSource(src) && MediaSniffRules.isRemotePushableHttpUrl(bestUrl)
-        }?.url ?: sortedVideos.firstOrNull { !isSuspectedAdSource(it) }?.url
+        } ?: sortedVideos.firstOrNull { !isSuspectedAdSource(it) }
+        picked?.let { it.id.ifBlank { it.url } }
     }
     val adCount = remember(sortedVideos) { sortedVideos.count { isSuspectedAdSource(it) } }
 
@@ -160,16 +181,16 @@ fun DownloaderBottomSheet(
         else sortedVideos.filterNot { isSuspectedAdSource(it) }.ifEmpty { sortedVideos }
     }
 
-    // Multi-select state: pre-select 1 recommended video + 1 default/Chinese subtitle
-    val selectedVideoUrls = remember(primaryMedia.id) {
+    // Multi-select state: keyed by stable DetectedMedia.id so token-refresh URL rewrites do not uncheck items
+    val selectedVideoKeys = remember(primaryMedia.id) {
         mutableStateMapOf<String, Boolean>().apply {
-            val defaultVideo = recommendedVideoUrl ?: sortedVideos.firstOrNull()?.url
-            if (!defaultVideo.isNullOrBlank()) {
-                this[defaultVideo] = true
+            val defaultKey = recommendedVideoKey ?: sortedVideos.firstOrNull()?.let { it.id.ifBlank { it.url } }
+            if (!defaultKey.isNullOrBlank()) {
+                this[defaultKey] = true
             }
         }
     }
-    val selectedQualityIdByUrl = remember(primaryMedia.id) { mutableStateMapOf<String, String>() }
+    val selectedQualityIdByKey = remember(primaryMedia.id) { mutableStateMapOf<String, String>() }
     val selectedSubtitleUrls = remember(primaryMedia.id) {
         mutableStateMapOf<String, Boolean>().apply {
             val preferred = pickPreferredSubtitle(uniqueSubtitles)
@@ -203,17 +224,18 @@ fun DownloaderBottomSheet(
     var quickRemoteUrl by remember(remoteConfig) { mutableStateOf(remoteConfig.serverUrl) }
     var quickRemoteSecret by remember(remoteConfig) { mutableStateOf(remoteConfig.secret) }
 
-    val videoSelectionSnapshot = selectedVideoUrls.toMap()
-    val qualitySelectionSnapshot = selectedQualityIdByUrl.toMap()
+    val videoSelectionSnapshot = selectedVideoKeys.toMap()
+    val qualitySelectionSnapshot = selectedQualityIdByKey.toMap()
     val subtitleSelectionSnapshot = selectedSubtitleUrls.toMap()
 
     val chosenVideos = remember(visibleVideos, videoSelectionSnapshot, qualitySelectionSnapshot) {
         visibleVideos.mapNotNull { src ->
-            if (videoSelectionSnapshot[src.url] != true) return@mapNotNull null
+            val selKey = src.id.ifBlank { src.url }
+            if (videoSelectionSnapshot[selKey] != true) return@mapNotNull null
             val variants = src.variants.ifEmpty {
                 listOf(QualityOption("default", formatResolutionTag(src.videoWidth, src.videoHeight).ifBlank { "原画" }, src.url, width = src.videoWidth, height = src.videoHeight))
             }
-            val chosenQuality = variants.firstOrNull { it.id == qualitySelectionSnapshot[src.url] } ?: variants.first()
+            val chosenQuality = variants.firstOrNull { it.id == qualitySelectionSnapshot[selKey] } ?: variants.first()
             SelectedVideoDownload(src, chosenQuality)
         }
     }
@@ -241,27 +263,28 @@ fun DownloaderBottomSheet(
         }
     }
 
-    KinoModalBottomSheet(
-        onDismiss = onDismiss,
-        title = null,
-    ) { hide ->
+    val sheetBody: @Composable (compact: Boolean, onRequestClose: () -> Unit) -> Unit = { compact, onRequestClose ->
+        val colors = KinoTheme.colors
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = maxSheetContentHeight),
+                .then(
+                    if (compact) Modifier.fillMaxHeight()
+                    else Modifier.heightIn(max = maxSheetContentHeight),
+                ),
         ) {
             // 1. Compact Sheet Header (Stitch v3)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 12.dp),
+                    .padding(bottom = if (compact) 8.dp else 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
                     text = "发现资源",
                     color = colors.textPrimary,
-                    fontSize = 18.sp,
+                    fontSize = if (compact) 16.sp else 18.sp,
                     fontWeight = FontWeight.Bold,
                 )
                 Box(
@@ -321,7 +344,7 @@ fun DownloaderBottomSheet(
                 KinoIconButton(
                     icon = Icons.Rounded.Close,
                     contentDescription = "关闭",
-                    onClick = hide,
+                    onClick = onRequestClose,
                     tint = colors.textSecondary,
                     containerColor = colors.surfaceSubtle,
                     visualSize = 34.dp,
@@ -333,24 +356,25 @@ fun DownloaderBottomSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = false)
+                    .weight(1f, fill = compact)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 12.dp),
             ) {
                 // Group A: Video Streams
                 if (visibleVideos.isNotEmpty()) {
-                    val allVideosSelected = visibleVideos.all { selectedVideoUrls[it.url] == true }
+                    val allVideosSelected = visibleVideos.all { selectedVideoKeys[it.id.ifBlank { it.url }] == true }
                     SectionHeaderRow(
                         title = "视频流 · ${visibleVideos.size}",
                         actionLabel = if (allVideosSelected) "取消全选" else "全选",
                         onActionClick = {
                             val target = !allVideosSelected
-                            visibleVideos.forEach { selectedVideoUrls[it.url] = target }
+                            visibleVideos.forEach { selectedVideoKeys[it.id.ifBlank { it.url }] = target }
                         },
                     )
 
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         visibleVideos.forEach { src ->
+                            val selKey = src.id.ifBlank { src.url }
                             val variants = remember(src.url, src.variants, src.videoWidth, src.videoHeight) {
                                 src.variants.ifEmpty {
                                     listOf(
@@ -366,9 +390,9 @@ fun DownloaderBottomSheet(
                                     )
                                 }
                             }
-                            val activeQuality = variants.firstOrNull { it.id == selectedQualityIdByUrl[src.url] } ?: variants.first()
-                            val isChecked = selectedVideoUrls[src.url] == true
-                            val isRecommended = src.url == recommendedVideoUrl && !isSuspectedAdSource(src)
+                            val activeQuality = variants.firstOrNull { it.id == selectedQualityIdByKey[selKey] } ?: variants.first()
+                            val isChecked = selectedVideoKeys[selKey] == true
+                            val isRecommended = selKey == recommendedVideoKey && !isSuspectedAdSource(src)
                             val isAd = isSuspectedAdSource(src)
 
                             VideoResourceRowCard(
@@ -378,11 +402,11 @@ fun DownloaderBottomSheet(
                                 checked = isChecked,
                                 isRecommended = isRecommended,
                                 isSuspectedAd = isAd,
+                                isCurrentPlaying = immersiveFullscreen && src.url == primaryMedia.url,
                                 probing = probingResources,
-                                onToggleCheck = { selectedVideoUrls[src.url] = !isChecked },
+                                onToggleCheck = { selectedVideoKeys[selKey] = !isChecked },
                                 onSelectQuality = { q ->
-                                    selectedQualityIdByUrl[src.url] = q.id
-                                    selectedVideoUrls[src.url] = true
+                                    selectedQualityIdByKey[selKey] = q.id
                                 },
                                 onPreview = { onPreviewVideo(src) },
                                 onCopyUrl = { copyUrlToClipboard(activeQuality.url.ifBlank { src.url }) },
@@ -424,10 +448,20 @@ fun DownloaderBottomSheet(
             HorizontalDivider(
                 thickness = 0.8.dp,
                 color = colors.borderHairline,
-                modifier = Modifier.padding(top = 8.dp, bottom = 10.dp),
+                modifier = Modifier.padding(top = if (compact) 6.dp else 8.dp, bottom = if (compact) 6.dp else 10.dp),
             )
 
-            // Expandable inline panels above the sticky buttons
+            // Expandable inline panels above the sticky buttons (bounded in landscape so CTAs stay visible)
+            Column(
+                modifier = if (compact && (editingTitle || showFolderPicker || showAdvanced || showRemoteQuickSetup)) {
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 170.dp)
+                        .verticalScroll(rememberScrollState())
+                } else {
+                    Modifier.fillMaxWidth()
+                },
+            ) {
             AnimatedVisibility(visible = editingTitle) {
                 Row(
                     modifier = Modifier
@@ -717,11 +751,13 @@ fun DownloaderBottomSheet(
                 }
             }
 
+            }
+
             // Compact Metadata & Options Strip (Filename · Folder · Advanced)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 10.dp),
+                    .padding(bottom = if (compact) 8.dp else 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -954,6 +990,110 @@ fun DownloaderBottomSheet(
             }
         }
     }
+
+    if (immersiveFullscreen) {
+        val cinemaColors = remember(colors.primary) { darkKinoColors(colors.primary) }
+        var entered by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) { entered = true }
+        BackHandler(onBack = onDismiss)
+        CompositionLocalProvider(LocalKinoColors provides cinemaColors) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(30f),
+            ) {
+                val wide = maxWidth > maxHeight
+                AnimatedVisibility(
+                    visible = entered,
+                    enter = fadeIn(tween(160)),
+                    exit = fadeOut(tween(140)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0x52000000))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onDismiss,
+                            ),
+                    )
+                }
+                if (wide) {
+                    val drawerW = (maxWidth * 0.50f)
+                        .coerceIn(340.dp, 460.dp)
+                        .coerceAtMost((maxWidth - 24.dp).coerceAtLeast(280.dp))
+                    AnimatedVisibility(
+                        visible = entered,
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                        enter = slideInHorizontally(tween(220)) { it } + fadeIn(tween(160)),
+                        exit = slideOutHorizontally(tween(180)) { it } + fadeOut(tween(120)),
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .width(drawerW),
+                            color = Color(0xF011141C),
+                            shape = RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp),
+                            border = BorderStroke(1.dp, KinoCinemaColors.HudBorder),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .displayCutoutPadding()
+                                    .navigationBarsPadding()
+                                    .imePadding()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                            ) {
+                                sheetBody(true, onDismiss)
+                            }
+                        }
+                    }
+                } else {
+                    AnimatedVisibility(
+                        visible = entered,
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                        enter = slideInVertically(tween(220)) { it } + fadeIn(tween(160)),
+                        exit = slideOutVertically(tween(180)) { it } + fadeOut(tween(120)),
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = maxHeight * 0.74f),
+                            color = Color(0xF411141C),
+                            shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+                            border = BorderStroke(1.dp, KinoCinemaColors.HudBorder),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .navigationBarsPadding()
+                                    .imePadding()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.CenterHorizontally)
+                                        .padding(bottom = 10.dp)
+                                        .size(width = 36.dp, height = 4.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0x3DFFFFFF)),
+                                )
+                                sheetBody(false, onDismiss)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        KinoModalBottomSheet(
+            onDismiss = onDismiss,
+            title = null,
+        ) { hide ->
+            sheetBody(false, hide)
+        }
+    }
 }
 
 @Composable
@@ -998,6 +1138,7 @@ private fun VideoResourceRowCard(
     checked: Boolean,
     isRecommended: Boolean,
     isSuspectedAd: Boolean,
+    isCurrentPlaying: Boolean = false,
     probing: Boolean,
     onToggleCheck: () -> Unit,
     onSelectQuality: (QualityOption) -> Unit,
@@ -1077,7 +1218,6 @@ private fun VideoResourceRowCard(
 
     val shape = RoundedCornerShape(16.dp)
     Surface(
-        onClick = onToggleCheck,
         shape = shape,
         color = colors.surfaceCard,
         border = BorderStroke(
@@ -1090,31 +1230,42 @@ private fun VideoResourceRowCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 12.dp),
+                .padding(start = 6.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            // Left: Circular multi-select checkbox
+            // Left: Dedicated circular multi-select checkbox hit target
             Box(
                 modifier = Modifier
-                    .padding(top = 2.dp)
-                    .size(22.dp)
+                    .size(36.dp)
                     .clip(CircleShape)
-                    .background(if (checked) colors.primary else Color.Transparent)
-                    .border(
-                        width = 1.5.dp,
-                        color = if (checked) colors.primary else colors.borderHairline,
-                        shape = CircleShape,
+                    .toggleable(
+                        value = checked,
+                        role = Role.Checkbox,
+                        onValueChange = { onToggleCheck() },
                     ),
                 contentAlignment = Alignment.Center,
             ) {
-                if (checked) {
-                    Icon(
-                        imageVector = Icons.Rounded.Check,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(14.dp),
-                    )
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(if (checked) colors.primary else Color.Transparent)
+                        .border(
+                            width = 1.5.dp,
+                            color = if (checked) colors.primary else colors.borderHairline,
+                            shape = CircleShape,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (checked) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
                 }
             }
 
@@ -1149,6 +1300,21 @@ private fun VideoResourceRowCard(
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
                     )
+                    if (isCurrentPlaying) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.primarySoft)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = "当前播放",
+                                color = colors.primaryDeep,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
                     if (isRecommended) {
                         Box(
                             modifier = Modifier
@@ -1238,15 +1404,17 @@ private fun VideoResourceRowCard(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    KinoIconButton(
-                        icon = Icons.Rounded.PlayArrow,
-                        contentDescription = "快速预览",
-                        onClick = onPreview,
-                        tint = colors.textPrimary,
-                        containerColor = colors.surfaceSubtle,
-                        visualSize = 32.dp,
-                        iconSize = 16.dp,
-                    )
+                    if (!isCurrentPlaying) {
+                        KinoIconButton(
+                            icon = Icons.Rounded.PlayArrow,
+                            contentDescription = "快速预览",
+                            onClick = onPreview,
+                            tint = colors.textPrimary,
+                            containerColor = colors.surfaceSubtle,
+                            visualSize = 32.dp,
+                            iconSize = 16.dp,
+                        )
+                    }
                     KinoIconButton(
                         icon = Icons.Rounded.ContentCopy,
                         contentDescription = "复制链接",
@@ -1297,7 +1465,6 @@ private fun SubtitleResourceRowCard(
 
     val shape = RoundedCornerShape(16.dp)
     Surface(
-        onClick = onToggleCheck,
         shape = shape,
         color = colors.surfaceCard,
         border = BorderStroke(
@@ -1309,29 +1476,41 @@ private fun SubtitleResourceRowCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 11.dp),
+                .padding(start = 6.dp, end = 12.dp, top = 11.dp, bottom = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(22.dp)
+                    .size(36.dp)
                     .clip(CircleShape)
-                    .background(if (checked) colors.primary else Color.Transparent)
-                    .border(
-                        width = 1.5.dp,
-                        color = if (checked) colors.primary else colors.borderHairline,
-                        shape = CircleShape,
+                    .toggleable(
+                        value = checked,
+                        role = Role.Checkbox,
+                        onValueChange = { onToggleCheck() },
                     ),
                 contentAlignment = Alignment.Center,
             ) {
-                if (checked) {
-                    Icon(
-                        imageVector = Icons.Rounded.Check,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(14.dp),
-                    )
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(if (checked) colors.primary else Color.Transparent)
+                        .border(
+                            width = 1.5.dp,
+                            color = if (checked) colors.primary else colors.borderHairline,
+                            shape = CircleShape,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (checked) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
                 }
             }
 

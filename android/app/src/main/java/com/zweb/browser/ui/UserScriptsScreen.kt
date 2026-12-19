@@ -37,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -44,6 +45,10 @@ import androidx.compose.ui.unit.sp
 import com.zweb.browser.browser.AdBlockFilter
 import com.zweb.browser.browser.UserScriptEngine
 import com.zweb.browser.model.UserScriptItem
+import com.zweb.browser.model.UserScriptLogEntry
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import com.zweb.browser.ui.components.KinoBadgePill
 import com.zweb.browser.ui.components.KinoCard
 import com.zweb.browser.ui.components.KinoDivider
@@ -73,6 +78,9 @@ fun UserScriptsScreen(
     val colors = KinoTheme.colors
     val scope = rememberCoroutineScope()
     val scripts by viewModel.userScripts.collectAsState()
+    val scriptLogs by viewModel.userScriptLogs.collectAsState()
+    val menuCommands by viewModel.activeUserScriptMenuCommands.collectAsState()
+    val cachedRequires by viewModel.cachedRequireUrls.collectAsState()
 
     var editingScript by remember { mutableStateOf<UserScriptItem?>(null) }
     var editorOpen by remember { mutableStateOf(false) }
@@ -82,6 +90,13 @@ fun UserScriptsScreen(
     var urlInstalling by remember { mutableStateOf(false) }
     var updatingAll by remember { mutableStateOf(false) }
     var updatingScriptIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var logSheetOpen by remember { mutableStateOf(false) }
+    var logFilterScriptId by remember { mutableStateOf<String?>(null) }
+
+    val errorLogCount = remember(scriptLogs) { scriptLogs.count { it.level == "ERROR" } }
+    val errorCountByScript = remember(scriptLogs) {
+        scriptLogs.filter { it.level == "ERROR" }.groupingBy { it.scriptId }.eachCount()
+    }
 
     fun readClipboardText(): String {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
@@ -187,12 +202,53 @@ fun UserScriptsScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (menuCommands.isNotEmpty()) {
+                item(key = "active_menu_commands") {
+                    KinoCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(14.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "当前页面脚本命令",
+                                color = colors.textPrimary,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                menuCommands.forEach { cmd ->
+                                    Surface(
+                                        onClick = {
+                                            viewModel.invokeUserScriptMenuCommand(cmd.scriptId, cmd.commandId)
+                                        },
+                                        shape = CircleShape,
+                                        color = colors.primarySoft,
+                                    ) {
+                                        Text(
+                                            text = cmd.caption,
+                                            color = colors.primaryDeep,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (scripts.isEmpty()) {
                 item {
                     KinoEmptyStateCard(
                         icon = KinoIcons.Code,
                         title = "暂无用户脚本",
-                        description = "支持通过 URL 安装、本地导入 .user.js 或手动粘贴脚本代码",
+                        description = "支持 GM_xmlhttpRequest、@connect 白名单、@require 依赖缓存与异常日志",
                         actionLabel = "从 URL 安装",
                         onAction = {
                             urlDraft = ""
@@ -201,46 +257,69 @@ fun UserScriptsScreen(
                     )
                 }
             } else {
-                if (updatableCount > 0) {
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "共 ${scripts.size} 个脚本（$updatableCount 个支持检查更新）",
-                                color = colors.textMuted,
-                                fontSize = 12.sp,
-                            )
+                item(key = "scripts_summary_bar") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (updatableCount > 0) {
+                                "共 ${scripts.size} 个脚本（$updatableCount 个可更新）"
+                            } else {
+                                "共 ${scripts.size} 个脚本"
+                            },
+                            color = colors.textMuted,
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Surface(
                                 onClick = {
-                                    if (!updatingAll) {
-                                        updatingAll = true
-                                        scope.launch {
-                                            val (updated, latest, failed) = viewModel.updateAllUserScripts()
-                                            updatingAll = false
-                                            val msg = when {
-                                                updated > 0 && failed == 0 -> "已更新 $updated 个脚本，$latest 个已是最新"
-                                                updated > 0 -> "已更新 $updated 个，$latest 个最新，$failed 个失败"
-                                                failed > 0 -> "$failed 个脚本检查更新失败"
-                                                else -> "全部 $latest 个远程脚本均已是最新版本"
-                                            }
-                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
+                                    logFilterScriptId = null
+                                    logSheetOpen = true
                                 },
-                                enabled = !updatingAll,
                                 shape = CircleShape,
-                                color = colors.primarySoft,
+                                color = if (errorLogCount > 0) colors.errorSoft else colors.surfaceSubtle,
                             ) {
                                 Text(
-                                    text = if (updatingAll) "正在更新…" else "全部更新",
-                                    color = colors.primaryDeep,
+                                    text = if (errorLogCount > 0) "日志 ($errorLogCount)" else "日志",
+                                    color = if (errorLogCount > 0) colors.error else colors.textPrimary,
                                     fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                 )
+                            }
+                            if (updatableCount > 0) {
+                                Surface(
+                                    onClick = {
+                                        if (!updatingAll) {
+                                            updatingAll = true
+                                            scope.launch {
+                                                val (updated, latest, failed) = viewModel.updateAllUserScripts()
+                                                updatingAll = false
+                                                val msg = when {
+                                                    updated > 0 && failed == 0 -> "已更新 $updated 个脚本，$latest 个已是最新"
+                                                    updated > 0 -> "已更新 $updated 个，$latest 个最新，$failed 个失败"
+                                                    failed > 0 -> "$failed 个脚本检查更新失败"
+                                                    else -> "全部 $latest 个远程脚本均已是最新版本"
+                                                }
+                                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    },
+                                    enabled = !updatingAll,
+                                    shape = CircleShape,
+                                    color = colors.primarySoft,
+                                ) {
+                                    Text(
+                                        text = if (updatingAll) "正在更新…" else "全部更新",
+                                        color = colors.primaryDeep,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -296,15 +375,25 @@ fun UserScriptsScreen(
                             )
                         }
 
-                        val remoteUrl = remember(item.sourceUrl, item.code) {
-                            UserScriptEngine.resolveDownloadSourceUrl(
-                                item.sourceUrl,
-                                UserScriptEngine.parseMetadata(item.code),
-                            )
+                        val parsedMeta = remember(item.code, item.name) {
+                            UserScriptEngine.parseMetadata(item.code, item.name)
+                        }
+                        val remoteUrl = remember(item.sourceUrl, parsedMeta) {
+                            UserScriptEngine.resolveDownloadSourceUrl(item.sourceUrl, parsedMeta)
                         }
                         val sourceHost = remember(remoteUrl) {
                             if (remoteUrl.isNotBlank()) AdBlockFilter.extractHost(remoteUrl) else ""
                         }
+                        val effConnects = remember(item.connects, parsedMeta) {
+                            item.connects.ifEmpty { parsedMeta.connects }
+                        }
+                        val effRequires = remember(item.requires, parsedMeta) {
+                            item.requires.ifEmpty { parsedMeta.requires }
+                        }
+                        val cachedReqCount = remember(effRequires, cachedRequires) {
+                            effRequires.count { it in cachedRequires }
+                        }
+                        val scriptErrorCount = errorCountByScript[item.id] ?: 0
 
                         Spacer(modifier = Modifier.height(10.dp))
                         FlowRow(
@@ -322,6 +411,44 @@ fun UserScriptsScreen(
                                     containerColor = colors.shieldSoft,
                                     contentColor = colors.shield,
                                 )
+                            }
+                            if (effConnects.isNotEmpty()) {
+                                val connectLabel = if (effConnects.size <= 2) {
+                                    "跨域: ${effConnects.joinToString(", ")}"
+                                } else {
+                                    "跨域: ${effConnects.first()} +${effConnects.size - 1}"
+                                }
+                                KinoBadgePill(
+                                    text = connectLabel,
+                                    containerColor = colors.warningSoft,
+                                    contentColor = colors.warning,
+                                )
+                            }
+                            if (effRequires.isNotEmpty()) {
+                                val reqOk = cachedReqCount >= effRequires.size
+                                KinoBadgePill(
+                                    text = "依赖: $cachedReqCount/${effRequires.size}",
+                                    containerColor = if (reqOk) colors.shieldSoft else colors.surfaceSubtle,
+                                    contentColor = if (reqOk) colors.shield else colors.textMuted,
+                                )
+                            }
+                            if (scriptErrorCount > 0) {
+                                Surface(
+                                    onClick = {
+                                        logFilterScriptId = item.id
+                                        logSheetOpen = true
+                                    },
+                                    shape = CircleShape,
+                                    color = colors.errorSoft,
+                                ) {
+                                    Text(
+                                        text = "$scriptErrorCount 条异常",
+                                        color = colors.error,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    )
+                                }
                             }
                             item.matches.take(3).forEach { m ->
                                 KinoBadgePill(
@@ -640,6 +767,183 @@ fun UserScriptsScreen(
                     )
                 }
             }
+        }
+    }
+
+    if (logSheetOpen) {
+        UserScriptLogsSheet(
+            logs = if (logFilterScriptId == null) scriptLogs else scriptLogs.filter { it.scriptId == logFilterScriptId },
+            filteredScriptName = logFilterScriptId?.let { id -> scripts.firstOrNull { it.id == id }?.name },
+            onShowAll = { logFilterScriptId = null },
+            onRefreshRequires = {
+                viewModel.refreshUserScriptRequires()
+                Toast.makeText(context, "正在刷新 @require 依赖缓存…", Toast.LENGTH_SHORT).show()
+            },
+            onClearLogs = { viewModel.clearUserScriptLogs() },
+            onDismiss = { logSheetOpen = false },
+        )
+    }
+}
+
+@Composable
+private fun UserScriptLogsSheet(
+    logs: List<UserScriptLogEntry>,
+    filteredScriptName: String?,
+    onShowAll: () -> Unit,
+    onRefreshRequires: () -> Unit,
+    onClearLogs: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = KinoTheme.colors
+    val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+
+    KinoModalBottomSheet(
+        onDismiss = onDismiss,
+        title = if (filteredScriptName.isNullOrBlank()) "脚本运行日志" else "日志 · $filteredScriptName",
+        subtitle = "记录 GM_log、@require 加载与脚本运行时异常（最多保留 100 条）",
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 460.dp)
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (!filteredScriptName.isNullOrBlank()) {
+                        Surface(
+                            onClick = onShowAll,
+                            shape = CircleShape,
+                            color = colors.surfaceSubtle,
+                        ) {
+                            Text(
+                                text = "显示全部",
+                                color = colors.textPrimary,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = onRefreshRequires,
+                        shape = CircleShape,
+                        color = colors.primarySoft,
+                    ) {
+                        Text(
+                            text = "刷新依赖",
+                            color = colors.primaryDeep,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+                if (logs.isNotEmpty()) {
+                    Surface(
+                        onClick = onClearLogs,
+                        shape = CircleShape,
+                        color = colors.errorSoft,
+                    ) {
+                        Text(
+                            text = "清空日志",
+                            color = colors.error,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+            }
+            if (logs.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 28.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "暂无运行日志或异常记录",
+                        color = colors.textMuted,
+                        fontSize = 13.sp,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    contentPadding = PaddingValues(vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(logs, key = { it.id }) { entry ->
+                        val (badgeBg, badgeFg) = when (entry.level) {
+                            "ERROR" -> colors.errorSoft to colors.error
+                            "WARN" -> colors.warningSoft to colors.warning
+                            else -> colors.primarySoft to colors.primaryDeep
+                        }
+                        KinoCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(12.dp),
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        KinoBadgePill(
+                                            text = entry.level,
+                                            containerColor = badgeBg,
+                                            contentColor = badgeFg,
+                                        )
+                                        Text(
+                                            text = entry.scriptName,
+                                            color = colors.textPrimary,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Text(
+                                        text = timeFmt.format(Date(entry.timestampMs)),
+                                        color = colors.textMuted,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                                Text(
+                                    text = entry.message,
+                                    color = colors.textSecondary,
+                                    fontSize = 11.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 6,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (entry.pageUrl.isNotBlank()) {
+                                    Text(
+                                        text = entry.pageUrl,
+                                        color = colors.textMuted,
+                                        fontSize = 10.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
         }
     }
 }

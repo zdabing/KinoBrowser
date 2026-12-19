@@ -80,26 +80,85 @@ object MediaSniffRules {
     }
 
     /**
-     * Checks whether a media/subtitle URL can be pushed to an external/remote downloader (StreamDock / FluxDown),
-     * matching m3u8-dl's normalize_download_url rules while excluding local loopback & mse-record:// streams.
+     * Normalizes a media/subtitle URL for pushing to an external/remote downloader (StreamDock / FluxDown):
+     * rejects non-http(s), loopback/local-proxy, and userinfo URLs, and percent-encodes unsafe path/query/fragment
+     * characters (spaces, quotes, `)`, brackets, etc.) while preserving `(` for CDN signature compatibility and
+     * avoiding double-encoding existing `%XX` escapes.
      */
-    fun isRemotePushableHttpUrl(rawUrl: String): Boolean {
+    fun normalizeRemotePushUrl(rawUrl: String): String? {
         val trimmed = rawUrl.trim()
         if (!trimmed.startsWith("http://", ignoreCase = true) &&
             !trimmed.startsWith("https://", ignoreCase = true)
         ) {
-            return false
+            return null
         }
-        if (isLoopbackOrLocalProxyUrl(trimmed)) return false
+        if (isLoopbackOrLocalProxyUrl(trimmed)) return null
+
+        val schemeEnd = trimmed.indexOf("://")
+        if (schemeEnd < 0) return null
+        val afterScheme = schemeEnd + 3
+        val tailStart = (afterScheme until trimmed.length).firstOrNull { idx ->
+            val c = trimmed[idx]
+            c == '/' || c == '?' || c == '#'
+        } ?: trimmed.length
+
+        val authorityPart = trimmed.substring(0, tailStart)
+        val tail = trimmed.substring(tailStart)
+        val encodedTail = if (tail.isEmpty()) {
+            ""
+        } else {
+            buildString(tail.length + 16) {
+                var i = 0
+                while (i < tail.length) {
+                    val c = tail[i]
+                    when {
+                        c == '%' -> {
+                            val hasValidHex = i + 2 < tail.length &&
+                                tail[i + 1].digitToIntOrNull(16) != null &&
+                                tail[i + 2].digitToIntOrNull(16) != null
+                            if (hasValidHex) {
+                                append(tail[i])
+                                append(tail[i + 1])
+                                append(tail[i + 2])
+                                i += 3
+                                continue
+                            } else {
+                                append("%25")
+                            }
+                        }
+                        c.code <= 0x20 || c.code == 0x7f || c in UNSAFE_REMOTE_URL_CHARS -> {
+                            append('%')
+                            append(String.format(java.util.Locale.US, "%02X", c.code))
+                        }
+                        else -> append(c)
+                    }
+                    i++
+                }
+            }
+        }
+        val encoded = authorityPart + encodedTail
         return runCatching {
-            val uri = URI(trimmed)
+            val uri = URI(encoded)
             val scheme = uri.scheme?.lowercase().orEmpty()
             val host = uri.host.orEmpty()
-            (scheme == "http" || scheme == "https") &&
+            if ((scheme == "http" || scheme == "https") &&
                 host.isNotBlank() &&
                 uri.userInfo.isNullOrEmpty()
-        }.getOrDefault(false)
+            ) {
+                encoded
+            } else {
+                null
+            }
+        }.getOrNull()
     }
+
+    private const val UNSAFE_REMOTE_URL_CHARS = " '\")[]{}|^`<>\\"
+
+    /**
+     * Checks whether a media/subtitle URL can be pushed to an external/remote downloader (StreamDock / FluxDown),
+     * matching m3u8-dl's normalize_download_url rules while excluding local loopback & mse-record:// streams.
+     */
+    fun isRemotePushableHttpUrl(rawUrl: String): Boolean = normalizeRemotePushUrl(rawUrl) != null
 
     /**
      * Matches m3u8-dl's isSignedHlsCandidate: path has `/bcdn_token=` OR query has both `token` and `expires`.

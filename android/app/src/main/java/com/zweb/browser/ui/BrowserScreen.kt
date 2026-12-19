@@ -140,12 +140,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.zweb.browser.browser.AdBlockFilter
+import com.zweb.browser.browser.BookshelfHelper
 import com.zweb.browser.data.BrowserRepository
 import com.zweb.browser.model.AddressBarPosition
 import com.zweb.browser.model.AppRoute
 import com.zweb.browser.model.AppUpdateUiState
 import com.zweb.browser.model.AspectRatioMode
 import com.zweb.browser.model.BookmarkItem
+import com.zweb.browser.model.BookshelfItem
+import com.zweb.browser.model.BookSourceType
 import com.zweb.browser.model.BrowserTab
 import com.zweb.browser.model.ElementPickerState
 import com.zweb.browser.model.HistoryEntry
@@ -233,9 +236,10 @@ fun BrowserScreen(
     val committedTabIds by viewModel.committedTabIds.collectAsState()
     val autoHideToolbar by viewModel.autoHideToolbar.collectAsState()
     val readerState by viewModel.readerModeState.collectAsState()
-    val readerFontSizeSp by viewModel.readerFontSizeSp.collectAsState()
-    val readerLineHeight by viewModel.readerLineHeight.collectAsState()
-    val readerTheme by viewModel.readerTheme.collectAsState()
+    val readerConfig by viewModel.readerConfig.collectAsState()
+    val readerSiteRules by viewModel.readerSiteRules.collectAsState()
+    val readerReplaceRules by viewModel.readerReplaceRules.collectAsState()
+    val bookshelf by viewModel.bookshelf.collectAsState()
     val readerOffer by viewModel.readerOffer.collectAsState()
     val elementPickerState by viewModel.elementPickerState.collectAsState()
 
@@ -801,20 +805,32 @@ fun BrowserScreen(
             )
         }
 
+        val currentReaderOnBookshelf = remember(readerState.sourceUrl, readerState.tocUrl, readerState.isLocalTxt, bookshelf) {
+            if (readerState.isLocalTxt || !readerState.visible) false
+            else BookshelfHelper.findMatchingWebBook(bookshelf, readerState.tocUrl, readerState.sourceUrl) != null
+        }
         ReaderModeOverlay(
             state = readerState,
-            fontSizeSp = readerFontSizeSp,
-            lineHeightRatio = readerLineHeight,
-            theme = readerTheme,
-            onChangeFontSize = { viewModel.setReaderFontSize(it) },
-            onChangeLineHeight = { viewModel.setReaderLineHeight(it) },
-            onChangeTheme = { viewModel.setReaderTheme(it) },
+            config = readerConfig,
+            siteRules = readerSiteRules,
+            replaceRules = readerReplaceRules,
+            isOnBookshelf = currentReaderOnBookshelf,
+            onToggleBookshelf = { viewModel.toggleCurrentWebReaderBookshelf() },
+            onUpdateConfig = { viewModel.updateReaderConfig(it) },
+            pageTurnEvents = viewModel.readerPageTurnEvents,
             onSelectChapter = { chIdx, blockIdx -> viewModel.selectReaderChapter(chIdx, blockIdx) },
             onOpenWebChapter = { url -> viewModel.navigateReaderWebUrl(url) },
             onRequestWebToc = { viewModel.loadWebReaderToc() },
             onOpenTocInBrowser = { viewModel.openWebTocInPage() },
             onSaveProgress = { firstIdx -> viewModel.saveCurrentTxtProgress(firstIdx) },
             onSearch = { q -> viewModel.searchInReader(q) },
+            onUpsertSiteRule = { rule -> viewModel.upsertReaderSiteRule(rule) },
+            onToggleSiteRule = { id, enabled -> viewModel.toggleReaderSiteRule(id, enabled) },
+            onDeleteSiteRule = { id -> viewModel.deleteReaderSiteRule(id) },
+            onUpsertReplaceRule = { rule -> viewModel.upsertReaderReplaceRule(rule) },
+            onToggleReplaceRule = { id, enabled -> viewModel.toggleReaderReplaceRule(id, enabled) },
+            onDeleteReplaceRule = { id -> viewModel.deleteReaderReplaceRule(id) },
+            onResetBuiltInReplaceRules = { viewModel.resetBuiltInReplaceRules() },
             onDismiss = { viewModel.closeReaderMode() },
         )
 
@@ -932,6 +948,7 @@ private fun StartPageHost(
 ) {
     val bookmarks by viewModel.bookmarks.collectAsState()
     val history by viewModel.history.collectAsState()
+    val bookshelf by viewModel.bookshelf.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
     val updateBadgeText = when (val st = updateState) {
         is AppUpdateUiState.Available,
@@ -960,10 +977,14 @@ private fun StartPageHost(
     KinoStartPage(
         bookmarks = bookmarks,
         latestHistory = resumeHistory,
+        latestBook = bookshelf.firstOrNull(),
+        bookshelfCount = bookshelf.size,
         isTabLoading = isTabLoading,
         updateBadgeText = updateBadgeText,
         onOpenUpdate = { viewModel.openUpdateSheet() },
         onOpenUrl = { viewModel.navigateTo(it) },
+        onResumeBook = { viewModel.openBookshelfItem(it) },
+        onOpenBookshelf = { viewModel.navigateRoute(AppRoute.BOOKSHELF) },
         onAddShortcut = onAddShortcut,
     )
 }
@@ -1168,12 +1189,13 @@ private fun QuickMenuSheetHost(
                 },
                 if (isHomePage) {
                     QuickMenuItem(
-                        label = "本地 TXT",
+                        label = "我的书架",
                         icon = KinoIcons.ReaderMode,
                         iconTint = colors.primary,
                         iconBg = colors.primarySoft,
                     ) {
-                        launchLocalTxt()
+                        hide()
+                        viewModel.navigateRoute(AppRoute.BOOKSHELF)
                     }
                 } else {
                     QuickMenuItem(
@@ -1421,12 +1443,13 @@ private fun QuickMenuSheetHost(
                     onOpenScreenshotSheet()
                 },
                 QuickMenuItem(
-                    label = "本地 TXT",
+                    label = "我的书架",
                     icon = KinoIcons.ReaderMode,
                     iconTint = colors.primary,
                     iconBg = colors.primarySoft,
                 ) {
-                    launchLocalTxt()
+                    hide()
+                    viewModel.navigateRoute(AppRoute.BOOKSHELF)
                 },
                 QuickMenuItem(
                     label = "扫一扫",
@@ -1933,10 +1956,14 @@ private data class QuickMenuItem(
 private fun KinoStartPage(
     bookmarks: List<BookmarkItem>,
     latestHistory: HistoryEntry?,
+    latestBook: BookshelfItem? = null,
+    bookshelfCount: Int = 0,
     isTabLoading: Boolean,
     updateBadgeText: String? = null,
     onOpenUpdate: () -> Unit = {},
     onOpenUrl: (String) -> Unit,
+    onResumeBook: (BookshelfItem) -> Unit = {},
+    onOpenBookshelf: () -> Unit = {},
     onAddShortcut: () -> Unit,
 ) {
     val colors = KinoTheme.colors
@@ -2018,6 +2045,96 @@ private fun KinoStartPage(
                             .clip(CircleShape)
                             .background(colors.primary),
                     )
+                }
+            }
+        }
+
+        // 2.5 Continue Reading / Bookshelf Card
+        if (latestBook != null) {
+            val isLocalBook = latestBook.sourceType == BookSourceType.LOCAL_TXT
+            KinoCard(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = { onResumeBook(latestBook) },
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(KinoIcons.ReaderMode, contentDescription = null, tint = colors.primary, modifier = Modifier.size(14.dp))
+                            Text("继续阅读", color = colors.textMuted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                        Text(
+                            text = "书架 ($bookshelfCount) ›",
+                            color = colors.primaryDeep,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onOpenBookshelf)
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = 36.dp, height = 46.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (isLocalBook) Brush.verticalGradient(listOf(colors.primary, colors.primaryDeep))
+                                    else Brush.verticalGradient(listOf(colors.shield, colors.primaryDeep)),
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = latestBook.title.trim().firstOrNull()?.toString() ?: "书",
+                                color = Color.White,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = latestBook.title,
+                                color = colors.textPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = latestBook.currentChapterTitle.ifBlank {
+                                    if (isLocalBook) "本地 TXT" else latestBook.siteName
+                                },
+                                color = colors.textMuted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Surface(
+                            onClick = { onResumeBook(latestBook) },
+                            shape = CircleShape,
+                            color = colors.primarySoft,
+                        ) {
+                            Text(
+                                text = "续读",
+                                color = colors.primaryDeep,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
                 }
             }
         }

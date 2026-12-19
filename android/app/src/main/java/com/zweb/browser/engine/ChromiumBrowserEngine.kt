@@ -465,17 +465,43 @@ class ChromiumBrowserEngine(
         controller.setUserScripts(scripts)
     }
 
+    override fun setUserScriptRequires(requires: Map<String, String>) {
+        controller.setUserScriptRequires(requires)
+    }
+
     override fun setUserScriptStorage(
         getter: (String, String) -> String?,
         setter: (String, String, String) -> Unit,
         deleter: (String, String) -> Unit,
+        lister: (String) -> List<String>,
     ) {
-        controller.setUserScriptStorage(getter, setter, deleter)
+        controller.setUserScriptStorage(getter, setter, deleter, lister)
     }
 
-    override fun extractReaderMode(tabId: String, onResult: (ReaderModeState) -> Unit) {
-        controller.extractReaderMode(tabId, onResult)
+    override fun invokeUserScriptMenuCommand(tabId: String, scriptId: String, commandId: String) {
+        controller.invokeUserScriptMenuCommand(tabId, scriptId, commandId)
     }
+
+    override fun extractReaderMode(
+        tabId: String,
+        siteRuleJson: String,
+        onResult: (ReaderModeState) -> Unit,
+    ) {
+        controller.extractReaderMode(tabId, siteRuleJson, onResult)
+    }
+
+    override fun parseReaderHtml(
+        tabId: String,
+        html: String,
+        pageUrl: String,
+        siteRuleJson: String,
+        onResult: (ReaderModeState) -> Unit,
+    ) {
+        controller.parseReaderHtml(tabId, html, pageUrl, siteRuleJson, onResult)
+    }
+
+    override fun getReaderFetchContext(tabId: String, targetUrl: String): Pair<String, String> =
+        controller.getReaderFetchContext(tabId, targetUrl)
 
     override fun probeReadablePage(tabId: String) {
         controller.probeReadablePage(tabId)

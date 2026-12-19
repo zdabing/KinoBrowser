@@ -345,6 +345,7 @@ enum class AppRoute {
     PRIVACY,
     SETTINGS,
     USERSCRIPTS,
+    BOOKSHELF,
 }
 
 @Immutable
@@ -362,6 +363,37 @@ enum class ReaderTheme(val label: String) {
     DARK("深灰"),
     AMOLED("纯黑"),
 }
+
+enum class ReaderFontStyle(val label: String) {
+    SYSTEM("系统"),
+    SERIF("衬线"),
+    SANS("无衬线"),
+}
+
+enum class ReaderPageMode(val label: String) {
+    SCROLL("滚屏"),
+    PAGED("翻页"),
+}
+
+@Immutable
+data class ReaderConfig(
+    val fontSizeSp: Float = 18f,
+    val lineHeightRatio: Float = 1.75f,
+    val paragraphSpacingDp: Float = 14f,
+    val horizontalPaddingDp: Float = 20f,
+    val firstLineIndent: Boolean = true,
+    val boldText: Boolean = false,
+    val fontStyle: ReaderFontStyle = ReaderFontStyle.SYSTEM,
+    val theme: ReaderTheme = ReaderTheme.PAPER,
+    val pageMode: ReaderPageMode = ReaderPageMode.SCROLL,
+    val volumeKeyPaging: Boolean = true,
+    val keepScreenOn: Boolean = true,
+    val followSystemBrightness: Boolean = true,
+    val customBrightness: Float = 0.5f,
+    val autoScrollSpeedPxPerSec: Float = 65f,
+    val autoNextChapter: Boolean = true,
+    val preloadNextChapter: Boolean = true,
+)
 
 @Immutable
 data class ReaderBlock(
@@ -397,6 +429,66 @@ data class LocalTxtProgress(
     val updatedAtMs: Long = System.currentTimeMillis(),
 )
 
+@Serializable
+enum class BookSourceType {
+    LOCAL_TXT,
+    WEB_NOVEL,
+}
+
+@Immutable
+@Serializable
+data class BookshelfItem(
+    val id: String,
+    val bookKey: String,
+    val title: String,
+    val sourceType: BookSourceType,
+    val localFilePath: String = "",
+    val charsetName: String = "",
+    val fileSizeBytes: Long = 0L,
+    val totalChapters: Int = 0,
+    val currentChapterIndex: Int = 0,
+    val currentChapterTitle: String = "",
+    val currentBlockIndex: Int = 0,
+    val webChapterUrl: String = "",
+    val webTocUrl: String = "",
+    val siteName: String = "",
+    val pinned: Boolean = false,
+    val addedAtMs: Long = System.currentTimeMillis(),
+    val lastReadAtMs: Long = System.currentTimeMillis(),
+)
+
+@Immutable
+@Serializable
+data class ReaderSiteRule(
+    val id: String,
+    val name: String,
+    val hostPattern: String,
+    val enabled: Boolean = true,
+    val titleSelector: String = "",
+    val contentSelector: String = "",
+    val removeSelectors: String = "",
+    val prevSelector: String = "",
+    val nextSelector: String = "",
+    val tocSelector: String = "",
+    val isBuiltIn: Boolean = false,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+)
+
+@Immutable
+@Serializable
+data class ReaderReplaceRule(
+    val id: String,
+    val name: String,
+    val pattern: String,
+    val replacement: String = "",
+    val isRegex: Boolean = false,
+    val enabled: Boolean = true,
+    val scopeHost: String = "",
+    val applyToTitle: Boolean = false,
+    val isBuiltIn: Boolean = false,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+)
+
 @Immutable
 data class ReaderModeState(
     val visible: Boolean = false,
@@ -420,6 +512,10 @@ data class ReaderModeState(
     val nextLabel: String = "",
     val tocUrl: String = "",
     val tocLoading: Boolean = false,
+    val matchedRuleName: String = "",
+    val purifiedHitCount: Int = 0,
+    val nextPreloaded: Boolean = false,
+    val isPreloadingNext: Boolean = false,
 )
 
 @Immutable
@@ -446,6 +542,9 @@ data class UserScriptItem(
     val code: String = "",
     val sourceUrl: String = "",
     val updatedAtMs: Long = System.currentTimeMillis(),
+    val grants: List<String> = emptyList(),
+    val connects: List<String> = emptyList(),
+    val requires: List<String> = emptyList(),
 )
 
 @Immutable
@@ -459,6 +558,26 @@ data class PendingUserScriptInstall(
     val code: String,
     val existingScriptId: String? = null,
     val existingVersion: String = "",
+)
+
+@Immutable
+data class UserScriptLogEntry(
+    val id: String,
+    val scriptId: String,
+    val scriptName: String,
+    val level: String,
+    val message: String,
+    val pageUrl: String = "",
+    val timestampMs: Long = System.currentTimeMillis(),
+)
+
+@Immutable
+data class UserScriptMenuCommand(
+    val tabId: String,
+    val scriptId: String,
+    val scriptName: String,
+    val commandId: String,
+    val caption: String,
 )
 
 enum class PageTranslateMode {

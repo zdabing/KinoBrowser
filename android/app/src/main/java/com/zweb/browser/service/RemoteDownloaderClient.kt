@@ -90,13 +90,18 @@ object RemoteDownloaderClient {
             return@withContext RemotePushResult(false, "公网远程下载器必须使用 https:// 加密传输（局域网/本机允许 http://）")
         }
 
-        val httpVideos = videos.filter { sel ->
-            val u = sel.quality.url.ifBlank { sel.media.url }.trim()
-            MediaSniffRules.isRemotePushableHttpUrl(u)
+        val normalizedVideos = videos.mapNotNull { sel ->
+            val rawTarget = sel.quality.url.ifBlank { sel.media.url }.trim()
+            val normUrl = MediaSniffRules.normalizeRemotePushUrl(rawTarget) ?: return@mapNotNull null
+            sel.copy(quality = sel.quality.copy(url = normUrl))
         }
-        val httpSubtitles = subtitles.filter { sub ->
-            MediaSniffRules.isRemotePushableHttpUrl(sub.url)
+        val httpVideos = normalizedVideos.distinctBy { it.quality.url }
+        val normalizedSubtitles = subtitles.mapNotNull { sub ->
+            val normUrl = MediaSniffRules.normalizeRemotePushUrl(sub.url) ?: return@mapNotNull null
+            sub.copy(url = normUrl)
         }
+        val httpSubtitles = normalizedSubtitles.distinctBy { it.url }
+        val droppedLocalOrInvalid = (videos.size - normalizedVideos.size) + (subtitles.size - normalizedSubtitles.size)
         if (httpVideos.isEmpty() && httpSubtitles.isEmpty()) {
             val hasMse = videos.any { it.media.url.startsWith("mse-record://") }
             val hasLocalLoopback = videos.any { sel ->
@@ -134,6 +139,7 @@ object RemoteDownloaderClient {
                 defaultCookie = defaultCookie,
                 defaultCookieSourceUrl = defaultCookieSourceUrl,
                 tokenSessionJson = tokenSessionJson,
+                droppedLocalOrInvalid = droppedLocalOrInvalid,
             )
             RemoteDownloaderType.FLUXDOWN -> pushBatchToFluxDown(
                 serverUrl = rawServer,
@@ -147,6 +153,7 @@ object RemoteDownloaderClient {
                 defaultUserAgent = defaultUserAgent,
                 defaultCookie = defaultCookie,
                 defaultCookieSourceUrl = defaultCookieSourceUrl,
+                droppedLocalOrInvalid = droppedLocalOrInvalid,
             )
         }
     }
@@ -314,11 +321,13 @@ object RemoteDownloaderClient {
         defaultCookie: String,
         defaultCookieSourceUrl: String,
         tokenSessionJson: String,
+        droppedLocalOrInvalid: Int = 0,
     ): RemotePushResult {
         val supportedVideos = videos.filterNot { sel ->
             val targetUrl = sel.quality.url.ifBlank { sel.media.url }.trim()
             isDashMpdUrl(targetUrl, sel.media.kind)
         }
+        val totalDropped = droppedLocalOrInvalid + (videos.size - supportedVideos.size)
         if (supportedVideos.isEmpty() && subtitles.isEmpty()) {
             return RemotePushResult(false, "StreamDock (m3u8-dl) 暂不支持 DASH (.mpd) 清单，请选择 HLS/MP4 资源或使用本地下载")
         }
@@ -331,7 +340,9 @@ object RemoteDownloaderClient {
         val dataArray = JSONArray().apply {
             supportedVideos.forEachIndexed { idx, sel ->
                 val media = sel.media
-                val targetUrl = sel.quality.url.ifBlank { media.url }.trim()
+                val targetUrl = MediaSniffRules.normalizeRemotePushUrl(
+                    sel.quality.url.ifBlank { media.url }.trim(),
+                ) ?: return@forEachIndexed
                 val srcPage = media.pageUrl.ifBlank { pageUrl }.trim()
                 val (mime, ext) = videoMimeAndExt(media, targetUrl)
                 val isHls = mime == "application/vnd.apple.mpegurl"
@@ -371,12 +382,18 @@ object RemoteDownloaderClient {
             }
 
             subtitles.forEachIndexed { idx, sub ->
-                val subExt = subtitleExtension(sub.url)
+                val targetSubUrl = MediaSniffRules.normalizeRemotePushUrl(sub.url.trim()) ?: return@forEachIndexed
+                val subExt = subtitleExtension(targetSubUrl)
                 val subMime = subtitleMime(subExt)
                 val subName = subtitleFileName(safeTitle, sub, idx, subtitles.size)
-                val subOrigin = resolveEffectiveOrigin(defaultOrigin, pageUrl, sub.url)
-                val subCookie = resolveScopedCookie(defaultCookie, defaultCookieSourceUrl, sub.url)
-                val subRef = sanitizeHeaderValue(defaultReferer)
+                val subRef = resolveEffectiveVideoReferer(
+                    explicitReferer = defaultReferer.takeIf { it.trim() != pageUrl.trim() }.orEmpty(),
+                    sessionPlayerUrl = sessionPlayerUrl,
+                    defaultReferer = defaultReferer,
+                    pageUrl = pageUrl,
+                )
+                val subOrigin = resolveEffectiveOrigin(defaultOrigin, subRef.ifEmpty { pageUrl }, targetSubUrl)
+                val subCookie = resolveScopedCookie(defaultCookie, defaultCookieSourceUrl, targetSubUrl)
                 val subUa = sanitizeHeaderValue(defaultUserAgent)
                 val subHeaders = JSONObject().apply {
                     if (subRef.isNotEmpty()) put("referer", subRef)
@@ -386,7 +403,7 @@ object RemoteDownloaderClient {
                 }
                 put(
                     JSONObject().apply {
-                        put("url", sub.url.trim())
+                        put("url", targetSubUrl)
                         put("type", subMime)
                         put("name", subName)
                         if (MediaSniffRules.isRemotePushableHttpUrl(pageUrl)) {
@@ -408,34 +425,111 @@ object RemoteDownloaderClient {
             if (secret.isNotBlank()) put("Authorization", sanitizeHeaderValue(secret))
         }
 
-        return executeJsonPost(endpoint, headers, body) { status, text ->
-            val trimmed = text.trim()
-            if (trimmed.isNotEmpty()) {
-                val parsed = runCatching { JSONObject(trimmed) }.getOrNull()
-                if (parsed != null) {
-                    val code = parsed.optInt("code", -1)
-                    if (status in 200..299 && code == 0) {
-                        val d = parsed.optJSONObject("data")
-                        val added = d?.optInt("added", dataArray.length()) ?: dataArray.length()
-                        val skipped = d?.optInt("skipped", 0) ?: 0
-                        val summary = buildSelectionLabel(supportedVideos.size, subtitles.size)
-                        return@executeJsonPost RemotePushResult(
-                            true,
-                            "已发送到 StreamDock（$summary · 新增 $added，跳过 $skipped）",
-                        )
-                    }
-                    val msg = parsed.optString("message").ifBlank { "服务器拒绝请求 (HTTP $status)" }
-                    return@executeJsonPost RemotePushResult(false, msg)
+        val droppedSuffix = if (totalDropped > 0) "，已忽略 $totalDropped 项不支持/本机资源" else ""
+        val batchAttempt = try {
+            CronetHttpClient.postJson(
+                endpoint = endpoint,
+                headers = headers,
+                jsonBody = body,
+                timeoutMs = 20_000,
+            )
+        } catch (err: Exception) {
+            return RemotePushResult(false, "无法连接远程下载器：${err.message ?: "网络异常"}")
+        }
+        val (batchStatus, batchText) = batchAttempt
+        val batchResult = parseStreamDockResponse(
+            status = batchStatus,
+            text = batchText,
+            expectedCount = dataArray.length(),
+            summary = buildSelectionLabel(supportedVideos.size, subtitles.size),
+            droppedSuffix = droppedSuffix,
+        )
+        if (batchResult.ok || dataArray.length() <= 1 || (batchStatus != 400 && batchStatus != 422)) {
+            return batchResult
+        }
+
+        // Batch returned 400/422: retry each item individually so one bad URL/header does not drop the rest.
+        var addedTotal = 0
+        var skippedTotal = 0
+        val failedReasons = mutableListOf<String>()
+        for (i in 0 until dataArray.length()) {
+            val item = dataArray.getJSONObject(i)
+            val itemName = item.optString("name").ifBlank { "第 ${i + 1} 项" }
+            val singleBody = JSONObject().apply {
+                put("action", "catch")
+                put("data", JSONArray().put(item))
+            }.toString()
+            val singleResp = try {
+                CronetHttpClient.postJson(
+                    endpoint = endpoint,
+                    headers = headers,
+                    jsonBody = singleBody,
+                    timeoutMs = 20_000,
+                )
+            } catch (err: Exception) {
+                failedReasons.add("$itemName: ${err.message ?: "网络异常"}")
+                continue
+            }
+            val parsed = runCatching { JSONObject(singleResp.second.trim()) }.getOrNull()
+            val code = parsed?.optInt("code", -1) ?: -1
+            if (singleResp.first in 200..299 && code == 0) {
+                val d = parsed?.optJSONObject("data")
+                addedTotal += d?.optInt("added", 1) ?: 1
+                skippedTotal += d?.optInt("skipped", 0) ?: 0
+            } else {
+                val msg = parsed?.optString("message")?.ifBlank { null } ?: "HTTP ${singleResp.first}"
+                failedReasons.add("$itemName: $msg")
+            }
+        }
+        val accepted = addedTotal + skippedTotal
+        return if (accepted > 0) {
+            val failPart = if (failedReasons.isNotEmpty()) {
+                "；失败 ${failedReasons.size} 项（${failedReasons.joinToString("，")}）"
+            } else ""
+            RemotePushResult(
+                true,
+                "已逐条发送到 StreamDock（新增 $addedTotal，跳过 $skippedTotal$droppedSuffix$failPart）",
+            )
+        } else {
+            RemotePushResult(
+                false,
+                failedReasons.firstOrNull() ?: batchResult.message,
+            )
+        }
+    }
+
+    private fun parseStreamDockResponse(
+        status: Int,
+        text: String,
+        expectedCount: Int,
+        summary: String,
+        droppedSuffix: String,
+    ): RemotePushResult {
+        val trimmed = text.trim()
+        if (trimmed.isNotEmpty()) {
+            val parsed = runCatching { JSONObject(trimmed) }.getOrNull()
+            if (parsed != null) {
+                val code = parsed.optInt("code", -1)
+                if (status in 200..299 && code == 0) {
+                    val d = parsed.optJSONObject("data")
+                    val added = d?.optInt("added", expectedCount) ?: expectedCount
+                    val skipped = d?.optInt("skipped", 0) ?: 0
+                    return RemotePushResult(
+                        true,
+                        "已发送到 StreamDock（$summary · 新增 $added，跳过 $skipped$droppedSuffix）",
+                    )
                 }
+                val msg = parsed.optString("message").ifBlank { "服务器拒绝请求 (HTTP $status)" }
+                return RemotePushResult(false, msg)
             }
-            when (status) {
-                401 -> RemotePushResult(false, "访问密码 (DS_SECRET) 错误或未授权 (HTTP 401)")
-                403 -> RemotePushResult(false, "StreamDock 拒绝访问，请检查密码或来源限制 (HTTP 403)")
-                404 -> RemotePushResult(false, "未找到 /api/cat-catch 接口，请检查服务器地址 (HTTP 404)")
-                502, 503, 504 -> RemotePushResult(false, "StreamDock 服务不可用或网关超时 (HTTP $status)")
-                in 200..299 -> RemotePushResult(false, "返回了非 JSON 响应，请检查服务器端口是否正确")
-                else -> RemotePushResult(false, "发送失败 (HTTP $status)")
-            }
+        }
+        return when (status) {
+            401 -> RemotePushResult(false, "访问密码 (DS_SECRET) 错误或未授权 (HTTP 401)")
+            403 -> RemotePushResult(false, "StreamDock 拒绝访问，请检查密码或来源限制 (HTTP 403)")
+            404 -> RemotePushResult(false, "未找到 /api/cat-catch 接口，请检查服务器地址 (HTTP 404)")
+            502, 503, 504 -> RemotePushResult(false, "StreamDock 服务不可用或网关超时 (HTTP $status)")
+            in 200..299 -> RemotePushResult(false, "返回了非 JSON 响应，请检查服务器端口是否正确")
+            else -> RemotePushResult(false, "发送失败 (HTTP $status)")
         }
     }
 
@@ -451,6 +545,7 @@ object RemoteDownloaderClient {
         defaultUserAgent: String,
         defaultCookie: String,
         defaultCookieSourceUrl: String,
+        droppedLocalOrInvalid: Int = 0,
     ): RemotePushResult {
         val base = serverUrl.trimEnd('/').replace(Regex("/api/v1/tasks$", RegexOption.IGNORE_CASE), "")
         val endpoint = "$base/api/v1/tasks"
@@ -467,7 +562,9 @@ object RemoteDownloaderClient {
         val tasks = mutableListOf<Triple<String, String, JSONObject>>()
         videos.forEachIndexed { idx, sel ->
             val media = sel.media
-            val targetUrl = sel.quality.url.ifBlank { media.url }.trim()
+            val targetUrl = MediaSniffRules.normalizeRemotePushUrl(
+                sel.quality.url.ifBlank { media.url }.trim(),
+            ) ?: return@forEachIndexed
             val srcPage = media.pageUrl.ifBlank { pageUrl }.trim()
             val (_, ext) = videoMimeAndExt(media, targetUrl)
             val fileName = if (videos.size <= 1) "$safeTitle$ext" else "${safeTitle}_${idx + 1}$ext"
@@ -489,18 +586,24 @@ object RemoteDownloaderClient {
             tasks.add(Triple(targetUrl, fileName, reqHeaders))
         }
         subtitles.forEachIndexed { idx, sub ->
+            val targetSubUrl = MediaSniffRules.normalizeRemotePushUrl(sub.url.trim()) ?: return@forEachIndexed
             val fileName = subtitleFileName(safeTitle, sub, idx, subtitles.size)
-            val subRef = sanitizeHeaderValue(defaultReferer)
-            val subOrigin = resolveEffectiveOrigin(defaultOrigin, pageUrl, sub.url)
+            val subRef = resolveEffectiveVideoReferer(
+                explicitReferer = defaultReferer,
+                sessionPlayerUrl = "",
+                defaultReferer = defaultReferer,
+                pageUrl = pageUrl,
+            )
+            val subOrigin = resolveEffectiveOrigin(defaultOrigin, subRef.ifEmpty { pageUrl }, targetSubUrl)
             val subUa = sanitizeHeaderValue(defaultUserAgent)
-            val subCookie = resolveScopedCookie(defaultCookie, defaultCookieSourceUrl, sub.url)
+            val subCookie = resolveScopedCookie(defaultCookie, defaultCookieSourceUrl, targetSubUrl)
             val reqHeaders = JSONObject().apply {
                 if (subRef.isNotEmpty()) put("Referer", subRef)
                 if (subOrigin.isNotEmpty()) put("Origin", subOrigin)
                 if (subUa.isNotEmpty()) put("User-Agent", subUa)
                 if (subCookie.isNotEmpty()) put("Cookie", subCookie)
             }
-            tasks.add(Triple(sub.url.trim(), fileName, reqHeaders))
+            tasks.add(Triple(targetSubUrl, fileName, reqHeaders))
         }
 
         var okCount = 0
@@ -532,14 +635,15 @@ object RemoteDownloaderClient {
         }
 
         val total = tasks.size
+        val droppedSuffix = if (droppedLocalOrInvalid > 0) "，已忽略 $droppedLocalOrInvalid 项不支持/本机资源" else ""
         return when {
             okCount == total -> RemotePushResult(
                 true,
-                "已发送到 FluxDown（${buildSelectionLabel(videos.size, subtitles.size)}）",
+                "已发送到 FluxDown（${buildSelectionLabel(videos.size, subtitles.size)}$droppedSuffix）",
             )
             okCount > 0 -> RemotePushResult(
                 true,
-                "已发送 $okCount/$total 项到 FluxDown（部分失败：${firstError.orEmpty()}）",
+                "已发送 $okCount/$total 项到 FluxDown（部分失败：${firstError.orEmpty()}$droppedSuffix）",
             )
             else -> RemotePushResult(false, firstError ?: "发送到 FluxDown 失败")
         }

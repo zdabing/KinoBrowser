@@ -47,7 +47,6 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -123,6 +122,7 @@ fun DownloadsScreen(
     tabCount: Int,
     playlistGroups: List<String>,
     onPlayLocal: (String, String) -> Unit,
+    onPlayActiveDownload: (DownloadTaskSnapshot) -> Unit = {},
     onPlayLocalUri: (Uri, String, Pair<Uri, String>?) -> Unit = { _, _, _ -> },
     onAddManualDownloads: (String, String, String) -> Unit,
     onInstallApk: (File) -> Unit = {},
@@ -471,6 +471,7 @@ fun DownloadsScreen(
                 items(filteredActive, key = { it.taskId }) { task ->
                     ActiveDownloadCard(
                         task = task,
+                        onPlay = { onPlayActiveDownload(task) },
                         onTogglePause = {
                             if (task.state == DownloadTaskState.DOWNLOADING) {
                                 MediaDownloadService.pauseTask(context, task.taskId)
@@ -794,6 +795,7 @@ fun DownloadsScreen(
 @Composable
 private fun ActiveDownloadCard(
     task: DownloadTaskSnapshot,
+    onPlay: () -> Unit,
     onTogglePause: () -> Unit,
     onRetry: () -> Unit,
     onDelete: () -> Unit,
@@ -815,13 +817,14 @@ private fun ActiveDownloadCard(
     KinoCard(
         modifier = Modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = 13.dp, vertical = 12.dp),
+        onClick = onPlay,
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(11.dp),
         ) {
-            // Compact Left Format Badge
+            // Compact Left Play + Format Badge
             Box(
                 modifier = Modifier
                     .size(46.dp)
@@ -831,13 +834,13 @@ private fun ActiveDownloadCard(
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Movie,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.72f),
-                        modifier = Modifier.size(17.dp),
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "边下边播",
+                        tint = Color.White.copy(alpha = 0.92f),
+                        modifier = Modifier.size(19.dp),
                     )
                     Box(
                         modifier = Modifier

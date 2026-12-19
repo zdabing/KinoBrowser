@@ -37,3 +37,11 @@
 -keepclassmembers class com.zweb.browser.data.** {
     *** Companion;
 }
+-keep,includedescriptorclasses class com.zweb.browser.proxy.**$$serializer { *; }
+-keepclassmembers class com.zweb.browser.proxy.** {
+    *** Companion;
+}
+-keep,includedescriptorclasses class com.zweb.browser.service.**$$serializer { *; }
+-keepclassmembers class com.zweb.browser.service.** {
+    *** Companion;
+}

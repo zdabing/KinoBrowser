@@ -151,6 +151,79 @@ struct SegmentStateRecord {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct PlaybackSegmentEntry {
+    index: i32,
+    file: String,
+    url: String,
+    duration_secs: f64,
+    byte_range: Option<String>,
+    key_uri: Option<String>,
+    key_iv_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct HlsPlaybackManifest {
+    version: u32,
+    media_sequence: i64,
+    target_duration_secs: f64,
+    is_live: bool,
+    seg_ext: String,
+    init_segment_file: Option<String>,
+    init_segment_url: Option<String>,
+    init_byte_range: Option<String>,
+    keys_hex: HashMap<String, String>,
+    segments: Vec<PlaybackSegmentEntry>,
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn build_hls_playback_manifest(
+    parsed: &ParsedPlaylist,
+    seg_ext: &str,
+    key_cache: &HashMap<String, Vec<u8>>,
+) -> HlsPlaybackManifest {
+    let keys_hex = key_cache
+        .iter()
+        .map(|(uri, bytes)| (uri.clone(), bytes_to_hex(bytes)))
+        .collect();
+    let segments = parsed
+        .segments
+        .iter()
+        .map(|s| PlaybackSegmentEntry {
+            index: s.index,
+            file: format!("seg_{:06}.{seg_ext}", s.index),
+            url: s.url.clone(),
+            duration_secs: s.duration_secs,
+            byte_range: s.byte_range.clone(),
+            key_uri: s.key_uri.clone(),
+            key_iv_hex: s.key_iv_hex.clone(),
+        })
+        .collect();
+    HlsPlaybackManifest {
+        version: 1,
+        media_sequence: parsed.media_sequence,
+        target_duration_secs: parsed.target_duration_secs,
+        is_live: parsed.is_live,
+        seg_ext: seg_ext.to_string(),
+        init_segment_file: parsed.init_segment_url.as_ref().map(|_| "init.mp4".to_string()),
+        init_segment_url: parsed.init_segment_url.clone(),
+        init_byte_range: parsed.init_byte_range.clone(),
+        keys_hex,
+        segments,
+    }
+}
+
 struct TaskInternal {
     task_id: String,
     title: String,
@@ -1583,6 +1656,8 @@ async fn download_hls_playlist(
         }
     }
     write_json_atomic_sync(&Path::new(cache_dir).join("segments.json"), &seg_states);
+    let playback_manifest = build_hls_playback_manifest(&parsed, seg_ext, &key_cache);
+    write_json_atomic_sync(&Path::new(cache_dir).join("playback.json"), &playback_manifest);
 
     if missing_indices.is_empty() {
         transition_to_muxing(tasks, storage_path, task_id, detected_container);
@@ -2897,5 +2972,63 @@ mod downloader_security_tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&utf8_dir);
+    }
+
+    #[test]
+    fn build_hls_playback_manifest_serializes_expected_camel_case_schema() {
+        let parsed = ParsedPlaylist {
+            is_master: false,
+            media_sequence: 42,
+            target_duration_secs: 6.0,
+            total_duration_secs: 10.5,
+            is_live: false,
+            init_segment_url: Some("https://cdn.example.com/init.mp4".to_string()),
+            init_byte_range: Some("720@0".to_string()),
+            variants: Vec::new(),
+            segments: vec![
+                MediaSegment {
+                    index: 0,
+                    url: "https://cdn.example.com/seg0.ts".to_string(),
+                    duration_secs: 4.5,
+                    key_uri: Some("https://cdn.example.com/enc.key".to_string()),
+                    key_iv_hex: Some("0x0102".to_string()),
+                    byte_range: None,
+                },
+                MediaSegment {
+                    index: 1,
+                    url: "https://cdn.example.com/seg1.ts".to_string(),
+                    duration_secs: 6.0,
+                    key_uri: None,
+                    key_iv_hex: None,
+                    byte_range: Some("1024@720".to_string()),
+                },
+            ],
+            subtitles: Vec::new(),
+        };
+        let mut keys = HashMap::new();
+        keys.insert(
+            "https://cdn.example.com/enc.key".to_string(),
+            vec![0x00, 0x11, 0xab, 0xff],
+        );
+
+        let manifest = build_hls_playback_manifest(&parsed, "ts", &keys);
+        let json = serde_json::to_value(&manifest).unwrap();
+
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["mediaSequence"], 42);
+        assert_eq!(json["targetDurationSecs"], 6.0);
+        assert_eq!(json["isLive"], false);
+        assert_eq!(json["segExt"], "ts");
+        assert_eq!(json["initSegmentFile"], "init.mp4");
+        assert_eq!(json["initSegmentUrl"], "https://cdn.example.com/init.mp4");
+        assert_eq!(json["initByteRange"], "720@0");
+        assert_eq!(json["keysHex"]["https://cdn.example.com/enc.key"], "0011abff");
+        assert_eq!(json["segments"][0]["index"], 0);
+        assert_eq!(json["segments"][0]["file"], "seg_000000.ts");
+        assert_eq!(json["segments"][0]["keyUri"], "https://cdn.example.com/enc.key");
+        assert_eq!(json["segments"][0]["keyIvHex"], "0x0102");
+        assert_eq!(json["segments"][1]["index"], 1);
+        assert_eq!(json["segments"][1]["file"], "seg_000001.ts");
+        assert_eq!(json["segments"][1]["byteRange"], "1024@720");
     }
 }

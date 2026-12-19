@@ -2,16 +2,25 @@ package com.zweb.browser.data
 
 import android.content.Context
 import com.zweb.browser.bridge.CoreBridge
+import com.zweb.browser.browser.BookshelfHelper
+import com.zweb.browser.browser.ReaderRuleEngine
+import com.zweb.browser.browser.UserScriptEngine
+import com.zweb.browser.model.BookSourceType
+import com.zweb.browser.model.BookshelfItem
 import com.zweb.browser.model.BookmarkItem
 import com.zweb.browser.model.BrowserTab
 import com.zweb.browser.model.HistoryEntry
 import com.zweb.browser.model.LocalTxtProgress
 import com.zweb.browser.model.OmniboxSuggestion
 import com.zweb.browser.model.PrivacyShieldConfig
+import com.zweb.browser.model.ReaderReplaceRule
+import com.zweb.browser.model.ReaderSiteRule
 import com.zweb.browser.model.RecentlyClosedTab
 import com.zweb.browser.model.UserScriptItem
 import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -57,7 +66,13 @@ class BrowserRepository(context: Context) {
     private val recentlyClosedFile = File(appContext.filesDir, "recently_closed_tabs.json")
     private val userScriptsFile = File(appContext.filesDir, "userscripts.json")
     private val userScriptKvFile = File(appContext.filesDir, "userscript_kv.json")
+    private val userScriptRequiresDir = File(appContext.filesDir, "userscript_requires")
+    private val requireCodeCache = ConcurrentHashMap<String, String>()
     private val txtProgressFile = File(appContext.filesDir, "txt_reader_progress.json")
+    private val readerSiteRulesFile = File(appContext.filesDir, "reader_site_rules.json")
+    private val readerReplaceRulesFile = File(appContext.filesDir, "reader_replace_rules.json")
+    private val bookshelfFile = File(appContext.filesDir, "bookshelf.json")
+    private val bookshelfDir = File(appContext.filesDir, "bookshelf")
 
     private val _bookmarks = MutableStateFlow<List<BookmarkItem>>(emptyList())
     val bookmarks: StateFlow<List<BookmarkItem>> = _bookmarks.asStateFlow()
@@ -73,6 +88,17 @@ class BrowserRepository(context: Context) {
 
     private val _userScripts = MutableStateFlow<List<UserScriptItem>>(emptyList())
     val userScripts: StateFlow<List<UserScriptItem>> = _userScripts.asStateFlow()
+
+    private val _readerSiteRules = MutableStateFlow<List<ReaderSiteRule>>(emptyList())
+    val readerSiteRules: StateFlow<List<ReaderSiteRule>> = _readerSiteRules.asStateFlow()
+
+    private val _readerReplaceRules = MutableStateFlow<List<ReaderReplaceRule>>(
+        ReaderRuleEngine.defaultBuiltInReplaceRules(),
+    )
+    val readerReplaceRules: StateFlow<List<ReaderReplaceRule>> = _readerReplaceRules.asStateFlow()
+
+    private val _bookshelf = MutableStateFlow<List<BookshelfItem>>(emptyList())
+    val bookshelf: StateFlow<List<BookshelfItem>> = _bookshelf.asStateFlow()
 
     private val userScriptKvLock = Any()
     private val userScriptKv = HashMap<String, MutableMap<String, String>>()
@@ -103,6 +129,12 @@ class BrowserRepository(context: Context) {
     private var userScriptKvFlushJob: Job? = null
     @Volatile
     private var txtProgressFlushJob: Job? = null
+    @Volatile
+    private var readerSiteRulesFlushJob: Job? = null
+    @Volatile
+    private var readerReplaceRulesFlushJob: Job? = null
+    @Volatile
+    private var bookshelfFlushJob: Job? = null
 
     @Volatile
     private var bookmarksDirty = false
@@ -118,6 +150,12 @@ class BrowserRepository(context: Context) {
     private var userScriptKvDirty = false
     @Volatile
     private var txtProgressDirty = false
+    @Volatile
+    private var readerSiteRulesDirty = false
+    @Volatile
+    private var readerReplaceRulesDirty = false
+    @Volatile
+    private var bookshelfDirty = false
     @Volatile
     private var pendingTabSession: PersistedTabSession? = null
     @Volatile
@@ -169,6 +207,9 @@ class BrowserRepository(context: Context) {
         userScriptsFlushJob?.cancel()
         userScriptKvFlushJob?.cancel()
         txtProgressFlushJob?.cancel()
+        readerSiteRulesFlushJob?.cancel()
+        readerReplaceRulesFlushJob?.cancel()
+        bookshelfFlushJob?.cancel()
         val flushBookmarks = bookmarksDirty
         val flushHistory = historyDirty
         val flushPrivacy = privacyDirty
@@ -177,8 +218,12 @@ class BrowserRepository(context: Context) {
         val flushUserScripts = userScriptsDirty
         val flushUserScriptKv = userScriptKvDirty
         val flushTxtProgress = txtProgressDirty
+        val flushReaderSiteRules = readerSiteRulesDirty
+        val flushReaderReplaceRules = readerReplaceRulesDirty
+        val flushBookshelf = bookshelfDirty
         if (!flushBookmarks && !flushHistory && !flushPrivacy && flushTabs == null &&
-            !flushRecentlyClosed && !flushUserScripts && !flushUserScriptKv && !flushTxtProgress
+            !flushRecentlyClosed && !flushUserScripts && !flushUserScriptKv && !flushTxtProgress &&
+            !flushReaderSiteRules && !flushReaderReplaceRules && !flushBookshelf
         ) return
         bookmarksDirty = false
         historyDirty = false
@@ -188,6 +233,9 @@ class BrowserRepository(context: Context) {
         userScriptsDirty = false
         userScriptKvDirty = false
         txtProgressDirty = false
+        readerSiteRulesDirty = false
+        readerReplaceRulesDirty = false
+        bookshelfDirty = false
         val kvSnapshot = if (flushUserScriptKv) {
             synchronized(userScriptKvLock) {
                 userScriptKv.mapValues { (_, m) -> m.toMap() }
@@ -207,6 +255,9 @@ class BrowserRepository(context: Context) {
             if (flushUserScripts) runCatching { writeFileAtomic(userScriptsFile, json.encodeToString(_userScripts.value)) }
             if (kvSnapshot != null) runCatching { writeFileAtomic(userScriptKvFile, json.encodeToString(kvSnapshot)) }
             if (txtSnapshot != null) runCatching { writeFileAtomic(txtProgressFile, json.encodeToString(txtSnapshot)) }
+            if (flushReaderSiteRules) runCatching { writeFileAtomic(readerSiteRulesFile, json.encodeToString(_readerSiteRules.value)) }
+            if (flushReaderReplaceRules) runCatching { writeFileAtomic(readerReplaceRulesFile, json.encodeToString(_readerReplaceRules.value)) }
+            if (flushBookshelf) runCatching { writeFileAtomic(bookshelfFile, json.encodeToString(_bookshelf.value)) }
         }
     }
 
@@ -238,16 +289,52 @@ class BrowserRepository(context: Context) {
         }
         _bookmarks.value = loadedBookmarks ?: emptyList()
 
-        _history.value = if (historyFile.exists()) {
+        val rawHistory = if (historyFile.exists()) {
             runCatching { json.decodeFromString<List<HistoryEntry>>(historyFile.readText()) }.getOrDefault(emptyList())
         } else {
             emptyList()
         }
+        var historyChanged = false
+        val cleanedHistory = rawHistory.mapNotNull { entry ->
+            val u = entry.url.trim()
+            if (u.isEmpty() || u.equals("about:blank", ignoreCase = true)) {
+                historyChanged = true
+                return@mapNotNull null
+            }
+            if (isPlaceholderTitle(entry.title)) {
+                historyChanged = true
+                entry.copy(url = u, title = fallbackTitleForUrl(u))
+            } else {
+                entry
+            }
+        }
+        _history.value = cleanedHistory
+        if (historyChanged) {
+            saveHistory(cleanedHistory)
+        }
 
-        _recentlyClosedTabs.value = if (recentlyClosedFile.exists()) {
+        val rawRecent = if (recentlyClosedFile.exists()) {
             runCatching { json.decodeFromString<List<RecentlyClosedTab>>(recentlyClosedFile.readText()) }.getOrDefault(emptyList())
         } else {
             emptyList()
+        }
+        var recentChanged = false
+        val cleanedRecent = rawRecent.mapNotNull { item ->
+            val u = item.url.trim()
+            if (u.isEmpty() || u.equals("about:blank", ignoreCase = true)) {
+                recentChanged = true
+                return@mapNotNull null
+            }
+            if (isPlaceholderTitle(item.title)) {
+                recentChanged = true
+                item.copy(url = u, title = fallbackTitleForUrl(u))
+            } else {
+                item
+            }
+        }
+        _recentlyClosedTabs.value = cleanedRecent
+        if (recentChanged) {
+            saveRecentlyClosed(cleanedRecent)
         }
 
         if (userScriptKvFile.exists()) {
@@ -271,6 +358,32 @@ class BrowserRepository(context: Context) {
                 }
             }
         }
+
+        _readerSiteRules.value = if (readerSiteRulesFile.exists()) {
+            runCatching {
+                json.decodeFromString<List<ReaderSiteRule>>(readerSiteRulesFile.readText())
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        val loadedReplaceRules = if (readerReplaceRulesFile.exists()) {
+            runCatching {
+                json.decodeFromString<List<ReaderReplaceRule>>(readerReplaceRulesFile.readText())
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        _readerReplaceRules.value = ReaderRuleEngine.mergeBuiltInReplaceRules(loadedReplaceRules)
+
+        val loadedBookshelf = if (bookshelfFile.exists()) {
+            runCatching {
+                json.decodeFromString<List<BookshelfItem>>(bookshelfFile.readText())
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        _bookshelf.value = BookshelfHelper.sortBookshelf(loadedBookshelf)
     }
 
     fun saveTabSession(tabs: List<BrowserTab>, activeIndex: Int) {
@@ -421,20 +534,37 @@ class BrowserRepository(context: Context) {
     }
 
     fun recordHistory(title: String, url: String, isIncognito: Boolean) {
-        if (isIncognito || url.isBlank() || url == "about:blank") return
+        val cleanUrl = url.trim()
+        if (isIncognito || cleanUrl.isEmpty() || cleanUrl.equals("about:blank", ignoreCase = true)) return
         val now = System.currentTimeMillis()
+        val incomingReal = !isPlaceholderTitle(title)
+        val safeTitle = sanitizeDisplayTitle(title, cleanUrl)
+        val fallbackTitle = fallbackTitleForUrl(cleanUrl)
         val current = _history.value
         val latest = current.firstOrNull()
-        if (latest != null && latest.url == url && (now - latest.visitedAtMs) < 60_000L) {
-            if (title.isNotBlank() && title != latest.title) {
-                saveHistory(listOf(latest.copy(title = title)) + current.drop(1))
+        if (latest != null && latest.url == cleanUrl && (now - latest.visitedAtMs) < 60_000L) {
+            if (incomingReal && safeTitle != latest.title) {
+                saveHistory(listOf(latest.copy(title = safeTitle)) + current.drop(1))
+            }
+            return
+        }
+        val recentIdx = current.take(5).indexOfFirst {
+            it.url == cleanUrl &&
+                (now - it.visitedAtMs) < 300_000L &&
+                (isPlaceholderTitle(it.title) || it.title == fallbackTitle || it.title == cleanUrl)
+        }
+        if (recentIdx >= 0) {
+            if (incomingReal && safeTitle != current[recentIdx].title) {
+                val updated = current.toMutableList()
+                updated[recentIdx] = updated[recentIdx].copy(title = safeTitle)
+                saveHistory(updated)
             }
             return
         }
         val entry = HistoryEntry(
             id = UUID.randomUUID().toString(),
-            title = title.ifBlank { url },
-            url = url,
+            title = safeTitle,
+            url = cleanUrl,
             visitedAtMs = now,
         )
         saveHistory((listOf(entry) + current).take(2000))
@@ -474,7 +604,7 @@ class BrowserRepository(context: Context) {
         val key = normalizeBookmarkUrl(cleanUrl)
         val entry = RecentlyClosedTab(
             id = UUID.randomUUID().toString(),
-            title = title.ifBlank { cleanUrl },
+            title = sanitizeDisplayTitle(title, cleanUrl),
             url = cleanUrl,
             closedAtMs = System.currentTimeMillis(),
         )
@@ -544,6 +674,56 @@ class BrowserRepository(context: Context) {
             removed = userScriptKv[scriptId]?.remove(key) != null
         }
         if (removed) scheduleUserScriptKvFlush()
+    }
+
+    fun listUserScriptKeys(scriptId: String): List<String> =
+        synchronized(userScriptKvLock) { userScriptKv[scriptId]?.keys?.toList().orEmpty() }
+
+    private fun requireCacheFile(url: String): File {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(url.trim().toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return File(userScriptRequiresDir, "$digest.js")
+    }
+
+    fun getCachedRequireCode(url: String): String? {
+        val clean = url.trim()
+        if (clean.isEmpty()) return null
+        requireCodeCache[clean]?.let { return it }
+        val file = requireCacheFile(clean)
+        if (!file.isFile) return null
+        return runCatching {
+            val txt = file.readText(Charsets.UTF_8)
+            if (txt.isNotEmpty() && txt.toByteArray(Charsets.UTF_8).size <= UserScriptEngine.MAX_REQUIRE_BYTES) {
+                requireCodeCache[clean] = txt
+                txt
+            } else {
+                null
+            }
+        }.getOrNull()
+    }
+
+    fun putCachedRequireCode(url: String, code: String) {
+        val clean = url.trim()
+        if (clean.isEmpty() || code.isBlank()) return
+        if (code.toByteArray(Charsets.UTF_8).size > UserScriptEngine.MAX_REQUIRE_BYTES) return
+        requireCodeCache[clean] = code
+        ioScope.launch {
+            runCatching {
+                userScriptRequiresDir.mkdirs()
+                writeFileAtomic(requireCacheFile(clean), code)
+            }
+        }
+    }
+
+    fun getRequireCodeSnapshot(urls: Collection<String>): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        for (raw in urls) {
+            val clean = raw.trim()
+            if (clean.isEmpty()) continue
+            getCachedRequireCode(clean)?.let { out[clean] = it }
+        }
+        return out
     }
 
     private fun scheduleUserScriptKvFlush() {
@@ -616,7 +796,7 @@ class BrowserRepository(context: Context) {
             .filter { !bmUrls.contains(it.url) && (it.title.lowercase().contains(q) || it.url.lowercase().contains(q)) }
             .distinctBy { it.url }
             .take(5)
-            .map { OmniboxSuggestion(it.title, it.url, isBookmark = false) }
+            .map { OmniboxSuggestion(sanitizeDisplayTitle(it.title, it.url), it.url, isBookmark = false) }
         return bmHits + histHits
     }
 
@@ -650,7 +830,198 @@ class BrowserRepository(context: Context) {
         }
     }
 
+    private fun saveReaderSiteRules(list: List<ReaderSiteRule>) {
+        _readerSiteRules.value = list
+        readerSiteRulesDirty = true
+        readerSiteRulesFlushJob?.cancel()
+        readerSiteRulesFlushJob = ioScope.launch {
+            delay(250L)
+            readerSiteRulesDirty = false
+            runCatching { writeFileAtomic(readerSiteRulesFile, json.encodeToString(_readerSiteRules.value)) }
+        }
+    }
+
+    fun upsertReaderSiteRule(rule: ReaderSiteRule) {
+        val cleanId = rule.id.ifBlank { UUID.randomUUID().toString() }
+        val normalized = rule.copy(id = cleanId, updatedAtMs = System.currentTimeMillis())
+        val cur = _readerSiteRules.value
+        val idx = cur.indexOfFirst { it.id == cleanId }
+        val next = if (idx >= 0) {
+            cur.toMutableList().apply { this[idx] = normalized }
+        } else {
+            listOf(normalized) + cur
+        }
+        saveReaderSiteRules(next)
+    }
+
+    fun toggleReaderSiteRule(id: String, enabled: Boolean) {
+        val next = _readerSiteRules.value.map {
+            if (it.id == id) it.copy(enabled = enabled, updatedAtMs = System.currentTimeMillis()) else it
+        }
+        saveReaderSiteRules(next)
+    }
+
+    fun deleteReaderSiteRule(id: String) {
+        saveReaderSiteRules(_readerSiteRules.value.filterNot { it.id == id })
+    }
+
+    private fun saveReaderReplaceRules(list: List<ReaderReplaceRule>) {
+        _readerReplaceRules.value = list
+        readerReplaceRulesDirty = true
+        readerReplaceRulesFlushJob?.cancel()
+        readerReplaceRulesFlushJob = ioScope.launch {
+            delay(250L)
+            readerReplaceRulesDirty = false
+            runCatching { writeFileAtomic(readerReplaceRulesFile, json.encodeToString(_readerReplaceRules.value)) }
+        }
+    }
+
+    fun upsertReaderReplaceRule(rule: ReaderReplaceRule) {
+        val cleanId = rule.id.ifBlank { UUID.randomUUID().toString() }
+        val normalized = rule.copy(id = cleanId, updatedAtMs = System.currentTimeMillis())
+        val cur = _readerReplaceRules.value
+        val idx = cur.indexOfFirst { it.id == cleanId }
+        val next = if (idx >= 0) {
+            cur.toMutableList().apply { this[idx] = normalized }
+        } else {
+            listOf(normalized) + cur
+        }
+        saveReaderReplaceRules(next)
+    }
+
+    fun toggleReaderReplaceRule(id: String, enabled: Boolean) {
+        val next = _readerReplaceRules.value.map {
+            if (it.id == id) it.copy(enabled = enabled, updatedAtMs = System.currentTimeMillis()) else it
+        }
+        saveReaderReplaceRules(next)
+    }
+
+    fun deleteReaderReplaceRule(id: String) {
+        saveReaderReplaceRules(_readerReplaceRules.value.filterNot { it.id == id })
+    }
+
+    fun resetBuiltInReplaceRules() {
+        val customOnly = _readerReplaceRules.value.filterNot { it.isBuiltIn }
+        saveReaderReplaceRules(ReaderRuleEngine.defaultBuiltInReplaceRules() + customOnly)
+    }
+
+    private fun saveBookshelf(list: List<BookshelfItem>) {
+        _bookshelf.value = BookshelfHelper.sortBookshelf(list)
+        bookshelfDirty = true
+        bookshelfFlushJob?.cancel()
+        bookshelfFlushJob = ioScope.launch {
+            delay(300L)
+            bookshelfDirty = false
+            runCatching { writeFileAtomic(bookshelfFile, json.encodeToString(_bookshelf.value)) }
+        }
+    }
+
+    fun writeBookshelfTxtFile(bookId: String, bytes: ByteArray): String {
+        val safeId = bookId.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { UUID.randomUUID().toString() }
+        bookshelfDir.mkdirs()
+        val target = File(bookshelfDir, "$safeId.txt")
+        val tmp = File(bookshelfDir, "$safeId.${System.nanoTime()}.tmp")
+        synchronized(fileWriteLock) {
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(target)) {
+                target.writeBytes(bytes)
+                tmp.delete()
+            }
+        }
+        return target.absolutePath
+    }
+
+    fun upsertBookshelfItem(item: BookshelfItem) {
+        saveBookshelf(BookshelfHelper.upsertAndSort(_bookshelf.value, item))
+    }
+
+    fun updateBookshelfProgress(
+        bookKey: String,
+        chapterIndex: Int,
+        chapterTitle: String,
+        blockIndex: Int,
+        totalChapters: Int = 0,
+        webChapterUrl: String = "",
+        webTocUrl: String = "",
+    ) {
+        if (bookKey.isBlank()) return
+        val cur = _bookshelf.value
+        val idx = cur.indexOfFirst { it.bookKey == bookKey }
+        if (idx < 0) return
+        val prev = cur[idx]
+        val updated = prev.copy(
+            currentChapterIndex = chapterIndex.coerceAtLeast(0),
+            currentChapterTitle = chapterTitle.ifBlank { prev.currentChapterTitle },
+            currentBlockIndex = blockIndex.coerceAtLeast(0),
+            totalChapters = if (totalChapters > 0) totalChapters else prev.totalChapters,
+            webChapterUrl = webChapterUrl.ifBlank { prev.webChapterUrl },
+            webTocUrl = webTocUrl.ifBlank { prev.webTocUrl },
+            lastReadAtMs = System.currentTimeMillis(),
+        )
+        val next = cur.toMutableList().apply { this[idx] = updated }
+        saveBookshelf(next)
+    }
+
+    fun toggleBookshelfPin(id: String) {
+        saveBookshelf(_bookshelf.value.map { if (it.id == id) it.copy(pinned = !it.pinned) else it })
+    }
+
+    fun renameBookshelfItem(id: String, newTitle: String) {
+        val clean = newTitle.trim()
+        if (clean.isEmpty()) return
+        saveBookshelf(_bookshelf.value.map { if (it.id == id) it.copy(title = clean.take(120)) else it })
+    }
+
+    fun deleteBookshelfItem(id: String) {
+        val target = _bookshelf.value.firstOrNull { it.id == id }
+        saveBookshelf(_bookshelf.value.filterNot { it.id == id })
+        if (target != null && target.sourceType == BookSourceType.LOCAL_TXT && target.localFilePath.isNotBlank()) {
+            ioScope.launch {
+                runCatching {
+                    val f = File(target.localFilePath).canonicalFile
+                    val dir = bookshelfDir.canonicalFile
+                    if (f.path.startsWith(dir.path + File.separator) && f.exists()) {
+                        f.delete()
+                    }
+                }
+            }
+        }
+    }
+
     companion object {
+        fun isPlaceholderTitle(rawTitle: String): Boolean {
+            val clean = rawTitle.trim()
+            if (clean.isEmpty()) return true
+            return clean.equals("about:blank", ignoreCase = true) ||
+                clean.equals("新标签页", ignoreCase = true) ||
+                clean.equals("无痕标签页", ignoreCase = true) ||
+                clean.startsWith("about:", ignoreCase = true) ||
+                clean.startsWith("chrome-error://", ignoreCase = true)
+        }
+
+        fun fallbackTitleForUrl(url: String): String {
+            val trimmed = url.trim()
+            if (trimmed.isEmpty()) return ""
+            return runCatching {
+                val uri = java.net.URI(trimmed)
+                val host = uri.host?.lowercase()?.removePrefix("www.").orEmpty()
+                if (host.isEmpty()) {
+                    trimmed.take(80)
+                } else {
+                    val path = uri.path.orEmpty().trimEnd('/')
+                    val combined = if (path.isNotEmpty() && path != "/") "$host$path" else host
+                    combined.take(80)
+                }
+            }.getOrElse {
+                trimmed.take(80)
+            }
+        }
+
+        fun sanitizeDisplayTitle(rawTitle: String, url: String): String {
+            val clean = rawTitle.trim()
+            return if (isPlaceholderTitle(clean)) fallbackTitleForUrl(url) else clean
+        }
+
         fun normalizeBookmarkUrl(raw: String): String {
             val trimmed = raw.trim().substringBefore('#')
             if (trimmed.isEmpty() || trimmed.equals("about:blank", ignoreCase = true)) return ""

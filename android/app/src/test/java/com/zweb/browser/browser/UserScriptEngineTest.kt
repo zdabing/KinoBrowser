@@ -116,4 +116,115 @@ class UserScriptEngineTest {
         val fullCode = metaOnlyCode + "\nconsole.log('ready');"
         assertTrue(UserScriptEngine.hasExecutableBody(fullCode))
     }
+
+    @Test
+    fun `parseMetadata extracts grant, connect, and http-only capped require headers`() {
+        val src = buildString {
+            appendLine("// ==UserScript==")
+            appendLine("// @name         Full Runtime Demo")
+            appendLine("// @grant        GM_xmlhttpRequest")
+            appendLine("// @grant        GM.setValue")
+            appendLine("// @connect      api.example.com")
+            appendLine("// @connect      SELF")
+            appendLine("// @require      file:///etc/passwd")
+            for (i in 1..10) {
+                appendLine("// @require      https://cdn.example.com/lib$i.js")
+            }
+            appendLine("// ==/UserScript==")
+            appendLine("GM_log('ok');")
+        }
+        val meta = UserScriptEngine.parseMetadata(src)
+        assertEquals(listOf("GM_xmlhttpRequest", "GM.setValue"), meta.grants)
+        assertEquals(listOf("api.example.com", "self"), meta.connects)
+        assertEquals(UserScriptEngine.MAX_REQUIRE_URLS_PER_SCRIPT, meta.requires.size)
+        assertFalse(meta.requires.any { it.startsWith("file://") })
+        assertEquals("https://cdn.example.com/lib1.js", meta.requires.first())
+    }
+
+    @Test
+    fun `isConnectAllowed enforces allowlist and blocks private SSRF targets even with wildcard`() {
+        val wildScript = UserScriptItem(
+            id = "w1",
+            name = "Wild",
+            connects = listOf("*"),
+            code = "console.log(1);",
+        )
+        assertTrue(UserScriptEngine.isConnectAllowed(wildScript, "https://site.org/", "https://api.other.net/v1").first)
+        assertFalse(UserScriptEngine.isConnectAllowed(wildScript, "https://site.org/", "http://127.0.0.1:8080/secret").first)
+        assertFalse(UserScriptEngine.isConnectAllowed(wildScript, "https://site.org/", "http://localhost/admin").first)
+        assertFalse(UserScriptEngine.isConnectAllowed(wildScript, "https://site.org/", "http://192.168.1.1/").first)
+        assertFalse(UserScriptEngine.isConnectAllowed(wildScript, "https://site.org/", "http://10.0.0.5/").first)
+        assertFalse(UserScriptEngine.isConnectAllowed(wildScript, "https://site.org/", "http://169.254.169.254/latest").first)
+        assertFalse(UserScriptEngine.isConnectAllowed(wildScript, "https://site.org/", "http://[::1]/").first)
+        assertFalse(UserScriptEngine.isConnectAllowed(wildScript, "https://site.org/", "file:///data/local/tmp").first)
+
+        val scopedScript = UserScriptItem(
+            id = "s2",
+            name = "Scoped",
+            connects = listOf("self", "api.example.com"),
+            code = "console.log(1);",
+        )
+        assertTrue(UserScriptEngine.isConnectAllowed(scopedScript, "https://www.site.org/p", "https://sub.www.site.org/x").first)
+        assertTrue(UserScriptEngine.isConnectAllowed(scopedScript, "https://site.org/p", "https://v2.api.example.com/x").first)
+        assertFalse(UserScriptEngine.isConnectAllowed(scopedScript, "https://site.org/p", "https://evil.example.org/x").first)
+
+        val implicitScript = UserScriptItem(
+            id = "s3",
+            name = "Implicit",
+            code = "console.log(1);",
+        )
+        assertTrue(UserScriptEngine.isConnectAllowed(implicitScript, "https://www.site.org/p", "https://api.site.org/v1").first)
+        assertFalse(UserScriptEngine.isConnectAllowed(implicitScript, "https://www.site.org/p", "https://tracker.other.com/").first)
+    }
+
+    @Test
+    fun `sanitizeXhrHeaders strips CRLF and hop-by-hop headers while preserving custom auth headers`() {
+        val cleaned = UserScriptEngine.sanitizeXhrHeaders(
+            mapOf(
+                "Authorization" to "Bearer abc",
+                "X-Custom-Token" to "12345",
+                "Host" to "evil.com",
+                "Content-Length" to "999",
+                "Transfer-Encoding" to "chunked",
+                "Connection" to "keep-alive",
+                "Proxy-Authorization" to "Basic x",
+                ":method" to "POST",
+                "X-Bad\r\nInjected" to "value",
+                "X-Bad-Val" to "a\nb",
+            ),
+        )
+        assertEquals(mapOf("Authorization" to "Bearer abc", "X-Custom-Token" to "12345"), cleaned)
+    }
+
+    @Test
+    fun `buildStagePayload injects extended GM APIs, require sources, and error reporting`() {
+        val reqUrl = "https://cdn.example.com/helper.js"
+        val script = UserScriptItem(
+            id = "ext1",
+            name = "Extended",
+            matches = listOf("*://*/*"),
+            runAt = "document-end",
+            enabled = true,
+            requires = listOf(reqUrl),
+            code = "GM_xmlhttpRequest({ url: 'https://api.example.com/data' });",
+        )
+        val payload = UserScriptEngine.buildStagePayload(
+            scripts = listOf(script),
+            url = "https://example.com/",
+            stage = "document-end",
+            bridgeName = "__zbHostBridge",
+            token = "tokXYZ",
+            requireSources = mapOf(reqUrl to "var __REQ_LOADED__=42;"),
+        )
+        assertTrue(payload.contains("GM_xmlhttpRequest"))
+        assertTrue(payload.contains("xmlHttpRequest"))
+        assertTrue(payload.contains("GM_listValues"))
+        assertTrue(payload.contains("GM_setClipboard"))
+        assertTrue(payload.contains("GM_openInTab"))
+        assertTrue(payload.contains("GM_registerMenuCommand"))
+        assertTrue(payload.contains("GM_addElement"))
+        assertTrue(payload.contains("gmReportLog"))
+        assertTrue(payload.contains("var __REQ_LOADED__=42;"))
+        assertTrue(payload.indexOf("var __REQ_LOADED__=42;") < payload.indexOf("GM_xmlhttpRequest({ url:"))
+    }
 }

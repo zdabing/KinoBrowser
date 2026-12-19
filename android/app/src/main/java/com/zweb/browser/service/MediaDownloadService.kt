@@ -17,6 +17,7 @@ import com.zweb.browser.browser.SilentTokenRelayManager
 import com.zweb.browser.model.FileDownloadStatus
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,8 +31,19 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import uniffi.zbrowser_core.DownloadTaskSnapshot
 import uniffi.zbrowser_core.DownloadTaskState
+
+@Serializable
+internal data class PersistedTaskHeaderEntry(
+    val taskId: String = "",
+    val referer: String = "",
+    val userAgent: String = "",
+    val cookie: String = "",
+    val cacheDir: String = "",
+)
 
 class MediaDownloadService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -206,7 +218,11 @@ class MediaDownloadService : Service() {
                                     TsToMp4Remuxer.copySidecarSubtitle(task.subtitlePath, finalOutputPath)
                                     CoreBridge.engine.markCompleted(task.taskId, finalOutputPath)
                                     clearRelayContext(task.taskId)
-                                    File(filesDir, "dl_cache/${task.taskId}").deleteRecursively()
+                                    if (isPlaybackCachePinned(task.taskId)) {
+                                        deferredCacheCleanupIds.add(task.taskId)
+                                    } else {
+                                        File(filesDir, "dl_cache/${task.taskId}").deleteRecursively()
+                                    }
                                     refreshNow(applicationContext, forceDiskScan = true)
                                 }
                             } catch (err: Throwable) {
@@ -329,10 +345,96 @@ class MediaDownloadService : Service() {
             val isIncognito: Boolean,
         )
 
+        data class ResolvedDownloadContext(
+            val referer: String,
+            val userAgent: String,
+            val cookie: String,
+            val cacheDir: File,
+        )
+
+        private val taskContextJson = Json { ignoreUnknownKeys = true }
         private val taskRelayContexts = ConcurrentHashMap<String, RelayTaskContext>()
+        private val pinnedPlaybackCounts = ConcurrentHashMap<String, AtomicInteger>()
+        private val deferredCacheCleanupIds = ConcurrentHashMap.newKeySet<String>()
 
         @Volatile
         var activeTabRelayProvider: (suspend (pageUrl: String, currentStreamUrl: String, preferHls: Boolean) -> String?)? = null
+
+        fun acquirePlaybackCachePin(taskId: String) {
+            if (taskId.isBlank()) return
+            pinnedPlaybackCounts.computeIfAbsent(taskId) { AtomicInteger(0) }.incrementAndGet()
+        }
+
+        fun releasePlaybackCachePin(context: Context, taskId: String) {
+            if (taskId.isBlank()) return
+            val counter = pinnedPlaybackCounts[taskId] ?: return
+            if (counter.decrementAndGet() <= 0) {
+                pinnedPlaybackCounts.remove(taskId, counter)
+                if (deferredCacheCleanupIds.remove(taskId)) {
+                    val appCtx = context.applicationContext
+                    ioCompanionScope.launch {
+                        runCatching { File(appCtx.filesDir, "dl_cache/$taskId").deleteRecursively() }
+                    }
+                }
+            }
+        }
+
+        fun isPlaybackCachePinned(taskId: String): Boolean {
+            if (taskId.isBlank()) return false
+            return (pinnedPlaybackCounts[taskId]?.get() ?: 0) > 0
+        }
+
+        fun cleanupOrphanedDownloadCaches(context: Context) {
+            runCatching {
+                val root = File(context.filesDir, "dl_cache")
+                if (!root.isDirectory) return@runCatching
+                val listed = runCatching { CoreBridge.engine.listTasks() }.getOrNull() ?: return@runCatching
+                val tasksById = listed.associateBy { it.taskId }
+                root.listFiles()?.forEach { child ->
+                    if (!child.isDirectory) return@forEach
+                    val taskId = child.name
+                    if (isPlaybackCachePinned(taskId)) return@forEach
+                    val task = tasksById[taskId]
+                    if (task == null || task.state == DownloadTaskState.COMPLETED) {
+                        runCatching { child.deleteRecursively() }
+                    }
+                }
+            }
+        }
+
+        fun resolveDownloadContext(context: Context, task: DownloadTaskSnapshot): ResolvedDownloadContext {
+            val memCtx = taskRelayContexts[task.taskId]
+            val persisted = runCatching {
+                val dbFile = File(context.filesDir, "downloads_db/tasks.json")
+                if (!dbFile.isFile) return@runCatching null
+                val entries = taskContextJson.decodeFromString<List<PersistedTaskHeaderEntry>>(
+                    dbFile.readText(Charsets.UTF_8),
+                )
+                entries.firstOrNull { it.taskId == task.taskId }
+            }.getOrNull()
+
+            val referer = memCtx?.referer?.takeIf { it.isNotBlank() }
+                ?: persisted?.referer?.takeIf { it.isNotBlank() }
+                ?: task.pageUrl
+            val userAgent = memCtx?.userAgent?.takeIf { it.isNotBlank() }
+                ?: persisted?.userAgent.orEmpty()
+            val isIncognito = memCtx?.isIncognito ?: false
+            val cookie = memCtx?.cookie?.takeIf { it.isNotBlank() }
+                ?: persisted?.cookie?.takeIf { it.isNotBlank() }
+                ?: if (!isIncognito && task.pageUrl.isNotBlank()) {
+                    runCatching { CookieManager.getInstance().getCookie(task.pageUrl).orEmpty() }.getOrDefault("")
+                } else {
+                    ""
+                }
+            val cacheDir = persisted?.cacheDir?.takeIf { it.isNotBlank() }?.let { File(it) }
+                ?: File(context.filesDir, "dl_cache/${task.taskId}")
+            return ResolvedDownloadContext(
+                referer = referer,
+                userAgent = userAgent,
+                cookie = cookie,
+                cacheDir = cacheDir,
+            )
+        }
 
         fun registerRelayContext(
             taskId: String,
@@ -471,7 +573,11 @@ class MediaDownloadService : Service() {
                 runCatching { CoreBridge.engine.cancelTask(task.taskId) }
                 clearRelayContext(task.taskId)
                 deleteMediaAndSidecars(task.outputPath)
-                runCatching { File(context.filesDir, "dl_cache/${task.taskId}").deleteRecursively() }
+                if (isPlaybackCachePinned(task.taskId)) {
+                    deferredCacheCleanupIds.add(task.taskId)
+                } else {
+                    runCatching { File(context.filesDir, "dl_cache/${task.taskId}").deleteRecursively() }
+                }
             }
             refreshNow(context, forceDiskScan = true)
         }
@@ -500,6 +606,7 @@ class MediaDownloadService : Service() {
         fun resumePendingMuxesIfNeeded(context: Context) {
             appContextRef = context.applicationContext
             refreshNow(context, forceDiskScan = true)
+            cleanupOrphanedDownloadCaches(context)
             val pending = runCatching { CoreBridge.engine.listTasks() }.getOrDefault(emptyList())
                 .any { it.state == DownloadTaskState.MUXING }
             if (pending) {

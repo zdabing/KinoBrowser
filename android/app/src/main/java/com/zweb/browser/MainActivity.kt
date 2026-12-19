@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.Rational
+import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -48,6 +49,7 @@ import com.zweb.browser.model.AppRoute
 import com.zweb.browser.model.DetectedMedia
 import com.zweb.browser.ui.AppUpdateBottomSheet
 import com.zweb.browser.ui.BookmarksHistoryScreen
+import com.zweb.browser.ui.BookshelfScreen
 import com.zweb.browser.ui.BrowserScreen
 import com.zweb.browser.ui.BrowserViewModel
 import com.zweb.browser.ui.CinemaPlayerScreen
@@ -378,6 +380,7 @@ class MainActivity : ComponentActivity() {
                                         tabCount = tabs.size,
                                         playlistGroups = playlistGroups,
                                         onPlayLocal = { path, title -> viewModel.playLocalFile(path, title) },
+                                        onPlayActiveDownload = { task -> viewModel.playActiveDownloadTask(task) },
                                         onPlayLocalUri = { videoUri, title, subPair ->
                                             viewModel.playLocalOrExternalVideoUri(
                                                 uri = videoUri,
@@ -423,6 +426,11 @@ class MainActivity : ComponentActivity() {
                                         onBack = { viewModel.navigateRoute(AppRoute.BROWSER) },
                                     )
 
+                                    AppRoute.BOOKSHELF -> BookshelfScreen(
+                                        viewModel = viewModel,
+                                        onBack = { viewModel.navigateRoute(AppRoute.BROWSER) },
+                                    )
+
                                     AppRoute.PLAYER -> Unit
                                 }
                             }
@@ -462,6 +470,9 @@ class MainActivity : ComponentActivity() {
                             val remotePushBusy by viewModel.remotePushBusy.collectAsState()
                             val probingResources by viewModel.probingResources.collectAsState()
                             latestDownloaderMedia?.let { media ->
+                                val useImmersiveDownloader = !isInPipMode &&
+                                    !isWebFullscreen &&
+                                    (isSeamlessFullscreen || (route == AppRoute.PLAYER && playerLandscape))
                                 DownloaderBottomSheet(
                                     primaryMedia = media,
                                     allSources = activeTab.detectedMedia,
@@ -470,6 +481,7 @@ class MainActivity : ComponentActivity() {
                                     remoteConfig = remoteConfig,
                                     remotePushBusy = remotePushBusy,
                                     probingResources = probingResources,
+                                    immersiveFullscreen = useImmersiveDownloader,
                                     onDismiss = {
                                         showDownloaderSheet = false
                                         viewModel.closeDownloaderSheet()
@@ -709,6 +721,26 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (viewModel.readerModeState.value.visible && viewModel.readerConfig.value.volumeKeyPaging) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        viewModel.emitReaderPageTurn(+1)
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_VOLUME_UP -> {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        viewModel.emitReaderPageTurn(-1)
+                    }
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onPictureInPictureModeChanged(

@@ -78,6 +78,198 @@ object CronetHttpClient {
         val finalUrl: String,
     )
 
+    data class GeneralHttpResponse(
+        val statusCode: Int,
+        val statusText: String,
+        val finalUrl: String,
+        val responseHeadersRaw: String,
+        val bodyBytes: ByteArray,
+        val contentType: String,
+        val errorMessage: String? = null,
+        val timedOut: Boolean = false,
+        val aborted: Boolean = false,
+    )
+
+    private val ALLOWED_GM_XHR_METHODS = setOf("GET", "POST", "PUT", "DELETE", "HEAD", "PATCH", "OPTIONS")
+
+    fun executeUserScriptRequest(
+        startUrl: String,
+        method: String,
+        headers: Map<String, String>,
+        bodyBytes: ByteArray?,
+        timeoutMs: Int,
+        maxBytes: Int = 4 * 1024 * 1024,
+        shouldAbort: () -> Boolean,
+        validateHopUrl: (String) -> String?,
+        cookieForUrl: (String) -> String,
+    ): GeneralHttpResponse {
+        val safeMethod = method.trim().uppercase().takeIf { it in ALLOWED_GM_XHR_METHODS } ?: "GET"
+        val effectiveBody = if (safeMethod == "GET" || safeMethod == "HEAD") null else bodyBytes
+        val safeTimeout = timeoutMs.coerceIn(1_000, 30_000)
+        val hasExplicitCookie = headers.keys.any { it.equals("Cookie", ignoreCase = true) }
+        var currentUrl = startUrl.trim()
+        val cronet = engine
+
+        repeat(6) {
+            if (shouldAbort()) {
+                return GeneralHttpResponse(0, "", currentUrl, "", ByteArray(0), "", errorMessage = "请求已取消", aborted = true)
+            }
+            val blockReason = validateHopUrl(currentUrl)
+            if (!blockReason.isNullOrBlank()) {
+                return GeneralHttpResponse(0, "", currentUrl, "", ByteArray(0), "", errorMessage = blockReason)
+            }
+            val hopHeaders = LinkedHashMap<String, String>(headers.size + 1).apply {
+                putAll(headers)
+                if (!hasExplicitCookie) {
+                    val ck = cookieForUrl(currentUrl)
+                    if (ck.isNotBlank() && !ck.contains('\r') && !ck.contains('\n')) {
+                        put("Cookie", ck)
+                    }
+                }
+            }
+            if (cronet != null) {
+                val res = executeSingleHop(
+                    cronet = cronet,
+                    url = currentUrl,
+                    method = safeMethod,
+                    headers = hopHeaders,
+                    bodyBytes = effectiveBody,
+                    timeoutMs = safeTimeout,
+                    readBody = safeMethod != "HEAD",
+                    maxBytes = maxBytes,
+                )
+                if (shouldAbort()) {
+                    return GeneralHttpResponse(0, "", currentUrl, "", ByteArray(0), "", errorMessage = "请求已取消", aborted = true)
+                }
+                val redir = res.redirectLocation
+                if (!redir.isNullOrBlank()) {
+                    val nextUrl = runCatching { URL(URL(currentUrl), redir).toString() }.getOrElse {
+                        return GeneralHttpResponse(0, "", currentUrl, "", ByteArray(0), "", errorMessage = "重定向地址无效")
+                    }
+                    currentUrl = nextUrl
+                    return@repeat
+                }
+                if (res.errorMessage != null) {
+                    val isTimeout = res.errorMessage.contains("超时", ignoreCase = true) ||
+                        res.errorMessage.contains("timeout", ignoreCase = true)
+                    return GeneralHttpResponse(
+                        statusCode = res.statusCode,
+                        statusText = "",
+                        finalUrl = currentUrl,
+                        responseHeadersRaw = formatHeadersRaw(res.headers),
+                        bodyBytes = ByteArray(0),
+                        contentType = firstHeaderIgnoreCase(res.headers, "Content-Type"),
+                        errorMessage = res.errorMessage,
+                        timedOut = isTimeout,
+                    )
+                }
+                return GeneralHttpResponse(
+                    statusCode = res.statusCode,
+                    statusText = httpReasonPhrase(res.statusCode),
+                    finalUrl = currentUrl,
+                    responseHeadersRaw = formatHeadersRaw(res.headers),
+                    bodyBytes = res.body,
+                    contentType = firstHeaderIgnoreCase(res.headers, "Content-Type"),
+                )
+            } else {
+                val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = safeMethod
+                    connectTimeout = safeTimeout.coerceAtMost(15_000)
+                    readTimeout = safeTimeout
+                    instanceFollowRedirects = false
+                    hopHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
+                    if (effectiveBody != null) {
+                        doOutput = true
+                    }
+                }
+                try {
+                    if (effectiveBody != null) {
+                        conn.outputStream.use { it.write(effectiveBody) }
+                    }
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val loc = conn.getHeaderField("Location")
+                            ?: return GeneralHttpResponse(code, "", currentUrl, "", ByteArray(0), "", errorMessage = "重定向缺少 Location")
+                        currentUrl = URL(URL(currentUrl), loc).toString()
+                        return@repeat
+                    }
+                    val rawHeaders = buildString {
+                        conn.headerFields.forEach { (k, vals) ->
+                            if (!k.isNullOrBlank()) {
+                                vals.forEach { v -> append(k).append(": ").append(v).append("\r\n") }
+                            }
+                        }
+                    }
+                    val body = if (safeMethod == "HEAD") {
+                        ByteArray(0)
+                    } else {
+                        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                        val out = ByteArrayOutputStream()
+                        if (stream != null) {
+                            stream.use { input ->
+                                val buf = ByteArray(16 * 1024)
+                                var total = 0
+                                while (true) {
+                                    if (shouldAbort()) {
+                                        return GeneralHttpResponse(0, "", currentUrl, "", ByteArray(0), "", errorMessage = "请求已取消", aborted = true)
+                                    }
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    if (total + n > maxBytes) {
+                                        return GeneralHttpResponse(code, "", currentUrl, rawHeaders, ByteArray(0), conn.contentType.orEmpty(), errorMessage = "响应体积超过限制 (${maxBytes / (1024 * 1024)} MB)")
+                                    }
+                                    total += n
+                                    out.write(buf, 0, n)
+                                }
+                            }
+                        }
+                        out.toByteArray()
+                    }
+                    return GeneralHttpResponse(
+                        statusCode = code,
+                        statusText = conn.responseMessage.orEmpty().ifBlank { httpReasonPhrase(code) },
+                        finalUrl = currentUrl,
+                        responseHeadersRaw = rawHeaders,
+                        bodyBytes = body,
+                        contentType = conn.contentType.orEmpty(),
+                    )
+                } catch (e: java.net.SocketTimeoutException) {
+                    return GeneralHttpResponse(0, "", currentUrl, "", ByteArray(0), "", errorMessage = "请求超时", timedOut = true)
+                } catch (e: Exception) {
+                    return GeneralHttpResponse(0, "", currentUrl, "", ByteArray(0), "", errorMessage = e.message ?: "请求失败")
+                } finally {
+                    conn.disconnect()
+                }
+            }
+        }
+        return GeneralHttpResponse(0, "", currentUrl, "", ByteArray(0), "", errorMessage = "重定向次数过多")
+    }
+
+    private fun formatHeadersRaw(headers: Map<String, List<String>>): String = buildString {
+        headers.forEach { (k, vals) ->
+            if (k.isNotBlank()) {
+                vals.forEach { v -> append(k).append(": ").append(v).append("\r\n") }
+            }
+        }
+    }
+
+    private fun httpReasonPhrase(code: Int): String = when (code) {
+        200 -> "OK"
+        201 -> "Created"
+        204 -> "No Content"
+        206 -> "Partial Content"
+        304 -> "Not Modified"
+        400 -> "Bad Request"
+        401 -> "Unauthorized"
+        403 -> "Forbidden"
+        404 -> "Not Found"
+        429 -> "Too Many Requests"
+        500 -> "Internal Server Error"
+        502 -> "Bad Gateway"
+        503 -> "Service Unavailable"
+        else -> ""
+    }
+
     private fun executeSingleHop(
         cronet: CronetEngine,
         url: String,

@@ -168,7 +168,7 @@ private fun lightKinoColors(accent: Color): KinoColors = KinoColors(
     errorSoft = Color(0x1ABA1A1A),
 )
 
-private fun darkKinoColors(accent: Color): KinoColors = KinoColors(
+internal fun darkKinoColors(accent: Color): KinoColors = KinoColors(
     isDark = true,
     background = Color(0xFF0E1116),
     surface = Color(0xFF0E1116),

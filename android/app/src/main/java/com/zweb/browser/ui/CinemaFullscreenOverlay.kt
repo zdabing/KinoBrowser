@@ -353,7 +353,13 @@ fun UnifiedCinemaFullscreenOverlay(
                     localToast = if (mins > 0) "睡眠定时：${mins}分钟" else "睡眠定时：关闭"
                 }
             },
-            onDownload = onDownload,
+            onDownload = onDownload?.let { cb ->
+                {
+                    panel = PlayerPanel.NONE
+                    chromeVisible = false
+                    cb()
+                }
+            },
             onBackgroundAudio = onBackgroundAudio,
             onScreenshot = onCaptureScreenshot,
             onCast = openCast,
@@ -795,7 +801,16 @@ fun UnifiedCinemaFullscreenOverlay(
                                         },
                                     )
                                     if (onDownload != null) {
-                                        HudIconButton(Icons.Rounded.Download, "离线下载", onDownload, iconSize = 21.dp)
+                                        HudIconButton(
+                                            Icons.Rounded.Download,
+                                            "离线下载",
+                                            {
+                                                panel = PlayerPanel.NONE
+                                                chromeVisible = false
+                                                onDownload()
+                                            },
+                                            iconSize = 21.dp,
+                                        )
                                     }
                                     if (onExitFullscreenToQueue != null) {
                                         HudIconButton(Icons.Rounded.FullscreenExit, "退出全屏", onExitFullscreenToQueue, iconSize = 23.dp)

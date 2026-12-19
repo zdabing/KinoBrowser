@@ -26,9 +26,11 @@ import com.zweb.browser.BuildConfig
 import com.zweb.browser.R
 import com.zweb.browser.bridge.CoreBridge
 import com.zweb.browser.browser.AdBlockFilter
+import com.zweb.browser.browser.BookshelfHelper
 import com.zweb.browser.browser.LocalTxtReaderEngine
 import com.zweb.browser.browser.MediaProbePipeline
 import com.zweb.browser.browser.MediaSniffRules
+import com.zweb.browser.browser.ReaderRuleEngine
 import com.zweb.browser.browser.SearchSuggestionClient
 import com.zweb.browser.browser.SnifferCallbacks
 import com.zweb.browser.browser.UserScriptEngine
@@ -42,6 +44,8 @@ import com.zweb.browser.model.AppRoute
 import com.zweb.browser.model.AppUpdateInfo
 import com.zweb.browser.model.AppUpdateUiState
 import com.zweb.browser.model.AspectRatioMode
+import com.zweb.browser.model.BookSourceType
+import com.zweb.browser.model.BookshelfItem
 import com.zweb.browser.model.BookmarkItem
 import com.zweb.browser.model.BrowserTab
 import com.zweb.browser.model.ClosedTabUndo
@@ -64,8 +68,13 @@ import com.zweb.browser.model.PendingUserScriptInstall
 import com.zweb.browser.model.PrivacyShieldConfig
 import com.zweb.browser.model.QualityOption
 import com.zweb.browser.model.ReaderChapterItem
+import com.zweb.browser.model.ReaderConfig
+import com.zweb.browser.model.ReaderFontStyle
 import com.zweb.browser.model.ReaderModeState
 import com.zweb.browser.model.ReaderOfferBanner
+import com.zweb.browser.model.ReaderPageMode
+import com.zweb.browser.model.ReaderReplaceRule
+import com.zweb.browser.model.ReaderSiteRule
 import com.zweb.browser.model.ReaderTheme
 import com.zweb.browser.model.RecentlyClosedTab
 import com.zweb.browser.model.RemoteDownloaderConfig
@@ -74,7 +83,10 @@ import com.zweb.browser.model.SubtitleOption
 import com.zweb.browser.model.SubtitleStyleConfig
 import com.zweb.browser.model.TranslateTargetLang
 import com.zweb.browser.model.UserScriptItem
+import com.zweb.browser.model.UserScriptLogEntry
+import com.zweb.browser.model.UserScriptMenuCommand
 import com.zweb.browser.model.WebContextMenuTarget
+import java.net.InetAddress
 import com.zweb.browser.model.WebPageError
 import com.zweb.browser.model.WebPermissionPrompt
 import com.zweb.browser.network.CronetHttpClient
@@ -94,6 +106,8 @@ import com.zweb.browser.ui.theme.AppAppearanceConfig
 import com.zweb.browser.ui.theme.AppColorPalette
 import com.zweb.browser.ui.theme.AppThemeMode
 import com.zweb.browser.update.AppUpdateManager
+import uniffi.zbrowser_core.DownloadTaskSnapshot
+import uniffi.zbrowser_core.DownloadTaskState
 import uniffi.zbrowser_core.FilterListSubscription
 import java.io.File
 import java.util.UUID
@@ -107,14 +121,20 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
+import kotlin.coroutines.resume
 
 private val Context.settingsDataStore by preferencesDataStore(name = "zbrowser_settings")
 
@@ -225,8 +245,37 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _readerTheme = MutableStateFlow(ReaderTheme.PAPER)
     val readerTheme: StateFlow<ReaderTheme> = _readerTheme.asStateFlow()
 
+    private val _readerConfig = MutableStateFlow(ReaderConfig())
+    val readerConfig: StateFlow<ReaderConfig> = _readerConfig.asStateFlow()
+
+    private val _readerPageTurnEvents = MutableSharedFlow<Int>(extraBufferCapacity = 4)
+    val readerPageTurnEvents: SharedFlow<Int> = _readerPageTurnEvents.asSharedFlow()
+
     private val _readerModeState = MutableStateFlow(ReaderModeState())
     val readerModeState: StateFlow<ReaderModeState> = _readerModeState.asStateFlow()
+
+    val readerSiteRules: StateFlow<List<ReaderSiteRule>> = repository.readerSiteRules
+    val readerReplaceRules: StateFlow<List<ReaderReplaceRule>> = repository.readerReplaceRules
+    val bookshelf: StateFlow<List<BookshelfItem>> = repository.bookshelf
+
+    private data class PreloadedChapterEntry(
+        val finalUrl: String,
+        val rawHtml: String,
+        val rawState: ReaderModeState,
+        val siteRuleSig: String,
+        val cachedAtMs: Long,
+    )
+
+    private val preloadLock = Any()
+    private val preloadCache = object : LinkedHashMap<String, PreloadedChapterEntry>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PreloadedChapterEntry>?): Boolean =
+            size > PRELOAD_CACHE_MAX_ENTRIES
+    }
+    private var preloadNextJob: Job? = null
+    @Volatile
+    private var rawReaderState: ReaderModeState? = null
+    @Volatile
+    private var currentPreloadedHtml: Pair<String, String>? = null
 
     private val _readerOffer = MutableStateFlow<ReaderOfferBanner?>(null)
     val readerOffer: StateFlow<ReaderOfferBanner?> = _readerOffer.asStateFlow()
@@ -321,6 +370,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _pendingUserScriptInstall = MutableStateFlow<PendingUserScriptInstall?>(null)
     val pendingUserScriptInstall: StateFlow<PendingUserScriptInstall?> = _pendingUserScriptInstall.asStateFlow()
 
+    private val _userScriptLogs = MutableStateFlow<List<UserScriptLogEntry>>(emptyList())
+    val userScriptLogs: StateFlow<List<UserScriptLogEntry>> = _userScriptLogs.asStateFlow()
+
+    private val tabMenuCommands = ConcurrentHashMap<String, List<UserScriptMenuCommand>>()
+    private val _activeUserScriptMenuCommands = MutableStateFlow<List<UserScriptMenuCommand>>(emptyList())
+    val activeUserScriptMenuCommands: StateFlow<List<UserScriptMenuCommand>> = _activeUserScriptMenuCommands.asStateFlow()
+
+    private val _cachedRequireUrls = MutableStateFlow<Set<String>>(emptySet())
+    val cachedRequireUrls: StateFlow<Set<String>> = _cachedRequireUrls.asStateFlow()
+
+    private var requireSyncJob: Job? = null
+
     private val _externalSchemePrompt = MutableStateFlow<ExternalSchemePrompt?>(null)
     val externalSchemePrompt: StateFlow<ExternalSchemePrompt?> = _externalSchemePrompt.asStateFlow()
 
@@ -378,6 +439,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val playerController = CinemaPlayerController(appContext, viewModelScope)
 
     private var currentProxySessionId: String? = null
+    private var activeDownloadPlaybackTaskId: String? = null
+    private var activeDownloadProxySessionId: String? = null
     private var currentProxySessionTabId: String? = null
     private val _currentSourceUrl = MutableStateFlow<String?>(null)
     /** Raw (un-proxied) URL of the source currently loaded in the native player. */
@@ -399,8 +462,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         ) {
             val targetTab = getTabById(tabId) ?: return
             val resolvedUrl = url.ifBlank { targetTab.url }
-            val resolvedTitle = title.ifBlank { targetTab.title }
             val hostChanged = AdBlockFilter.extractHost(resolvedUrl) != AdBlockFilter.extractHost(targetTab.url)
+            val cleanIncomingTitle = title.trim().takeUnless { BrowserRepository.isPlaceholderTitle(it) }.orEmpty()
+            val resolvedTitle = when {
+                resolvedUrl == "about:blank" -> if (targetTab.isIncognito) "无痕标签页" else "新标签页"
+                cleanIncomingTitle.isNotBlank() -> cleanIncomingTitle
+                !hostChanged && !BrowserRepository.isPlaceholderTitle(targetTab.title) -> targetTab.title
+                else -> BrowserRepository.fallbackTitleForUrl(resolvedUrl)
+            }
             if (currentTab().id == tabId && (resolvedUrl == "about:blank" || hostChanged)) {
                 _liveVideoState.value = ActivePageVideoState()
                 if (!_isWebFullscreen.value && !_isSeamlessFullscreen.value) _webVideoPortrait.value = false
@@ -834,12 +903,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 pendingReaderJob = viewModelScope.launch {
                     delay(260L)
                     if (pendingReaderTabId != tabId || currentTab().id != tabId) return@launch
-                    engineAdapter.extractReaderMode(tabId) { extracted ->
+                    val siteRule = ReaderRuleEngine.findMatchingSiteRule(repository.readerSiteRules.value, url)
+                    val siteRuleJson = ReaderRuleEngine.toExtractorRuleJson(siteRule)
+                    engineAdapter.extractReaderMode(tabId, siteRuleJson) { extracted ->
                         pendingReaderTabId = null
                         if (extracted.errorMessage != null || !extracted.visible) {
                             _readerModeState.update { it.copy(loading = false) }
                             _uiToast.value = extracted.errorMessage ?: "章节正文提取失败"
                         } else {
+                            currentPreloadedHtml = null
                             applyExtractedWebReaderState(extracted)
                         }
                     }
@@ -902,6 +974,38 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 canExpandParent = canExpandParent,
             )
         }
+
+        override fun onUserScriptLog(
+            scriptId: String,
+            scriptName: String,
+            level: String,
+            message: String,
+            pageUrl: String,
+        ) {
+            appendUserScriptLog(scriptId, scriptName, level, message, pageUrl)
+        }
+
+        override fun onUserScriptNotification(
+            scriptName: String,
+            title: String,
+            text: String,
+        ) {
+            _uiToast.value = "$title: $text".take(120)
+        }
+
+        override fun onUserScriptMenuCommandsChanged(
+            tabId: String,
+            commands: List<UserScriptMenuCommand>,
+        ) {
+            if (commands.isEmpty()) {
+                tabMenuCommands.remove(tabId)
+            } else {
+                tabMenuCommands[tabId] = commands
+            }
+            if (currentTab().id == tabId) {
+                _activeUserScriptMenuCommands.value = commands
+            }
+        }
     }
 
     private val engineAdapter: BrowserEngineAdapter = BrowserEngineFactory.create(
@@ -944,10 +1048,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             getter = { sid, key -> repository.getUserScriptValue(sid, key) },
             setter = { sid, key, valueJson -> repository.setUserScriptValue(sid, key, valueJson) },
             deleter = { sid, key -> repository.deleteUserScriptValue(sid, key) },
+            lister = { sid -> repository.listUserScriptKeys(sid) },
         )
         viewModelScope.launch {
             repository.userScripts.collect { scripts ->
                 engineAdapter.setUserScripts(scripts)
+                syncUserScriptRequires(scripts, forceRefresh = false)
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -1034,11 +1140,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 val pullToRefresh = prefs[KEY_PULL_TO_REFRESH] ?: true
                 val autoHide = prefs[KEY_AUTO_HIDE_TOOLBAR] ?: true
                 val searchSuggest = prefs[KEY_SEARCH_SUGGESTIONS] ?: true
-                val readerSize = (prefs[KEY_READER_FONT_SIZE] ?: 18f).coerceIn(14f, 26f)
+                val readerSize = (prefs[KEY_READER_FONT_SIZE] ?: 18f).coerceIn(14f, 28f)
                 val readerLH = (prefs[KEY_READER_LINE_HEIGHT] ?: 1.75f).coerceIn(1.35f, 2.2f)
                 val readerThemeVal = prefs[KEY_READER_THEME]?.let {
                     runCatching { ReaderTheme.valueOf(it) }.getOrNull()
                 } ?: ReaderTheme.PAPER
+                val readerParaSpacing = (prefs[KEY_READER_PARA_SPACING] ?: 14f).coerceIn(6f, 28f)
+                val readerHPadding = (prefs[KEY_READER_H_PADDING] ?: 20f).coerceIn(12f, 36f)
+                val readerIndent = prefs[KEY_READER_INDENT] ?: true
+                val readerBold = prefs[KEY_READER_BOLD] ?: false
+                val readerFontStyle = prefs[KEY_READER_FONT_STYLE]?.let {
+                    runCatching { ReaderFontStyle.valueOf(it) }.getOrNull()
+                } ?: ReaderFontStyle.SYSTEM
+                val readerPageMode = prefs[KEY_READER_PAGE_MODE]?.let {
+                    runCatching { ReaderPageMode.valueOf(it) }.getOrNull()
+                } ?: ReaderPageMode.SCROLL
+                val readerVolPaging = prefs[KEY_READER_VOL_PAGING] ?: true
+                val readerKeepScreenOn = prefs[KEY_READER_KEEP_SCREEN_ON] ?: true
+                val readerFollowSysBright = prefs[KEY_READER_FOLLOW_SYS_BRIGHTNESS] ?: true
+                val readerCustomBright = (prefs[KEY_READER_CUSTOM_BRIGHTNESS] ?: 0.5f).coerceIn(0.05f, 1.0f)
+                val readerAutoScrollSpeed = (prefs[KEY_READER_AUTO_SCROLL_SPEED] ?: 65f).coerceIn(25f, 180f)
+                val readerAutoNextChapter = prefs[KEY_READER_AUTO_NEXT_CHAPTER] ?: true
+                val readerPreloadNext = prefs[KEY_READER_PRELOAD_NEXT] ?: true
                 val longSpeed = prefs[KEY_LONG_PRESS_SPEED] ?: 2.0f
                 val mediaPanel = prefs[KEY_ENABLE_MEDIA_PANEL] ?: true
                 val mediaPos = prefs[KEY_MEDIA_PANEL_POS]?.let { runCatching { MediaPanelPosition.valueOf(it) }.getOrNull() }
@@ -1077,6 +1200,24 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 _readerFontSizeSp.value = readerSize
                 _readerLineHeight.value = readerLH
                 _readerTheme.value = readerThemeVal
+                _readerConfig.value = ReaderConfig(
+                    fontSizeSp = readerSize,
+                    lineHeightRatio = readerLH,
+                    paragraphSpacingDp = readerParaSpacing,
+                    horizontalPaddingDp = readerHPadding,
+                    firstLineIndent = readerIndent,
+                    boldText = readerBold,
+                    fontStyle = readerFontStyle,
+                    theme = readerThemeVal,
+                    pageMode = readerPageMode,
+                    volumeKeyPaging = readerVolPaging,
+                    keepScreenOn = readerKeepScreenOn,
+                    followSystemBrightness = readerFollowSysBright,
+                    customBrightness = readerCustomBright,
+                    autoScrollSpeedPxPerSec = readerAutoScrollSpeed,
+                    autoNextChapter = readerAutoNextChapter,
+                    preloadNextChapter = readerPreloadNext,
+                )
                 _longPressSpeed.value = longSpeed
                 _enableMediaPanel.value = mediaPanel
                 _mediaPanelPosition.value = mediaPos
@@ -1673,27 +1814,62 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun setReaderFontSize(sizeSp: Float) {
-        val clamped = sizeSp.coerceIn(14f, 26f)
-        _readerFontSizeSp.value = clamped
+    fun updateReaderConfig(transform: (ReaderConfig) -> ReaderConfig) {
+        val raw = transform(_readerConfig.value)
+        val next = raw.copy(
+            fontSizeSp = raw.fontSizeSp.coerceIn(14f, 28f),
+            lineHeightRatio = raw.lineHeightRatio.coerceIn(1.35f, 2.2f),
+            paragraphSpacingDp = raw.paragraphSpacingDp.coerceIn(6f, 28f),
+            horizontalPaddingDp = raw.horizontalPaddingDp.coerceIn(12f, 36f),
+            customBrightness = raw.customBrightness.coerceIn(0.05f, 1.0f),
+            autoScrollSpeedPxPerSec = raw.autoScrollSpeedPxPerSec.coerceIn(25f, 180f),
+        )
+        _readerConfig.value = next
+        _readerFontSizeSp.value = next.fontSizeSp
+        _readerLineHeight.value = next.lineHeightRatio
+        _readerTheme.value = next.theme
         viewModelScope.launch {
-            appContext.settingsDataStore.edit { it[KEY_READER_FONT_SIZE] = clamped }
+            appContext.settingsDataStore.edit {
+                it[KEY_READER_FONT_SIZE] = next.fontSizeSp
+                it[KEY_READER_LINE_HEIGHT] = next.lineHeightRatio
+                it[KEY_READER_THEME] = next.theme.name
+                it[KEY_READER_PARA_SPACING] = next.paragraphSpacingDp
+                it[KEY_READER_H_PADDING] = next.horizontalPaddingDp
+                it[KEY_READER_INDENT] = next.firstLineIndent
+                it[KEY_READER_BOLD] = next.boldText
+                it[KEY_READER_FONT_STYLE] = next.fontStyle.name
+                it[KEY_READER_PAGE_MODE] = next.pageMode.name
+                it[KEY_READER_VOL_PAGING] = next.volumeKeyPaging
+                it[KEY_READER_KEEP_SCREEN_ON] = next.keepScreenOn
+                it[KEY_READER_FOLLOW_SYS_BRIGHTNESS] = next.followSystemBrightness
+                it[KEY_READER_CUSTOM_BRIGHTNESS] = next.customBrightness
+                it[KEY_READER_AUTO_SCROLL_SPEED] = next.autoScrollSpeedPxPerSec
+                it[KEY_READER_AUTO_NEXT_CHAPTER] = next.autoNextChapter
+                it[KEY_READER_PRELOAD_NEXT] = next.preloadNextChapter
+            }
         }
+        if (next.preloadNextChapter) {
+            rawReaderState?.let { if (it.visible && !it.isLocalTxt) schedulePreloadNextChapter(it) }
+        } else {
+            preloadNextJob?.cancel()
+            _readerModeState.update { it.copy(isPreloadingNext = false) }
+        }
+    }
+
+    fun emitReaderPageTurn(delta: Int) {
+        _readerPageTurnEvents.tryEmit(delta)
+    }
+
+    fun setReaderFontSize(sizeSp: Float) {
+        updateReaderConfig { it.copy(fontSizeSp = sizeSp) }
     }
 
     fun setReaderLineHeight(ratio: Float) {
-        val clamped = ratio.coerceIn(1.35f, 2.2f)
-        _readerLineHeight.value = clamped
-        viewModelScope.launch {
-            appContext.settingsDataStore.edit { it[KEY_READER_LINE_HEIGHT] = clamped }
-        }
+        updateReaderConfig { it.copy(lineHeightRatio = ratio) }
     }
 
     fun setReaderTheme(theme: ReaderTheme) {
-        _readerTheme.value = theme
-        viewModelScope.launch {
-            appContext.settingsDataStore.edit { it[KEY_READER_THEME] = theme.name }
-        }
+        updateReaderConfig { it.copy(theme = theme) }
     }
 
     fun setLongPressSpeed(speed: Float) {
@@ -1904,6 +2080,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         activeTxtBook = null
         pendingReaderTabId = null
         pendingReaderJob?.cancel()
+        preloadNextJob?.cancel()
+        rawReaderState = null
+        currentPreloadedHtml = null
         _readerOffer.value = null
         _readerModeState.value = ReaderModeState()
         if (_elementPickerState.value.active) {
@@ -1965,6 +2144,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         activeTxtBook = null
         pendingReaderTabId = null
         pendingReaderJob?.cancel()
+        preloadNextJob?.cancel()
+        rawReaderState = null
+        currentPreloadedHtml = null
         _readerOffer.value = null
         _readerModeState.value = ReaderModeState()
         if (_elementPickerState.value.active) {
@@ -1993,6 +2175,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         TabThumbnailStore.remove(tab.id)
         _findInPageState.value = FindInPageState()
         activeTxtBook = null
+        pendingReaderTabId = null
+        pendingReaderJob?.cancel()
+        preloadNextJob?.cancel()
+        rawReaderState = null
+        currentPreloadedHtml = null
         _readerModeState.value = ReaderModeState()
         if (_elementPickerState.value.active) {
             _elementPickerState.value = ElementPickerState()
@@ -2237,6 +2424,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _readerOffer.value = null
             pendingReaderTabId = null
             pendingReaderJob?.cancel()
+            preloadNextJob?.cancel()
+            rawReaderState = null
+            currentPreloadedHtml = null
             activeTxtBook = null
             _activeTabIndex.value = index
             val nextTab = _tabs.value[index]
@@ -2252,6 +2442,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 engineAdapter.loadUrl(nextTab.id, nextTab.url)
             }
             refreshActiveTabDesktopMode()
+            _activeUserScriptMenuCommands.value = tabMenuCommands[nextTab.id].orEmpty()
             _route.value = AppRoute.BROWSER
             repository.saveTabSession(_tabs.value, _activeTabIndex.value)
         }
@@ -2287,6 +2478,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         refreshActiveTabDesktopMode()
         TabThumbnailStore.remove(removed.id)
+        tabMenuCommands.remove(removed.id)
+        _activeUserScriptMenuCommands.value = tabMenuCommands[nextTab.id].orEmpty()
         _committedTabIds.update { it - removed.id }
         if (!removed.isIncognito && removed.url != "about:blank") {
             repository.recordRecentlyClosed(removed.title, removed.url)
@@ -2367,6 +2560,151 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun resolvePreloadEntry(url: String): PreloadedChapterEntry? {
+        val key = WebTocParser.normalizeChapterUrl(url)
+        if (key.isEmpty()) return null
+        val expectedSig = ReaderRuleEngine.ruleSignature(
+            ReaderRuleEngine.findMatchingSiteRule(repository.readerSiteRules.value, url),
+        )
+        val now = System.currentTimeMillis()
+        return synchronized(preloadLock) {
+            val entry = preloadCache[key] ?: return@synchronized null
+            if (now - entry.cachedAtMs > PRELOAD_CACHE_TTL_MS || entry.siteRuleSig != expectedSig) {
+                preloadCache.remove(key)
+                null
+            } else {
+                entry
+            }
+        }
+    }
+
+    private fun resolveNextChapterUrl(state: ReaderModeState): String =
+        state.nextUrl.ifBlank {
+            state.chapters.getOrNull(state.currentChapterIndex + 1)?.url.orEmpty()
+        }.trim()
+
+    private fun applyPurificationAndPublish(
+        raw: ReaderModeState,
+        preserveScroll: Boolean = false,
+    ) {
+        rawReaderState = raw
+        val purified = ReaderRuleEngine.purifyArticle(
+            title = raw.title,
+            blocks = raw.blocks,
+            sourceUrl = raw.sourceUrl,
+            rules = repository.readerReplaceRules.value,
+        )
+        if (purified.fellBackToRaw && !preserveScroll) {
+            _uiToast.value = "净化规则移除了全部正文，已自动恢复原文"
+        }
+        val nextUrl = if (!raw.isLocalTxt) resolveNextChapterUrl(raw) else ""
+        val preloadedHit = nextUrl.isNotBlank() && resolvePreloadEntry(nextUrl) != null
+        val prevScrollNonce = _readerModeState.value.scrollNonce
+        val published = raw.copy(
+            title = purified.title,
+            blocks = purified.blocks,
+            purifiedHitCount = purified.hitCount,
+            nextPreloaded = preloadedHit,
+            isPreloadingNext = if (preloadedHit) false else raw.isPreloadingNext,
+            scrollNonce = if (preserveScroll) prevScrollNonce else prevScrollNonce + 1,
+        )
+        _readerModeState.value = published
+        if (!raw.isLocalTxt && raw.visible && _readerConfig.value.preloadNextChapter) {
+            schedulePreloadNextChapter(raw)
+        }
+    }
+
+    private fun schedulePreloadNextChapter(current: ReaderModeState) {
+        if (current.isLocalTxt || !current.visible) return
+        val tab = currentTab()
+        val nextUrl = resolveNextChapterUrl(current)
+        if (!ReaderRuleEngine.shouldPreloadNextChapter(current.sourceUrl, nextUrl, tab.isIncognito)) {
+            return
+        }
+        val cacheKey = WebTocParser.normalizeChapterUrl(nextUrl)
+        if (resolvePreloadEntry(nextUrl) != null) {
+            _readerModeState.update { st ->
+                if (!st.isLocalTxt && st.sourceUrl == current.sourceUrl) {
+                    st.copy(nextPreloaded = true, isPreloadingNext = false)
+                } else st
+            }
+            return
+        }
+        preloadNextJob?.cancel()
+        val expectedSourceUrl = current.sourceUrl
+        val tabId = tab.id
+        preloadNextJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(350L)
+            if (!_readerConfig.value.preloadNextChapter) return@launch
+            val live = rawReaderState ?: return@launch
+            if (!live.visible || live.isLocalTxt || live.sourceUrl != expectedSourceUrl) return@launch
+            withContext(Dispatchers.Main) {
+                _readerModeState.update { st ->
+                    if (!st.isLocalTxt && st.sourceUrl == expectedSourceUrl) st.copy(isPreloadingNext = true) else st
+                }
+            }
+            val parsedEntry = runCatching {
+                CronetHttpClient.init(appContext)
+                val (cookie, ua) = engineAdapter.getReaderFetchContext(tabId, nextUrl)
+                val fetched = CronetHttpClient.fetchBytesWithFinalUrl(
+                    startUrl = nextUrl,
+                    referer = expectedSourceUrl,
+                    userAgent = ua.ifBlank {
+                        "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36"
+                    },
+                    cookie = cookie,
+                    timeoutMs = 8_000,
+                    maxBytes = 1_500_000,
+                )
+                if (fetched.bytes.isEmpty()) return@runCatching null
+                val finalUrl = fetched.finalUrl.ifBlank { nextUrl }
+                if (WebTocParser.normalizeChapterUrl(finalUrl) == WebTocParser.normalizeChapterUrl(expectedSourceUrl)) {
+                    return@runCatching null
+                }
+                val (html, _) = LocalTxtReaderEngine.decodeText(fetched.bytes)
+                if (html.isBlank()) return@runCatching null
+                val matchedRule = ReaderRuleEngine.findMatchingSiteRule(repository.readerSiteRules.value, finalUrl)
+                val ruleJson = ReaderRuleEngine.toExtractorRuleJson(matchedRule)
+                val ruleSig = ReaderRuleEngine.ruleSignature(matchedRule)
+                val extracted = suspendCancellableCoroutine { cont ->
+                    engineAdapter.parseReaderHtml(tabId, html, finalUrl, ruleJson) { res ->
+                        if (cont.isActive) cont.resume(res)
+                    }
+                }
+                if (!extracted.visible || extracted.errorMessage != null || extracted.blocks.isEmpty()) {
+                    return@runCatching null
+                }
+                PreloadedChapterEntry(
+                    finalUrl = finalUrl,
+                    rawHtml = html,
+                    rawState = extracted,
+                    siteRuleSig = ruleSig,
+                    cachedAtMs = System.currentTimeMillis(),
+                )
+            }.getOrNull()
+
+            if (parsedEntry != null) {
+                synchronized(preloadLock) {
+                    preloadCache[cacheKey] = parsedEntry
+                    val finalKey = WebTocParser.normalizeChapterUrl(parsedEntry.finalUrl)
+                    if (finalKey.isNotEmpty() && finalKey != cacheKey) {
+                        preloadCache[finalKey] = parsedEntry
+                    }
+                }
+            }
+            withContext(Dispatchers.Main) {
+                _readerModeState.update { st ->
+                    if (!st.isLocalTxt && st.sourceUrl == expectedSourceUrl) {
+                        st.copy(
+                            nextPreloaded = parsedEntry != null,
+                            isPreloadingNext = false,
+                        )
+                    } else st
+                }
+            }
+        }
+    }
+
     private fun applyExtractedWebReaderState(extracted: ReaderModeState) {
         val cachedMatches = cachedWebTocChapters.isNotEmpty() && (
             (extracted.tocUrl.isNotBlank() && extracted.tocUrl == cachedWebTocUrl) ||
@@ -2383,13 +2721,63 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             0
         }
         val finalTocUrl = extracted.tocUrl.ifBlank { if (cachedMatches) cachedWebTocUrl else "" }
-        _readerModeState.value = extracted.copy(
-            chapters = finalChapters,
-            currentChapterIndex = finalChapterIndex,
+        val matchedBook = BookshelfHelper.findMatchingWebBook(
+            shelf = repository.bookshelf.value,
             tocUrl = finalTocUrl,
-            initialScrollBlockIndex = 0,
-            scrollNonce = _readerModeState.value.scrollNonce + 1,
+            chapterUrl = extracted.sourceUrl,
         )
+        if (matchedBook != null) {
+            repository.updateBookshelfProgress(
+                bookKey = matchedBook.bookKey,
+                chapterIndex = finalChapterIndex,
+                chapterTitle = extracted.title,
+                blockIndex = 0,
+                totalChapters = finalChapters.size,
+                webChapterUrl = extracted.sourceUrl,
+                webTocUrl = finalTocUrl,
+            )
+        }
+        applyPurificationAndPublish(
+            raw = extracted.copy(
+                chapters = finalChapters,
+                currentChapterIndex = finalChapterIndex,
+                tocUrl = finalTocUrl,
+                initialScrollBlockIndex = 0,
+                loading = false,
+            ),
+            preserveScroll = false,
+        )
+    }
+
+    private fun reextractCurrentReaderChapter() {
+        val cur = rawReaderState ?: return
+        if (!cur.visible || cur.isLocalTxt) return
+        val tab = currentTab()
+        val matchedRule = ReaderRuleEngine.findMatchingSiteRule(repository.readerSiteRules.value, cur.sourceUrl)
+        val ruleJson = ReaderRuleEngine.toExtractorRuleJson(matchedRule)
+        val preloaded = currentPreloadedHtml
+        _readerModeState.update { it.copy(loading = true) }
+        if (preloaded != null &&
+            WebTocParser.normalizeChapterUrl(preloaded.first) == WebTocParser.normalizeChapterUrl(cur.sourceUrl)
+        ) {
+            engineAdapter.parseReaderHtml(tab.id, preloaded.second, preloaded.first, ruleJson) { extracted ->
+                if (extracted.errorMessage != null || !extracted.visible) {
+                    _readerModeState.update { it.copy(loading = false) }
+                    _uiToast.value = extracted.errorMessage ?: "规则重新提取失败，请检查选择器"
+                } else {
+                    applyExtractedWebReaderState(extracted)
+                }
+            }
+        } else {
+            engineAdapter.extractReaderMode(tab.id, ruleJson) { extracted ->
+                if (extracted.errorMessage != null || !extracted.visible) {
+                    _readerModeState.update { it.copy(loading = false) }
+                    _uiToast.value = extracted.errorMessage ?: "规则重新提取失败，请检查选择器"
+                } else {
+                    applyExtractedWebReaderState(extracted)
+                }
+            }
+        }
     }
 
     fun openReaderMode() {
@@ -2399,11 +2787,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         activeTxtBook = null
+        currentPreloadedHtml = null
         pendingReaderTabId = null
         pendingReaderJob?.cancel()
+        preloadNextJob?.cancel()
         _readerOffer.value = null
         _readerModeState.value = ReaderModeState(visible = false, loading = true)
-        engineAdapter.extractReaderMode(tab.id) { state ->
+        val siteRule = ReaderRuleEngine.findMatchingSiteRule(repository.readerSiteRules.value, tab.url)
+        val siteRuleJson = ReaderRuleEngine.toExtractorRuleJson(siteRule)
+        engineAdapter.extractReaderMode(tab.id, siteRuleJson) { state ->
             if (state.errorMessage != null) {
                 _readerModeState.value = ReaderModeState()
                 _uiToast.value = state.errorMessage
@@ -2414,11 +2806,22 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun closeReaderMode() {
+        val cur = _readerModeState.value
+        val tab = currentTab()
         readerChapterSeq.incrementAndGet()
         activeTxtBook = null
         pendingReaderTabId = null
         pendingReaderJob?.cancel()
+        preloadNextJob?.cancel()
+        rawReaderState = null
+        currentPreloadedHtml = null
         _readerModeState.value = ReaderModeState()
+        if (cur.visible && !cur.isLocalTxt &&
+            cur.sourceUrl.startsWith("http", ignoreCase = true) &&
+            WebTocParser.normalizeChapterUrl(cur.sourceUrl) != WebTocParser.normalizeChapterUrl(tab.url)
+        ) {
+            engineAdapter.loadUrl(tab.id, cur.sourceUrl)
+        }
     }
 
     fun navigateReaderWebUrl(targetUrl: String) {
@@ -2427,9 +2830,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         val tab = currentTab()
+        val cached = resolvePreloadEntry(clean)
+        if (cached != null) {
+            pendingReaderTabId = null
+            pendingReaderJob?.cancel()
+            preloadNextJob?.cancel()
+            currentPreloadedHtml = cached.finalUrl to cached.rawHtml
+            if (!tab.isIncognito) {
+                repository.recordHistory(cached.rawState.title, cached.finalUrl, false)
+            }
+            applyExtractedWebReaderState(cached.rawState)
+            return
+        }
+        currentPreloadedHtml = null
         pendingReaderTabId = tab.id
         pendingReaderJob?.cancel()
-        _readerModeState.update { it.copy(loading = true) }
+        preloadNextJob?.cancel()
+        _readerModeState.update { it.copy(loading = true, nextPreloaded = false, isPreloadingNext = false) }
         engineAdapter.loadUrl(tab.id, clean)
         pendingReaderJob = viewModelScope.launch {
             delay(10_000L)
@@ -2439,6 +2856,44 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 _uiToast.value = "章节加载超时，请重试"
             }
         }
+    }
+
+    fun upsertReaderReplaceRule(rule: ReaderReplaceRule) {
+        repository.upsertReaderReplaceRule(rule)
+        rawReaderState?.let { if (it.visible) applyPurificationAndPublish(it, preserveScroll = true) }
+    }
+
+    fun toggleReaderReplaceRule(id: String, enabled: Boolean) {
+        repository.toggleReaderReplaceRule(id, enabled)
+        rawReaderState?.let { if (it.visible) applyPurificationAndPublish(it, preserveScroll = true) }
+    }
+
+    fun deleteReaderReplaceRule(id: String) {
+        repository.deleteReaderReplaceRule(id)
+        rawReaderState?.let { if (it.visible) applyPurificationAndPublish(it, preserveScroll = true) }
+    }
+
+    fun resetBuiltInReplaceRules() {
+        repository.resetBuiltInReplaceRules()
+        rawReaderState?.let { if (it.visible) applyPurificationAndPublish(it, preserveScroll = true) }
+    }
+
+    fun upsertReaderSiteRule(rule: ReaderSiteRule) {
+        repository.upsertReaderSiteRule(rule)
+        synchronized(preloadLock) { preloadCache.clear() }
+        reextractCurrentReaderChapter()
+    }
+
+    fun toggleReaderSiteRule(id: String, enabled: Boolean) {
+        repository.toggleReaderSiteRule(id, enabled)
+        synchronized(preloadLock) { preloadCache.clear() }
+        reextractCurrentReaderChapter()
+    }
+
+    fun deleteReaderSiteRule(id: String) {
+        repository.deleteReaderSiteRule(id)
+        synchronized(preloadLock) { preloadCache.clear() }
+        reextractCurrentReaderChapter()
     }
 
     fun loadWebReaderToc() {
@@ -2581,25 +3036,52 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val blocks = LocalTxtReaderEngine.buildBlocksForChapter(book, chapterIdx)
         val chapterItems = book.chapters.map { ReaderChapterItem(index = it.index, title = it.title) }
         val activeChapterTitle = chapterItems.getOrNull(chapterIdx)?.title ?: book.title
+        val existingShelf = repository.bookshelf.value.firstOrNull { it.bookKey == book.bookKey }
+        val shelfId = existingShelf?.id ?: UUID.randomUUID().toString()
+        val persistedPath = existingShelf?.localFilePath
+            ?.takeIf { it.isNotBlank() && File(it).isFile }
+            ?: runCatching { repository.writeBookshelfTxtFile(shelfId, bytes) }.getOrDefault("")
+        repository.upsertBookshelfItem(
+            BookshelfItem(
+                id = shelfId,
+                bookKey = book.bookKey,
+                title = existingShelf?.title?.ifBlank { book.title } ?: book.title,
+                sourceType = BookSourceType.LOCAL_TXT,
+                localFilePath = persistedPath,
+                charsetName = book.charsetName,
+                fileSizeBytes = bytes.size.toLong(),
+                totalChapters = book.chapters.size,
+                currentChapterIndex = chapterIdx,
+                currentChapterTitle = activeChapterTitle,
+                currentBlockIndex = savedBlockIdx,
+                pinned = existingShelf?.pinned ?: false,
+                addedAtMs = existingShelf?.addedAtMs ?: System.currentTimeMillis(),
+                lastReadAtMs = System.currentTimeMillis(),
+            ),
+        )
         readerChapterSeq.incrementAndGet()
+        preloadNextJob?.cancel()
+        currentPreloadedHtml = null
         activeTxtBook = book
         _route.value = AppRoute.BROWSER
-        _readerModeState.value = ReaderModeState(
-            visible = true,
-            loading = false,
-            title = book.title,
-            byline = activeChapterTitle,
-            siteName = "本地 TXT · ${book.charsetName}",
-            sourceUrl = book.bookKey,
-            blocks = blocks,
-            errorMessage = null,
-            isLocalTxt = true,
-            bookKey = book.bookKey,
-            charsetName = book.charsetName,
-            chapters = chapterItems,
-            currentChapterIndex = chapterIdx,
-            initialScrollBlockIndex = savedBlockIdx,
-            scrollNonce = _readerModeState.value.scrollNonce + 1,
+        applyPurificationAndPublish(
+            raw = ReaderModeState(
+                visible = true,
+                loading = false,
+                title = book.title,
+                byline = activeChapterTitle,
+                siteName = "本地 TXT · ${book.charsetName}",
+                sourceUrl = book.bookKey,
+                blocks = blocks,
+                errorMessage = null,
+                isLocalTxt = true,
+                bookKey = book.bookKey,
+                charsetName = book.charsetName,
+                chapters = chapterItems,
+                currentChapterIndex = chapterIdx,
+                initialScrollBlockIndex = savedBlockIdx,
+            ),
+            preserveScroll = false,
         )
     }
 
@@ -2613,16 +3095,25 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 LocalTxtReaderEngine.buildBlocksForChapter(book, clamped)
             }
             if (readerChapterSeq.get() != seq || activeTxtBook !== book) return@launch
-            val cur = _readerModeState.value
+            val cur = rawReaderState ?: _readerModeState.value
             val chapterTitle = book.chapters.getOrNull(clamped)?.title ?: book.title
-            _readerModeState.value = cur.copy(
-                byline = chapterTitle,
-                blocks = blocks,
-                currentChapterIndex = clamped,
-                initialScrollBlockIndex = safeTarget,
-                scrollNonce = cur.scrollNonce + 1,
+            applyPurificationAndPublish(
+                raw = cur.copy(
+                    byline = chapterTitle,
+                    blocks = blocks,
+                    currentChapterIndex = clamped,
+                    initialScrollBlockIndex = safeTarget,
+                ),
+                preserveScroll = false,
             )
             repository.saveTxtProgress(book.bookKey, clamped, safeTarget)
+            repository.updateBookshelfProgress(
+                bookKey = book.bookKey,
+                chapterIndex = clamped,
+                chapterTitle = chapterTitle,
+                blockIndex = safeTarget,
+                totalChapters = book.chapters.size,
+            )
         }
     }
 
@@ -2630,6 +3121,114 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val cur = _readerModeState.value
         if (!cur.isLocalTxt || cur.bookKey.isBlank()) return
         repository.saveTxtProgress(cur.bookKey, cur.currentChapterIndex, firstVisibleItemIndex)
+        repository.updateBookshelfProgress(
+            bookKey = cur.bookKey,
+            chapterIndex = cur.currentChapterIndex,
+            chapterTitle = cur.byline,
+            blockIndex = firstVisibleItemIndex,
+            totalChapters = cur.chapters.size,
+        )
+    }
+
+    fun toggleCurrentWebReaderBookshelf(): Boolean {
+        val cur = _readerModeState.value
+        if (!cur.visible || cur.isLocalTxt || !cur.sourceUrl.startsWith("http", ignoreCase = true)) {
+            return false
+        }
+        val existing = BookshelfHelper.findMatchingWebBook(
+            shelf = repository.bookshelf.value,
+            tocUrl = cur.tocUrl,
+            chapterUrl = cur.sourceUrl,
+        )
+        return if (existing != null) {
+            repository.deleteBookshelfItem(existing.id)
+            _uiToast.value = "已从书架移除"
+            false
+        } else {
+            val bookKey = BookshelfHelper.computeWebBookKey(cur.tocUrl, cur.sourceUrl)
+            val fallbackTitle = cur.siteName.takeIf { it.isNotBlank() }?.let { "${cur.title.take(20)} ($it)" }
+                ?: cur.title
+            repository.upsertBookshelfItem(
+                BookshelfItem(
+                    id = UUID.randomUUID().toString(),
+                    bookKey = bookKey,
+                    title = cur.title.ifBlank { fallbackTitle },
+                    sourceType = BookSourceType.WEB_NOVEL,
+                    totalChapters = cur.chapters.size,
+                    currentChapterIndex = cur.currentChapterIndex,
+                    currentChapterTitle = cur.title,
+                    webChapterUrl = cur.sourceUrl,
+                    webTocUrl = cur.tocUrl,
+                    siteName = cur.siteName,
+                    lastReadAtMs = System.currentTimeMillis(),
+                ),
+            )
+            _uiToast.value = "已加入书架"
+            true
+        }
+    }
+
+    fun openBookshelfItem(item: BookshelfItem) {
+        if (item.sourceType == BookSourceType.LOCAL_TXT) {
+            val file = File(item.localFilePath)
+            if (item.localFilePath.isBlank() || !file.isFile) {
+                _uiToast.value = "本地书籍文件已丢失，请重新导入"
+                return
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                val bytes = runCatching { file.readBytes() }.getOrElse {
+                    _uiToast.value = "书籍读取失败：${it.message ?: "未知错误"}"
+                    return@launch
+                }
+                openParsedTxtBytes(
+                    bookKey = item.bookKey,
+                    rawName = item.title,
+                    bytes = bytes,
+                )
+            }
+        } else {
+            val targetUrl = item.webChapterUrl.ifBlank { item.webTocUrl }.trim()
+            if (!targetUrl.startsWith("http", ignoreCase = true)) {
+                _uiToast.value = "网页地址无效"
+                return
+            }
+            val tab = currentTab()
+            _route.value = AppRoute.BROWSER
+            activeTxtBook = null
+            currentPreloadedHtml = null
+            pendingReaderJob?.cancel()
+            preloadNextJob?.cancel()
+            pendingReaderTabId = tab.id
+            _readerModeState.value = ReaderModeState(
+                visible = true,
+                loading = true,
+                title = item.title,
+                siteName = item.siteName,
+                sourceUrl = targetUrl,
+                tocUrl = item.webTocUrl,
+            )
+            engineAdapter.loadUrl(tab.id, targetUrl)
+            pendingReaderJob = viewModelScope.launch {
+                delay(10_000L)
+                if (pendingReaderTabId == tab.id) {
+                    pendingReaderTabId = null
+                    _readerModeState.update { it.copy(loading = false) }
+                    _uiToast.value = "章节加载超时，请重试"
+                }
+            }
+        }
+    }
+
+    fun toggleBookshelfPin(id: String) {
+        repository.toggleBookshelfPin(id)
+    }
+
+    fun renameBookshelfItem(id: String, newTitle: String) {
+        repository.renameBookshelfItem(id, newTitle)
+    }
+
+    fun deleteBookshelfItem(id: String) {
+        repository.deleteBookshelfItem(id)
     }
 
     suspend fun searchInReader(query: String): List<LocalTxtReaderEngine.ReaderSearchMatch> {
@@ -2737,6 +3336,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             code = trimmed,
             sourceUrl = effectiveSourceUrl,
             updatedAtMs = System.currentTimeMillis(),
+            grants = meta.grants,
+            connects = meta.connects,
+            requires = meta.requires,
         )
         repository.saveUserScript(item)
         item
@@ -2900,6 +3502,130 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun deleteUserScript(id: String) {
         repository.deleteUserScript(id)
+    }
+
+    private fun appendUserScriptLog(
+        scriptId: String,
+        scriptName: String,
+        level: String,
+        message: String,
+        pageUrl: String,
+    ) {
+        val entry = UserScriptLogEntry(
+            id = UUID.randomUUID().toString(),
+            scriptId = scriptId,
+            scriptName = scriptName,
+            level = level,
+            message = message,
+            pageUrl = pageUrl,
+        )
+        _userScriptLogs.update { cur -> (listOf(entry) + cur).take(100) }
+    }
+
+    fun clearUserScriptLogs() {
+        _userScriptLogs.value = emptyList()
+    }
+
+    fun invokeUserScriptMenuCommand(scriptId: String, commandId: String) {
+        val tabId = currentTab().id
+        engineAdapter.invokeUserScriptMenuCommand(tabId, scriptId, commandId)
+        _route.value = AppRoute.BROWSER
+    }
+
+    fun refreshUserScriptRequires() {
+        syncUserScriptRequires(repository.userScripts.value, forceRefresh = true)
+    }
+
+    private fun syncUserScriptRequires(scripts: List<UserScriptItem>, forceRefresh: Boolean) {
+        requireSyncJob?.cancel()
+        requireSyncJob = viewModelScope.launch(Dispatchers.IO) {
+            val urlOwners = LinkedHashMap<String, UserScriptItem>()
+            for (item in scripts) {
+                val effRequires = item.requires.ifEmpty { UserScriptEngine.parseMetadata(item.code, item.name).requires }
+                for (raw in effRequires) {
+                    val clean = raw.trim()
+                    if (clean.isNotEmpty() && !urlOwners.containsKey(clean)) {
+                        urlOwners[clean] = item
+                    }
+                }
+            }
+            if (urlOwners.isEmpty()) {
+                _cachedRequireUrls.value = emptySet()
+                engineAdapter.setUserScriptRequires(emptyMap())
+                return@launch
+            }
+            val map = LinkedHashMap<String, String>(repository.getRequireCodeSnapshot(urlOwners.keys))
+            _cachedRequireUrls.value = map.keys.toSet()
+            engineAdapter.setUserScriptRequires(map.toMap())
+
+            val missingOrRefresh = urlOwners.entries.filter { (url, _) ->
+                forceRefresh || !map.containsKey(url)
+            }
+            if (missingOrRefresh.isEmpty()) return@launch
+
+            CronetHttpClient.init(appContext)
+            for ((reqUrl, owner) in missingOrRefresh) {
+                if (!UserScriptEngine.isPublicHttpUrl(reqUrl)) {
+                    appendUserScriptLog(
+                        scriptId = owner.id,
+                        scriptName = owner.name,
+                        level = "WARN",
+                        message = "@require 依赖地址不安全或无效，已跳过：$reqUrl",
+                        pageUrl = "",
+                    )
+                    continue
+                }
+                val dnsUnsafe = runCatching {
+                    val host = UserScriptEngine.extractHost(reqUrl)
+                    InetAddress.getAllByName(host).any {
+                        it.isLoopbackAddress ||
+                            it.isSiteLocalAddress ||
+                            it.isLinkLocalAddress ||
+                            it.isAnyLocalAddress ||
+                            it.isMulticastAddress ||
+                            UserScriptEngine.isPrivateOrLoopbackHost(it.hostAddress.orEmpty())
+                    }
+                }.getOrDefault(false)
+                if (dnsUnsafe) {
+                    appendUserScriptLog(
+                        scriptId = owner.id,
+                        scriptName = owner.name,
+                        level = "WARN",
+                        message = "@require 依赖域名解析到内网地址，已拦截：$reqUrl",
+                        pageUrl = "",
+                    )
+                    continue
+                }
+                runCatching {
+                    val (body, _) = CronetHttpClient.fetchTextWithRedirects(
+                        startUrl = reqUrl,
+                        referer = "",
+                        userAgent = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36",
+                        cookie = "",
+                        timeoutMs = 10_000,
+                        maxBytes = UserScriptEngine.MAX_REQUIRE_BYTES,
+                    )
+                    if (body.isBlank()) error("依赖内容为空")
+                    if (body.trimStart().startsWith("<!DOCTYPE html", ignoreCase = true) ||
+                        body.trimStart().startsWith("<html", ignoreCase = true)
+                    ) {
+                        error("目标链接返回了 HTML 页面而非 JS 依赖")
+                    }
+                    repository.putCachedRequireCode(reqUrl, body)
+                    map[reqUrl] = body
+                }.onFailure { err ->
+                    appendUserScriptLog(
+                        scriptId = owner.id,
+                        scriptName = owner.name,
+                        level = "ERROR",
+                        message = "@require 加载失败 ($reqUrl): ${err.message ?: "网络异常"}",
+                        pageUrl = "",
+                    )
+                }
+            }
+            _cachedRequireUrls.value = map.keys.toSet()
+            engineAdapter.setUserScriptRequires(map.toMap())
+        }
     }
 
     fun printCurrentPage(context: Context) {
@@ -3619,6 +4345,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (_isSeamlessFullscreen.value) {
             exitSeamlessFullscreen(immediate = true)
         }
+        releaseActiveDownloadPlayback()
         val tab = currentTab()
         val liveSec = maxOf(_liveVideoState.value.currentTimeSec, tab.activeVideoState.currentTimeSec)
         val webTimeMs = (liveSec * 1000.0).toLong().coerceAtLeast(0L)
@@ -3849,10 +4576,157 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         } else {
             playerController.pause()
             MediaPlaybackService.stop(appContext)
+            releaseActiveDownloadPlayback()
         }
         _playerLandscape.value = false
         _enteredPlayerInLandscape.value = false
         _route.value = playerReturnRoute.takeIf { it != AppRoute.PLAYER } ?: AppRoute.BROWSER
+    }
+
+    private fun releaseActiveDownloadPlayback() {
+        activeDownloadProxySessionId?.let { sid ->
+            LocalMediaProxy.unregisterDownloadSession(sid)
+        }
+        activeDownloadProxySessionId = null
+        activeDownloadPlaybackTaskId?.let { tid ->
+            MediaDownloadService.releasePlaybackCachePin(appContext, tid)
+        }
+        activeDownloadPlaybackTaskId = null
+    }
+
+    fun playActiveDownloadTask(task: DownloadTaskSnapshot) {
+        if (task.state == DownloadTaskState.COMPLETED) {
+            val outFile = File(task.outputPath)
+            if (outFile.isFile && outFile.length() > 1024L) {
+                playLocalFile(task.outputPath, task.title)
+                return
+            }
+        }
+        viewModelScope.launch {
+            val resolved = withContext(Dispatchers.IO) {
+                val ctx = MediaDownloadService.resolveDownloadContext(appContext, task)
+                val cacheDir = ctx.cacheDir
+                val cleanUrlPath = task.streamUrl.substringBefore('?').substringBefore('#').lowercase()
+                val hasPlaybackJson = File(cacheDir, "playback.json").isFile
+                val isHls = hasPlaybackJson ||
+                    task.containerType.equals("ts", ignoreCase = true) ||
+                    (task.audioUrl.isNullOrBlank() && (
+                        cleanUrlPath.endsWith(".m3u8") ||
+                            cleanUrlPath.endsWith(".m3u") ||
+                            File(cacheDir, "seg_000000.ts").isFile ||
+                            File(cacheDir, "seg_000000.m4s").isFile
+                        ))
+                val hasLocalPart = File(cacheDir, "download.part").let { it.isFile && it.length() > 0L } ||
+                    File(cacheDir, "video.part").let { it.isFile && it.length() > 0L } ||
+                    File(cacheDir, "video.mp4").let { it.isFile && it.length() > 0L } ||
+                    File(task.outputPath).let { it.isFile && it.length() > 0L }
+                val playable = hasPlaybackJson || hasLocalPart || task.streamUrl.isNotBlank()
+                val sidecarSub = task.subtitlePath?.takeIf { it.isNotBlank() }?.let { File(it) }
+                    ?.takeIf { it.isFile && it.length() > 0L }
+                Triple(ctx, isHls to playable, sidecarSub)
+            }
+            val (ctx, flags, sidecarSub) = resolved
+            val (isHls, playable) = flags
+            if (!playable) {
+                _uiToast.value = "该下载任务暂无可播放源"
+                return@launch
+            }
+            if (_isSeamlessFullscreen.value) {
+                exitSeamlessFullscreen(immediate = true)
+            }
+            releaseActiveDownloadPlayback()
+            currentProxySessionId = null
+            currentProxySessionTabId = null
+
+            val sessionId = UUID.randomUUID().toString()
+            activeDownloadPlaybackTaskId = task.taskId
+            activeDownloadProxySessionId = sessionId
+            MediaDownloadService.acquirePlaybackCachePin(task.taskId)
+
+            val taskId = task.taskId
+            LocalMediaProxy.registerDownloadSession(
+                sessionId = sessionId,
+                taskId = taskId,
+                cacheDir = ctx.cacheDir,
+                outputPath = task.outputPath,
+                sourceUrl = task.streamUrl,
+                audioUrl = task.audioUrl,
+                containerType = task.containerType,
+                referer = ctx.referer,
+                userAgent = ctx.userAgent,
+                cookie = ctx.cookie,
+                latestStreamUrlProvider = {
+                    MediaDownloadService.tasks.value
+                        .firstOrNull { it.taskId == taskId }
+                        ?.streamUrl
+                        ?.takeIf { it.isNotBlank() }
+                },
+                isTaskActiveProvider = {
+                    val st = MediaDownloadService.tasks.value
+                        .firstOrNull { it.taskId == taskId }
+                        ?.state
+                    st == DownloadTaskState.DOWNLOADING ||
+                        st == DownloadTaskState.QUEUED ||
+                        st == DownloadTaskState.RELAYING ||
+                        st == DownloadTaskState.REFRESHING_TOKEN ||
+                        st == DownloadTaskState.MUXING
+                },
+            )
+
+            val directExt = task.containerType.lowercase().takeIf {
+                it == "mp4" || it == "webm" || it == "mkv" || it == "mov"
+            } ?: "mp4"
+            val streamUrl = if (isHls) {
+                LocalMediaProxy.buildDownloadHlsPlaylistUrl(sessionId)
+            } else {
+                LocalMediaProxy.buildDownloadDirectMediaUrl(sessionId, isAudio = false, ext = directExt)
+            }
+            val audioUrl = if (!isHls && !task.audioUrl.isNullOrBlank()) {
+                LocalMediaProxy.buildDownloadDirectMediaUrl(sessionId, isAudio = true, ext = "m4a")
+            } else {
+                null
+            }
+            val subtitleOptions = sidecarSub?.let { file ->
+                val subUri = Uri.fromFile(file).toString()
+                playerController.registerLocalSubtitleUris(listOf(subUri))
+                listOf(
+                    SubtitleOption(
+                        url = subUri,
+                        label = "本地字幕 (${file.extension})",
+                        lang = "und",
+                        isDefault = true,
+                    ),
+                )
+            }.orEmpty()
+
+            val posKey = task.streamUrl.ifBlank { task.taskId }
+            currentRawMediaUrl = posKey
+            val resumePosMs = lastPlaybackPosByUrl[posKey] ?: 0L
+
+            playerController.playMedia(
+                streamUrl = streamUrl,
+                title = task.title,
+                posterUrl = "",
+                qualities = listOf(QualityOption("downloading", "边下边播", streamUrl)),
+                selectedQualityId = "downloading",
+                subtitles = subtitleOptions,
+                sessionId = sessionId,
+                startPositionMs = resumePosMs,
+                mimeType = if (isHls) MimeTypes.APPLICATION_M3U8 else null,
+                audioUrl = audioUrl,
+                directFallbackUrl = null,
+            )
+            playerController.showToast("边下边播 · 优先读取本地缓存")
+            if (_backgroundPlaybackEnabled.value) {
+                MediaPlaybackService.ensureRunning(appContext)
+            }
+            if (_route.value != AppRoute.PLAYER) {
+                playerReturnRoute = _route.value
+            }
+            _enteredPlayerInLandscape.value = false
+            _playerLandscape.value = false
+            _route.value = AppRoute.PLAYER
+        }
     }
 
     fun playLocalFile(path: String, title: String) {
@@ -3872,6 +4746,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (_isSeamlessFullscreen.value) {
             exitSeamlessFullscreen(immediate = true)
         }
+        releaseActiveDownloadPlayback()
         val uriString = uri.toString()
         val resolvedTitle = title?.trim()?.takeIf { it.isNotBlank() }
             ?: resolveUriDisplayName(uri, "本地视频").substringBeforeLast('.').ifBlank { "本地视频" }
@@ -4096,6 +4971,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         updateCheckJob?.cancel()
         updateDownloadJob?.cancel()
         MediaDownloadService.activeTabRelayProvider = null
+        releaseActiveDownloadPlayback()
         playerController.release()
         engineAdapter.releaseAll()
         super.onCleared()
@@ -4115,6 +4991,21 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         private val KEY_READER_FONT_SIZE = floatPreferencesKey("reader_font_size")
         private val KEY_READER_LINE_HEIGHT = floatPreferencesKey("reader_line_height")
         private val KEY_READER_THEME = stringPreferencesKey("reader_theme")
+        private val KEY_READER_PARA_SPACING = floatPreferencesKey("reader_para_spacing")
+        private val KEY_READER_H_PADDING = floatPreferencesKey("reader_h_padding")
+        private val KEY_READER_INDENT = booleanPreferencesKey("reader_first_line_indent")
+        private val KEY_READER_BOLD = booleanPreferencesKey("reader_bold_text")
+        private val KEY_READER_FONT_STYLE = stringPreferencesKey("reader_font_style")
+        private val KEY_READER_PAGE_MODE = stringPreferencesKey("reader_page_mode")
+        private val KEY_READER_VOL_PAGING = booleanPreferencesKey("reader_volume_key_paging")
+        private val KEY_READER_KEEP_SCREEN_ON = booleanPreferencesKey("reader_keep_screen_on")
+        private val KEY_READER_FOLLOW_SYS_BRIGHTNESS = booleanPreferencesKey("reader_follow_sys_brightness")
+        private val KEY_READER_CUSTOM_BRIGHTNESS = floatPreferencesKey("reader_custom_brightness")
+        private val KEY_READER_AUTO_SCROLL_SPEED = floatPreferencesKey("reader_auto_scroll_speed")
+        private val KEY_READER_AUTO_NEXT_CHAPTER = booleanPreferencesKey("reader_auto_next_chapter")
+        private val KEY_READER_PRELOAD_NEXT = booleanPreferencesKey("reader_preload_next")
+        private const val PRELOAD_CACHE_MAX_ENTRIES = 4
+        private const val PRELOAD_CACHE_TTL_MS = 15L * 60L * 1000L
         private val KEY_LONG_PRESS_SPEED = floatPreferencesKey("long_press_speed")
         private val KEY_ENABLE_MEDIA_PANEL = booleanPreferencesKey("enable_media_panel")
         private val KEY_MEDIA_PANEL_POS = stringPreferencesKey("media_panel_pos")

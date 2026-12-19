@@ -69,14 +69,31 @@ interface BrowserEngineAdapter {
         targetLang: TranslateTargetLang,
     ) {}
     fun setUserScripts(scripts: List<UserScriptItem>) {}
+    fun setUserScriptRequires(requires: Map<String, String>) {}
     fun setUserScriptStorage(
         getter: (String, String) -> String?,
         setter: (String, String, String) -> Unit,
         deleter: (String, String) -> Unit,
+        lister: (String) -> List<String> = { emptyList() },
     ) {}
-    fun extractReaderMode(tabId: String, onResult: (ReaderModeState) -> Unit) {
+    fun invokeUserScriptMenuCommand(tabId: String, scriptId: String, commandId: String) {}
+    fun extractReaderMode(
+        tabId: String,
+        siteRuleJson: String = "null",
+        onResult: (ReaderModeState) -> Unit,
+    ) {
         onResult(ReaderModeState(visible = false, errorMessage = "当前页面暂不支持阅读模式"))
     }
+    fun parseReaderHtml(
+        tabId: String,
+        html: String,
+        pageUrl: String,
+        siteRuleJson: String = "null",
+        onResult: (ReaderModeState) -> Unit,
+    ) {
+        onResult(ReaderModeState(visible = false, errorMessage = "预加载解析不可用"))
+    }
+    fun getReaderFetchContext(tabId: String, targetUrl: String): Pair<String, String> = "" to ""
     fun probeReadablePage(tabId: String) {}
     fun setElementPickerActive(tabId: String, active: Boolean) {}
     fun expandElementPickerParent(tabId: String) {}
