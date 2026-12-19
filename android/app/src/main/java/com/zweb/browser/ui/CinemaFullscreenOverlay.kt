@@ -356,7 +356,7 @@ fun UnifiedCinemaFullscreenOverlay(
             onDownload = onDownload?.let { cb ->
                 {
                     panel = PlayerPanel.NONE
-                    chromeVisible = false
+                    hudVisible = false
                     cb()
                 }
             },
@@ -806,7 +806,7 @@ fun UnifiedCinemaFullscreenOverlay(
                                             "离线下载",
                                             {
                                                 panel = PlayerPanel.NONE
-                                                chromeVisible = false
+                                                hudVisible = false
                                                 onDownload()
                                             },
                                             iconSize = 21.dp,
